@@ -2284,8 +2284,7 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// Task center built from persisted operations only. Cancellation is a
-    /// request; the status remains running until the task reaches a checkpoint.
+    /// 任务中心显示持久化操作和仍活跃的 P09 会话，安装取消仍由机器概览负责。
     pub(super) fn render_tasks_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut tasks: Vec<(&Machine, Operation)> = self
             .machines
@@ -2305,7 +2304,8 @@ impl Workbench {
                 .then_with(|| left.1.id().cmp(&right.1.id()))
         });
 
-        if tasks.is_empty() {
+        let mut active_installs = self.installation.active_install_ids().peekable();
+        if tasks.is_empty() && active_installs.peek().is_none() {
             return components::empty_state(
                 cx,
                 IconName::Inbox,
@@ -2317,6 +2317,66 @@ impl Workbench {
         }
 
         let mut list = v_flex().w_full().gap_2();
+        for id in active_installs {
+            let Some((machine, view)) = self
+                .machines
+                .iter()
+                .find(|machine| machine.id() == id)
+                .zip(self.installation.view(id))
+            else {
+                continue;
+            };
+            let progress = view.progress_snapshot();
+            let status = view.status.value.as_ref();
+            let title = if view.shows_restored_system() {
+                "系统启动与设置"
+            } else {
+                "安装与恢复"
+            };
+            let detail = progress
+                .as_ref()
+                .map(super::installation::progress_line)
+                .or_else(|| status.map(|value| value.stage_label.clone()))
+                .unwrap_or_else(|| "等待阶段回报".to_owned());
+            list = list.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().popover)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .child(format!("{title} · {}", machine.name().as_str())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        Button::new(format!("task-show-install-{id}"))
+                            .secondary()
+                            .small()
+                            .label("查看进度")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.guide_to_install(id, window, cx)
+                            })),
+                    ),
+            );
+        }
         for (machine, operation) in tasks {
             let cancellable = operation.is_cancellable()
                 && !operation.is_cancel_requested()

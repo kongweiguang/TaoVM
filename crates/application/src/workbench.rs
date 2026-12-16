@@ -1167,15 +1167,9 @@ pub trait WorkbenchBackend: Send + Sync {
     /// keep `may_launch=false`; the UI must not offer a second start.
     fn restore_install_status(&self, id: MachineId) -> Result<RestoreInstallStatus, ServiceError>;
 
-    /// Run media creation and staged restore supervision on a background worker.
-    ///
-    /// Preconditions: the machine already has a prepared recovery, the user
-    /// confirmed all three media items in `consent`, and no other session owns
-    /// the recovery. The implementation must re-check authorization, the live
-    /// image catalog trust pair, the P04 binding, the media receipt, host WHPX
-    /// and free space immediately before each write/spawn. A missing consent is
-    /// rejected before any filesystem or host side effect. Destruction retries
-    /// require `retry_confirmed`; the adapter validates the persisted attempt.
+    /// 后台制作介质、恢复或启动已恢复系统。恢复必须有本次三项介质授权。
+    /// 安装后请求只授权当前启动目标，绑定阶段与修订，使用现有介质回执。
+    /// 重试仍须绑定具体尝试。后端持锁复核请求、原盘、运行时、宿主和空间门禁。
     fn run_restore_install(
         &self,
         request: RestoreInstallRequest,

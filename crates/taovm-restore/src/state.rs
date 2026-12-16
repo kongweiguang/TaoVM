@@ -1196,9 +1196,10 @@ impl InstallRecord {
         }
     }
 
-    /// 只对恢复已完成、两次进程均已结算且固件错误与安装后阶段一致的终态开放提议。
-    pub fn post_install_firmware_retry_phase(&self) -> Option<LaunchPhase> {
-        if self.stage != Stage::Failed || !self.system_disk_exposed || self.media.is_none() {
+    /// 以完成标记、提升、原始介质回执和已结算的恢复为依据确认安装后阶段。
+    /// 即使当前是终态，仍可用持久化的安装后阶段解释现场。
+    pub fn restored_post_install_phase(&self) -> Option<LaunchPhase> {
+        if !self.system_disk_exposed || self.media.is_none() {
             return None;
         }
         let restore = self.restore.as_ref()?;
@@ -1210,17 +1211,47 @@ impl InstallRecord {
             return None;
         }
         let post = self.post_install.as_ref()?;
+        if self.stage != post.stage
+            && !matches!(self.stage, Stage::Failed | Stage::Blocked | Stage::Ready)
+        {
+            return None;
+        }
+        match post.stage {
+            Stage::FirstBoot => Some(LaunchPhase::FirstBoot),
+            Stage::SetupAssistant => Some(LaunchPhase::SetupAssistant),
+            _ => None,
+        }
+    }
+
+    /// 已退出且无失败证据的安装后会话可明确续接。尝试序号仍递增，供审计和防止重放。
+    pub fn can_resume_interrupted_post_install(&self) -> bool {
+        matches!(self.stage, Stage::FirstBoot | Stage::SetupAssistant)
+            && self.restored_post_install_phase().is_some()
+            && self.last_error.is_none()
+            && self.post_install.as_ref().is_some_and(|post| {
+                (1..u32::MAX).contains(&post.attempt)
+                    && post.last_error.is_none()
+                    && post
+                        .last_progress
+                        .as_ref()
+                        .is_none_or(|progress| progress.failure.is_none())
+                    && matches!(post.process, ProcessState::Exited { .. })
+            })
+    }
+
+    /// 只对已确认恢复完成、安装后进程已结算且诊断一致的固件终态开放重试。
+    pub fn post_install_firmware_retry_phase(&self) -> Option<LaunchPhase> {
+        if self.stage != Stage::Failed {
+            return None;
+        }
+        let phase = self.restored_post_install_phase()?;
+        let post = self.post_install.as_ref()?;
         if !matches!(post.process, ProcessState::Exited { .. })
             || post.attempt == 0
             || post.attempt >= MAX_STAGE_ATTEMPTS
         {
             return None;
         }
-        let phase = match post.stage {
-            Stage::FirstBoot => LaunchPhase::FirstBoot,
-            Stage::SetupAssistant => LaunchPhase::SetupAssistant,
-            _ => return None,
-        };
         let diagnostic = self.last_error.as_ref()?;
         let serial_failure = post.last_progress.as_ref()?.failure.as_ref()?;
         if diagnostic.code != ErrorCode::FirmwareFatal
@@ -1686,6 +1717,12 @@ impl InstallRecord {
         serial_size: u64,
         permit_id: Uuid,
     ) -> Result<()> {
+        if self.restored_post_install_phase().is_none() {
+            return Err(Error::new(
+                ErrorCode::StageTransitionInvalid,
+                "cannot start the installed system without a settled, completed restore",
+            ));
+        }
         let transition_to_setup =
             phase_stage == Stage::SetupAssistant && self.stage == Stage::FirstBoot;
         if !transition_to_setup && self.stage != phase_stage {
@@ -1712,9 +1749,15 @@ impl InstallRecord {
         } else {
             previous
                 .as_ref()
-                .map_or(1, |post| post.attempt.saturating_add(1))
+                .map_or(Some(1), |post| post.attempt.checked_add(1))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::RetryNotAllowed,
+                        "post-install attempt number exhausted",
+                    )
+                })?
         };
-        if attempt > MAX_STAGE_ATTEMPTS {
+        if attempt > MAX_STAGE_ATTEMPTS && !self.can_resume_interrupted_post_install() {
             return Err(Error::new(
                 ErrorCode::RetryNotAllowed,
                 format!(
@@ -1987,6 +2030,11 @@ impl InstallRecord {
         serial_size: u64,
         now: Timestamp,
     ) -> Result<ExitDecision> {
+        let was_running_post_install = self.restored_post_install_phase().is_some()
+            && self
+                .post_install
+                .as_ref()
+                .is_some_and(|post| post.process.is_running());
         // 先用退出前的阶段确定这是哪一次尝试；串口合并可能把 FirstBoot 推进到
         // SetupAssistant，但退出的进程仍应走 first-boot 决策。
         let unknown_legacy_launch = self.stage == Stage::SetupAssistant
@@ -2056,6 +2104,22 @@ impl InstallRecord {
             } else if phase == LaunchPhase::FirstBoot && effective.frame_ready {
                 self.enter_setup_assistant(serial_size, now)?;
             }
+            return Ok(ExitDecision::Stopped);
+        }
+        // 进程已结算但未知退出码，本身不能证明启动故障。已知的首启交接仍交给
+        // 原有推进逻辑，其他情况保留当前已恢复的阶段，等待用户明确续接。
+        let first_boot_handoff = phase == LaunchPhase::FirstBoot
+            && (effective.frame_ready
+                || (effective.bundle_repair_restart && effective.restart_code_15));
+        if was_running_post_install
+            && !unknown_legacy_launch
+            && !first_boot_handoff
+            && (exit_code.is_none()
+                || (phase == LaunchPhase::SetupAssistant
+                    && exit_code == Some(0)
+                    && effective.frame_ready))
+            && self.can_resume_interrupted_post_install()
+        {
             return Ok(ExitDecision::Stopped);
         }
         if unknown_legacy_launch {
@@ -2896,6 +2960,9 @@ impl InstallRecord {
                     }
                     return self.active_action(phase);
                 }
+                if self.restored_post_install_phase() != Some(phase) {
+                    return Ok(self.needs_user("restore completion evidence is missing"));
+                }
                 if self
                     .last_error
                     .as_ref()
@@ -2928,7 +2995,7 @@ impl InstallRecord {
         }
     }
 
-    /// 根据已持久化的尝试而非错误文本分类；取消、无日志退出和启动失败也可能已写盘。
+    /// 已尝试过的运行都绑定下一序号。退出且无故障的安装后会话仍允许手动续接。
     fn launch_or_retry(&self, phase: LaunchPhase) -> NextAction {
         let retry = match phase {
             LaunchPhase::Restore => self
@@ -2940,7 +3007,10 @@ impl InstallRecord {
                 .as_ref()
                 .is_some_and(|attempt| attempt.attempt > 0),
         };
-        if retry && self.attempt_exhausted(phase) {
+        if retry
+            && self.attempt_exhausted(phase)
+            && !(phase != LaunchPhase::Restore && self.can_resume_interrupted_post_install())
+        {
             return self.needs_user("stage attempt limit reached; inspect the retained evidence");
         }
         match (phase, retry) {
@@ -2951,6 +3021,14 @@ impl InstallRecord {
             (LaunchPhase::SetupAssistant, false) => NextAction::LaunchSetupAssistant,
             (LaunchPhase::SetupAssistant, true) => NextAction::RetrySetupAssistant,
         }
+    }
+
+    /// 供上层解释已停止的重试为何没有入口，次数以当前持久化阶段为准。
+    pub fn launch_attempt_limit_reached(&self) -> bool {
+        let phase = self
+            .restored_post_install_phase()
+            .unwrap_or(LaunchPhase::Restore);
+        self.attempt_exhausted(phase)
     }
 
     /// 活动进程的动作：Launching 需要对账，Running 需要等待或停止。

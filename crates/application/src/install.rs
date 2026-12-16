@@ -77,6 +77,8 @@ pub struct RestoreInstallRequest {
     pub consent: InstallConsent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<RestoreRetryConfirmation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_install: Option<RestorePostInstallTarget>,
 }
 
 impl RestoreInstallRequest {
@@ -92,11 +94,35 @@ impl RestoreInstallRequest {
             mode,
             consent,
             retry,
+            post_install: None,
+        }
+    }
+
+    /// 显式启动已恢复系统，绑定看到的阶段和修订。此请求没有制作介质或恢复授权。
+    pub fn continue_post_install(
+        machine_id: MachineId,
+        mode: RestoreMode,
+        target: RestorePostInstallTarget,
+        retry: Option<RestoreRetryConfirmation>,
+    ) -> Self {
+        Self {
+            machine_id,
+            mode,
+            consent: InstallConsent::new(false, false, false),
+            retry,
+            post_install: Some(target),
         }
     }
 }
 
-/// 用户对一次破坏性重试的确认。所有字段都必须与界面当时展示的值一致。
+/// 已恢复系统的显式启动目标。后端在同一锁内重新核对阶段和记录修订。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorePostInstallTarget {
+    pub phase: RestoreInstallPhase,
+    pub preparation_revision: u64,
+}
+
+/// 用户对一次同阶段重试的确认。所有字段都必须与界面当时展示的值一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreRetryConfirmation {
     pub machine_id: MachineId,
@@ -139,6 +165,11 @@ impl RestoreInstallPhase {
     /// 只有恢复/首次启动/设置助理可能涉及系统盘写入，取消必须等待按句柄停止。
     pub const fn writes_system_disk(self) -> bool {
         self.runs_vm()
+    }
+
+    /// 已安装系统的启动阶段，启动计划不得挂载安装盘。
+    pub const fn is_post_install(self) -> bool {
+        matches!(self, Self::FirstBoot | Self::SetupAssistant)
     }
 }
 
@@ -308,13 +339,15 @@ pub struct RestoreRetryOffer {
 }
 
 impl RestoreRetryOffer {
-    /// 确认按钮文案；明确说明可能再次擦写系统盘。
+    /// 根据执行阶段描述后果。安装后启动会正常写系统盘，但不会重新恢复系统。
     pub fn confirm_label(self) -> String {
-        format!(
-            "确认第 {} 次{}（可能再次擦写系统盘）",
-            self.next_attempt,
-            self.phase.label()
-        )
+        let action = match self.phase {
+            RestoreInstallPhase::Restore => "重试恢复（可能再次擦写系统盘）",
+            RestoreInstallPhase::FirstBoot => "重试首次启动",
+            RestoreInstallPhase::SetupAssistant => "重试设置助理",
+            _ => "重试当前阶段",
+        };
+        format!("{action} · 第 {} 次", self.next_attempt)
     }
 
     /// 把界面展示的提议转成一次性确认；管理器会与最新状态逐项比较。
@@ -400,6 +433,15 @@ pub struct RestoreInstallStatus {
     pub accelerator_policy: RestoreAcceleratorPolicy,
     pub stage: Option<String>,
     pub stage_label: String,
+    /// 从状态机下一步投影出的可启动阶段。进程空闲不能单独提供启动动作。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_phase: Option<RestoreInstallPhase>,
+    /// 已确认恢复完成后的阶段，终态失败也保留该证据供导航及显示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_install_phase: Option<RestoreInstallPhase>,
+    /// 已退出且无启动故障的安装后会话可使用原系统盘继续。
+    #[serde(default)]
+    pub post_install_interrupted: bool,
     pub next_action: String,
     pub installation_label: String,
     pub media_ready: bool,
@@ -440,6 +482,9 @@ impl RestoreInstallStatus {
             accelerator_policy: RestoreAcceleratorPolicy::Whpx,
             stage: None,
             stage_label: "尚未准备".to_owned(),
+            start_phase: None,
+            post_install_phase: None,
+            post_install_interrupted: false,
             next_action: "选择恢复模式并完成预检与准备".to_owned(),
             installation_label: "未安装".to_owned(),
             media_ready: false,
@@ -481,15 +526,25 @@ impl RestoreInstallStatus {
         status
     }
 
-    /// 是否允许用户点击“开始安装/继续”。目录、授权、媒体、进程与机器变更
-    /// 全部满足才为真；界面不能只看其中一项。名称/修订/投影变化也必须重新
-    /// 准备，严格执行路径不会绕过它。
+    /// 只在状态机提供普通启动动作且当前准备、进程门禁均满足时展示提交入口。
     pub fn start_allowed(&self) -> bool {
+        self.launch_gate_open() && self.start_phase.is_some() && self.retry.is_none()
+    }
+
+    /// 提议和进程门禁都有效时才可点击重试，后端会再次核对当前事实。
+    pub fn retry_allowed(&self) -> bool {
+        self.launch_gate_open() && self.retry.is_some()
+    }
+
+    /// 普通启动与重试共用准备和独占进程门禁。
+    fn launch_gate_open(&self) -> bool {
         self.recovery_exists
             && !self.active
+            && self.mode.is_some()
             && self.preparation_state == RestorePreparationState::Current
             && self.may_launch
-            && self.retry.is_none()
+            && self.reconciliation.may_launch()
+            && self.pending_launch.is_none()
     }
 
     /// 恢复模式文案；没有记录时不猜测。
@@ -569,6 +624,8 @@ mod tests {
         assert!(!status.start_allowed());
         status.recovery_exists = true;
         status.may_launch = true;
+        status.mode = Some(RestoreMode::Development);
+        status.start_phase = Some(RestoreInstallPhase::Restore);
         assert!(status.start_allowed());
         status.active = true;
         assert!(!status.start_allowed());
@@ -599,6 +656,37 @@ mod tests {
         assert_eq!(confirmation.preparation_revision, 9);
         assert_eq!(confirmation.next_attempt, 3);
         assert_eq!(confirmation.phase, RestoreInstallPhase::Restore);
+    }
+
+    /// 安装后使用现有盘，首次启动和设置助理的重试都不应显示恢复擦写警告。
+    #[test]
+    fn post_install_retry_does_not_claim_restore_overwrite() {
+        for phase in [
+            RestoreInstallPhase::FirstBoot,
+            RestoreInstallPhase::SetupAssistant,
+        ] {
+            let offer = RestoreRetryOffer {
+                phase,
+                next_attempt: 3,
+                preparation_revision: 11,
+            };
+            let label = offer.confirm_label();
+            assert!(label.contains('3'));
+            assert!(!label.contains("擦写系统盘"), "{label}");
+        }
+    }
+
+    /// 进程已结算不等于有安装动作，终态不得显示一个可提交的首装入口。
+    #[test]
+    fn settled_terminal_state_is_not_startable() {
+        for stage in ["failed", "blocked", "ready"] {
+            let mut status = RestoreInstallStatus::absent(MachineId::new_v4());
+            status.recovery_exists = true;
+            status.stage = Some(stage.to_owned());
+            status.mode = Some(RestoreMode::Development);
+            status.may_launch = true;
+            assert!(!status.start_allowed(), "{stage}");
+        }
     }
 
     /// 进程事实标签不能被误读成安装成功。

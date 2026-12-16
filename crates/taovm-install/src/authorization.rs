@@ -3,12 +3,11 @@
 //! 调用层显式传入的用户授权。
 //!
 //! 设计约束：
-//! - 字段私有，没有 `Default`，也没有 `true` 常量；只能在调用层收到真实用户
-//!   动作后调用 [`InstallAuthorization::explicit`] 构造。
+//! - 字段私有且没有 `Default`。调用层根据显式用户操作选择恢复授权或原盘启动授权。
 //! - 三项介质授权（许可、网络、来源可信）必须同时成立；只确认其中一项不能进入
 //!   `stela-dev`，因为它会写数 GB 介质并联系 Apple 签名服务。
 //! - 授权绑定机器 UUID 与恢复模式。重新打开或重试时，Manager 必须再次提供
-//!   同一机器、同一模式的授权；适配器不会从旧状态推断“用户已经同意”。
+//!   同一机器、同一模式的授权。适配器只接受本次调用提供的授权。
 //! - 授权不是可信度的替代：运行时副本、P04 锁、介质回执与引导计划仍要现场
 //!   复核。调用方伪造一个 `explicit` 调用不会让错误文件通过哈希检查。
 
@@ -57,11 +56,12 @@ pub struct InstallAuthorization {
     machine_id: Uuid,
     mode: RestoreMode,
     media: MediaAuthorization,
+    post_install_only: bool,
     confirmed_at: Timestamp,
 }
 
 impl InstallAuthorization {
-    /// 唯一构造入口。调用方只能在 UI/CLI 收到用户明确确认后调用；所有三项
+    /// 全新安装的构造入口。调用方只能在 UI/CLI 收到用户明确确认后调用；所有三项
     /// 介质授权都必须为 true，否则直接拒绝，而不是记录一个“部分授权”。
     pub fn explicit(
         machine_id: Uuid,
@@ -78,8 +78,24 @@ impl InstallAuthorization {
             machine_id,
             mode,
             media,
+            post_install_only: false,
             confirmed_at,
         })
+    }
+
+    /// 用户显式启动已恢复系统。没有介质授权，安装器阶段和介质制作始终被拒绝。
+    pub fn post_install(machine_id: Uuid, mode: RestoreMode, confirmed_at: Timestamp) -> Self {
+        Self {
+            machine_id,
+            mode,
+            media: MediaAuthorization {
+                user_confirmed_terms: false,
+                network_confirmed: false,
+                trusted_source_confirmed: false,
+            },
+            post_install_only: true,
+            confirmed_at,
+        }
     }
 
     /// 授权针对的机器 UUID；准备、介质制作与每次启动都必须与 P04 目录一致。
@@ -135,20 +151,20 @@ impl InstallAuthorization {
         Ok(())
     }
 
-    /// 启动阶段必须显式受本次授权覆盖；恢复/首次启动/设置助理使用同一次用户
-    /// 确认，但每次进程启动仍要重新核对机器与模式。
+    /// 只接受本次授权覆盖的启动阶段，防止安装后操作回到恢复。
     pub(crate) fn ensure_phase(&self, phase: LaunchPhase) -> Result<()> {
-        // 目前三个阶段的授权条件相同；保留该入口是为了让未来“设置助理需要额外
-        // 用户在场”之类的策略有明确落点，而不是散落在监督循环里。
-        match phase {
-            LaunchPhase::Restore | LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => Ok(()),
+        if self.post_install_only && phase == LaunchPhase::Restore {
+            return Err(authorization_required(
+                "post-install authorization cannot start restore",
+            ));
         }
+        Ok(())
     }
 }
 
 /// 一次显式重试授权。`RetryAuthorization` 与首次 `InstallAuthorization` 分开：
-/// 恢复/首次启动/设置助理的 `Retry*` 动作可能再次擦写系统盘，不能仅凭会话级
-/// 授权自动执行。调用层必须在用户点击“重试”后构造，并绑定下一次尝试号。
+/// 恢复的 `Retry*` 可能重新写盘。安装后重试只启动现有系统。两者都由用户点击，
+/// 并绑定下一次尝试号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryAuthorization {
     machine_id: Uuid,

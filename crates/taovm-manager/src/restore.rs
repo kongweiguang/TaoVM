@@ -172,20 +172,17 @@ pub(crate) fn next_action_text(action: &restore::state::NextAction) -> String {
         NextAction::BuildMedia { .. } => {
             "等待用户在安装卡片确认三项介质条款后制作安装介质".to_owned()
         }
-        NextAction::LaunchRestore | NextAction::RetryRestore => {
-            user_facing("下一步由 P08 启动恢复（尚未执行）")
-        }
-        NextAction::LaunchFirstBoot | NextAction::RetryFirstBoot => {
-            user_facing("下一步由 P08 启动首次引导（尚未执行）")
-        }
-        NextAction::LaunchSetupAssistant | NextAction::RetrySetupAssistant => {
-            user_facing("下一步由 P08 启动设置助理（尚未执行）")
-        }
+        NextAction::LaunchRestore => "确认授权后开始恢复系统".to_owned(),
+        NextAction::RetryRestore => "系统恢复中断。确认风险与授权后可重试恢复。".to_owned(),
+        NextAction::LaunchFirstBoot => "使用已恢复的系统盘继续首次启动".to_owned(),
+        NextAction::RetryFirstBoot => "使用原系统盘重试首次启动".to_owned(),
+        NextAction::LaunchSetupAssistant => "使用已恢复的系统盘继续设置".to_owned(),
+        NextAction::RetrySetupAssistant => "使用原系统盘重试设置助理".to_owned(),
         NextAction::ReconcileLaunch { .. } => user_facing("上次启动未确认，需要 P08 先对账再继续"),
         NextAction::Wait { .. } => "等待当前启动阶段完成".to_owned(),
         NextAction::Stop { reason, .. } => format!("需要停止当前阶段：{reason}"),
-        NextAction::WaitingForUser { reason } => format!("等待用户处理：{reason}"),
-        NextAction::Done { .. } => "恢复准备已完成（不代表系统已安装）".to_owned(),
+        NextAction::WaitingForUser { .. } => "打开桌面完成设置助理".to_owned(),
+        NextAction::Done { .. } => "可从机器页启动系统".to_owned(),
         NextAction::NeedsUserDecision { reason, diagnostic } => match diagnostic {
             Some(diagnostic) => format!(
                 "需要用户决定：{reason}；{}",
@@ -474,7 +471,7 @@ impl ManagerBackend {
         let layout = restore::layout::RecoveryLayout::open(&machine_dir)
             .map_err(|error| map_restore_error(error, ServiceErrorCode::RestorePreflightFailed))?;
         let next_action = match record.next_action(&layout) {
-            Ok(action) => user_facing(next_action_text(&action)),
+            Ok(action) => user_facing(crate::install::install_next_action_text(&record, &action)),
             Err(error) => user_facing(error.diagnostic.message),
         };
         // The prepare-time actual digest is persisted in `restore-state.json`.
@@ -499,11 +496,7 @@ impl ManagerBackend {
             stage: Some(record.stage.as_str().to_owned()),
             stage_label: stage_label(record.stage).to_owned(),
             next_action,
-            installation_label: if record.stage.is_terminal_success() {
-                "恢复阶段已到达就绪；系统安装结果仍需实际验收".to_owned()
-            } else {
-                "未安装（恢复准备不等于安装完成）".to_owned()
-            },
+            installation_label: crate::install::installation_label(&record),
             digest_verified,
             image_sha256,
             state,

@@ -76,10 +76,40 @@ use taovm_domain::{GuestFamily, HostPlatform, Machine, MachineId};
 
 use config::ConfigEditor;
 use images::{ImageLibraryState, image_task_running};
-/// 安装记录是否已到 `Ready`。`None` 表示尚未读取或读取失败，界面不能据此
-/// 断言“未安装”，也不能因此把有效入口藏起来。
-pub(super) fn install_ready_from_status(status: Option<&RestoreInstallStatus>) -> Option<bool> {
-    status.map(|status| status.stage.as_deref() == Some("ready"))
+/// 页头和菜单共用只导航的入口。忽略未知状态，并根据原盘证据区分安装、恢复和设置。
+fn install_navigation_label(
+    status: Option<&RestoreInstallStatus>,
+    running: bool,
+) -> Option<&'static str> {
+    use taovm_application::RestoreInstallPhase;
+    let status = status?;
+    if running {
+        return Some(if status.post_install_phase.is_some() {
+            "查看启动进度"
+        } else {
+            "查看安装进度"
+        });
+    }
+    if status.stage.as_deref() == Some("ready") {
+        return None;
+    }
+    if !status.recovery_exists {
+        return Some("去安装");
+    }
+    if let Some(phase) = status.post_install_phase {
+        return Some(
+            match (phase, status.start_allowed() || status.retry_allowed()) {
+                (RestoreInstallPhase::FirstBoot, true) => "继续首次启动",
+                (RestoreInstallPhase::SetupAssistant, true) => "继续设置",
+                _ => "查看启动状态",
+            },
+        );
+    }
+    Some(if status.retry_allowed() {
+        "继续恢复"
+    } else {
+        "查看安装与恢复"
+    })
 }
 
 /// 当前产品只接入 macOS ARM64 的安装/恢复链（IPSW + Stambha/P09）。
@@ -1470,14 +1500,14 @@ impl Workbench {
         }
     }
 
-    /// Number of non-terminal tasks across all machines. This is the only count
-    /// the status bar shows; no placeholder task is ever added.
+    /// 合计领域任务和独立的 P09 会话，与任务页使用相同来源。
     fn active_task_count(&self) -> usize {
         self.machines
             .iter()
             .flat_map(|machine| machine.operations())
             .filter(|operation| !operation.status().is_terminal())
             .count()
+            + self.installation.active_install_ids().count()
     }
 
     /// Count running machines for the status bar. Paused machines are not
@@ -2110,19 +2140,16 @@ impl Workbench {
         .detach();
     }
 
-    /// 这台机器的安装是否已到 `Ready`（只读缓存；None = 尚未读取）。
-    pub(super) fn install_ready(&self, id: MachineId) -> Option<bool> {
-        install_ready_from_status(
-            self.installation
-                .view(id)
-                .and_then(|view| view.status.value.as_ref()),
-        )
+    /// 使用该机器当前的 Backend 状态与本地任务决定概览入口。
+    pub(super) fn install_entry(&self, id: MachineId) -> Option<&'static str> {
+        let view = self.installation.view(id)?;
+        if view.install_running() && view.shows_restored_system() {
+            return Some("查看启动进度");
+        }
+        install_navigation_label(view.status.value.as_ref(), view.install_running())
     }
 
-    /// 未安装机器不直接启动：选中并打开概览的安装与恢复卡片。
-    ///
-    /// 为什么不让引擎先报错：用户点“启动”看到一段阻断文本不如直接去安装入口；
-    /// 引擎门禁仍保留，用于绕过界面或状态过期的情况。
+    /// 导航到机器概览，让用户在当前阶段卡片查看状态或明确提交。
     pub(super) fn guide_to_install(
         &mut self,
         id: MachineId,
@@ -2132,12 +2159,8 @@ impl Workbench {
         if !self.select_machine(id, window, cx) {
             return;
         }
+        self.set_page(WorkspacePage::Machines, cx);
         self.set_tab(DetailTab::Overview, window, cx);
-        self.show_toast(
-            "这台虚拟机还没完成安装：请在概览的「安装与恢复」卡片继续",
-            ToastKind::Info,
-            cx,
-        );
     }
 
     /// 释放一个无法在界面内结算的意图态（菜单/详情页共用）。
@@ -2861,7 +2884,7 @@ fn shortcut_row(cx: &App, label: &'static str, keys: &'static str) -> impl IntoE
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallChain, Workbench, about_scroll_height, dialog_width, install_ready_from_status,
+        InstallChain, Workbench, about_scroll_height, dialog_width, install_navigation_label,
         installation_chain_for, macos_installation_only, next_focus_step,
     };
     use crate::shortcuts;
@@ -2870,17 +2893,41 @@ mod tests {
     use taovm_application::RestoreInstallStatus;
     use taovm_domain::{GuestFamily, MachineId};
 
-    /// 只有 `ready` 阶段才允许直接启动；未准备/准备中一律引导去安装，
-    /// 未知（尚未读取）不能冒充“未安装”。
+    /// 恢复完成后，失败和重试也使用启动/设置入口。未知和 Ready 交给正常启动门禁。
     #[test]
-    fn install_ready_requires_the_ready_stage() {
+    fn installed_system_navigation_uses_post_install_evidence() {
+        use taovm_application::{RestoreInstallPhase, RestoreMode, RestoreRetryOffer};
         let mut status = RestoreInstallStatus::absent(MachineId::new_v4());
-        assert_eq!(install_ready_from_status(Some(&status)), Some(false));
-        status.stage = Some("media_ready".to_owned());
-        assert_eq!(install_ready_from_status(Some(&status)), Some(false));
+        assert_eq!(
+            install_navigation_label(Some(&status), false),
+            Some("去安装")
+        );
+        status.recovery_exists = true;
+        status.stage = Some("failed".to_owned());
+        status.post_install_phase = Some(RestoreInstallPhase::SetupAssistant);
+        status.mode = Some(RestoreMode::Development);
+        status.may_launch = true;
+        assert_eq!(
+            install_navigation_label(Some(&status), false),
+            Some("查看启动状态")
+        );
+        status.retry = Some(RestoreRetryOffer {
+            phase: RestoreInstallPhase::SetupAssistant,
+            next_attempt: 3,
+            preparation_revision: 9,
+        });
+        assert_eq!(
+            install_navigation_label(Some(&status), false),
+            Some("继续设置")
+        );
+        assert_eq!(
+            install_navigation_label(Some(&status), true),
+            Some("查看启动进度")
+        );
+        status.retry = None;
         status.stage = Some("ready".to_owned());
-        assert_eq!(install_ready_from_status(Some(&status)), Some(true));
-        assert_eq!(install_ready_from_status(None), None);
+        assert_eq!(install_navigation_label(Some(&status), false), None);
+        assert_eq!(install_navigation_label(None, false), None);
     }
 
     /// 安装/恢复链只属于 macOS ARM64。Linux/Windows 必须走各自的“尚未接入”

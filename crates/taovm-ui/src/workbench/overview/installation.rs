@@ -7,7 +7,7 @@
 //! lists are available behind one "详情" toggle. The card never claims an
 //! install; it only reports what the backend actually observed.
 
-use super::super::installation::{InstallationPanel, InstallationTask, TaskStatus};
+use super::super::installation::{InstallationPanel, InstallationTask, RestoreSubmit, TaskStatus};
 use super::Workbench;
 use crate::components;
 use crate::error::UiError;
@@ -19,10 +19,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use taovm_application::install::{RestoreInstallProgress, RestoreInstallResult, RestoreRetryOffer};
+use taovm_application::install::{
+    RestoreInstallPhase, RestoreInstallProgress, RestoreInstallResult, RestoreRetryOffer,
+};
 use taovm_application::restore::{
     RestoreCheckStatus, RestoreMode, RestorePreflightResult, RestorePreparationState,
 };
@@ -387,7 +390,7 @@ fn retry_block_reason(
 /// line never invents a percentage when only one of them is known. Known TCG
 /// steps show a concise Chinese activity label, while unknown future steps fall
 /// back to the phase label plus the raw identifier for diagnostics.
-fn progress_line(progress: &RestoreInstallProgress) -> String {
+pub(super) fn progress_line(progress: &RestoreInstallProgress) -> String {
     let phase_label = progress.phase.label();
     let detail = progress.detail.trim();
     let step_label = progress.step_label();
@@ -576,11 +579,14 @@ impl Workbench {
             None => return self.render_family_installation(machine, cx),
         }
         let panel = &self.installation;
-        let installed_hint = panel
-            .current_status()
-            .and_then(|task| task.value.as_ref())
-            .and_then(|status| status.stage.as_deref())
-            .is_some_and(|stage| stage == "ready");
+        let post_install = panel
+            .current_view()
+            .is_some_and(|view| view.shows_restored_system());
+        let title = if post_install {
+            "系统启动与设置"
+        } else {
+            "安装与恢复"
+        };
         let mut body = v_flex()
             .w_full()
             .gap_3()
@@ -594,21 +600,7 @@ impl Workbench {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_size(px(12.)).font_semibold().child("安装与恢复"))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(if installed_hint {
-                                        cx.theme().success
-                                    } else {
-                                        cx.theme().warning
-                                    })
-                                    .child(if installed_hint {
-                                        "恢复已就绪"
-                                    } else {
-                                        "未安装"
-                                    }),
-                            ),
+                            .child(div().text_size(px(12.)).font_semibold().child(title)),
                     )
                     .child(
                         Button::new("installation-details")
@@ -667,15 +659,19 @@ impl Workbench {
                 .into_any_element();
         };
 
-        body = body.child(
-            div()
-                .w_full()
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(cx.theme().foreground)
-                .child(next_step(panel, status)),
-        );
-        body = body.child(self.render_runtime_binding(machine, status, cx));
+        if !post_install || !status.ready || panel.show_details {
+            if !post_install {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(cx.theme().foreground)
+                        .child(next_step(panel, status)),
+                );
+            }
+            body = body.child(self.render_runtime_binding(machine, status, cx));
+        }
         // One recovery status card only: persisted preparation, media receipt and
         // process reconciliation are read from one value, never rendered twice.
         if let Some(restore) = self.render_restore_status(status.bound && status.ready, cx) {
@@ -683,10 +679,13 @@ impl Workbench {
         }
         if status.bound
             && status.ready
-            && !panel
-                .current_status()
-                .and_then(|task| task.value.as_ref())
-                .is_some_and(|s| s.recovery_exists)
+            && panel.current_status().is_some_and(|task| {
+                task.status == TaskStatus::Ready
+                    && task
+                        .value
+                        .as_ref()
+                        .is_some_and(|status| !status.recovery_exists)
+            })
         {
             body = body.child(self.render_restore_actions(cx));
         }
@@ -912,16 +911,21 @@ impl Workbench {
         }
         let blocked = status.preparation_state == RestorePreparationState::Blocked
             || status.reconciliation.blocks_launch();
+        let failed = matches!(status.stage.as_deref(), Some("failed" | "blocked"));
         let running = panel
-            .current_install()
-            .map(|task| task.status)
-            .unwrap_or(TaskStatus::Idle)
-            == TaskStatus::Running
-            || status.active;
+            .current_view()
+            .is_some_and(|view| view.install_running());
+        let post_install = panel
+            .current_view()
+            .is_some_and(|view| view.shows_restored_system());
         let current_progress = panel
-            .current_progress()
-            .and_then(|snapshot| snapshot.snapshot())
-            .or_else(|| status.progress.clone());
+            .current_view()
+            .and_then(|view| view.progress_snapshot());
+        let installation_label = if post_install && status.post_install_phase.is_none() {
+            "系统已恢复".to_owned()
+        } else {
+            status.installation_label.clone()
+        };
         let stage_text = if running {
             current_progress.as_ref().map_or_else(
                 || status.stage_label.clone(),
@@ -930,7 +934,7 @@ impl Workbench {
         } else {
             status.stage_label.clone()
         };
-        let tone = if blocked {
+        let tone = if blocked || failed {
             cx.theme().danger
         } else if status.preparation_state == RestorePreparationState::Changed
             || status.retry.is_some()
@@ -953,18 +957,18 @@ impl Workbench {
                             .text_size(px(12.))
                             .font_semibold()
                             .text_color(tone)
-                            .child("恢复状态"),
+                            .child(if post_install { "启动状态" } else { "恢复状态" }),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(
+                            .when(!post_install || panel.show_details, |this| this.child(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(status.mode_label()),
-                            )
+                            ))
                             .child(
                                 Button::new("restore-status-refresh")
                                     .ghost()
@@ -979,18 +983,10 @@ impl Workbench {
                     ),
             )
             .child(info_row(cx, "阶段", stage_text))
-            .child(info_row(cx, "下一步", status.next_action.clone()))
-            .child(info_row(cx, "安装状态", status.installation_label.clone()))
+            .when(!running || status.active, |this| this.child(info_row(cx, "下一步", status.next_action.clone())))
+            .child(info_row(cx, "系统状态", installation_label))
+            .when(!post_install || panel.show_details, |this| this
             .child(info_row(cx, "安装介质", status.media_label.clone()))
-            .child(info_row(
-                cx,
-                "进程对账",
-                format!(
-                    "{} · {}",
-                    status.reconciliation.label(),
-                    status.reconciliation_detail
-                ),
-            ))
             .child(info_row(
                 cx,
                 "镜像摘要",
@@ -999,7 +995,16 @@ impl Workbench {
                 } else {
                     "准备记录未包含摘要核对"
                 },
-            ))
+            )))
+            .when(!post_install || panel.show_details || status.reconciliation.blocks_launch(), |this| this.child(info_row(
+                cx,
+                "进程对账",
+                format!(
+                    "{} · {}",
+                    status.reconciliation.label(),
+                    status.reconciliation_detail
+                ),
+            )))
             .when(!status.changes.is_empty(), |this| {
                 this.child(
                     div()
@@ -1028,6 +1033,7 @@ impl Workbench {
             });
 
         if let Some(pending) = status.pending_launch.as_ref() {
+            let machine_id = status.machine_id;
             let confirmed = panel.current_abandon_confirmed();
             let abandoning = panel
                 .current_view()
@@ -1065,17 +1071,16 @@ impl Workbench {
                                 ),
                         )
                         .child(
-                            Button::new("restore-abandon-confirm")
-                                .ghost()
-                                .compact()
-                                .selected(confirmed)
-                                .label(format!(
-                                    "{} 我已确认系统中没有该运行时的 QEMU",
-                                    if confirmed { "☑" } else { "☐" }
-                                ))
-                                .on_click(cx.listener(|this, _, _window, cx| {
+                            Checkbox::new("restore-abandon-confirm")
+                                .checked(confirmed)
+                                .label("我已确认系统中没有该运行时的 QEMU")
+                                .on_change(cx.listener(move |this, checked: &bool, _window, cx| {
+                                    cx.stop_propagation();
+                                    if this.installation.selected != Some(machine_id) {
+                                        return;
+                                    }
                                     if let Some(view) = this.installation.current_view_mut() {
-                                        view.abandon_confirmed = !view.abandon_confirmed;
+                                        view.abandon_confirmed = *checked;
                                     }
                                     cx.notify();
                                 })),
@@ -1121,12 +1126,6 @@ impl Workbench {
             }
         }
 
-        let running = panel
-            .current_install()
-            .map(|task| task.status)
-            .unwrap_or(TaskStatus::Idle)
-            == TaskStatus::Running
-            || status.active;
         if running {
             let progress = current_progress.as_ref();
             let detail = match progress {
@@ -1168,8 +1167,16 @@ impl Workbench {
                             Button::new("restore-install-cancel")
                                 .ghost()
                                 .small()
-                                .label("取消安装")
-                                .disabled(panel.current_install().is_some_and(|task| task.cancel_requested))
+                                .label(if post_install {
+                                    "停止任务"
+                                } else {
+                                    "取消安装"
+                                })
+                                .disabled(
+                                    panel
+                                        .current_install()
+                                        .is_some_and(|task| task.cancel_requested),
+                                )
                                 .tooltip("恢复阶段会先记录停止请求，再按句柄停止 QEMU 并写回状态")
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.cancel_installation_task(InstallationTask::Install, cx)
@@ -1180,51 +1187,31 @@ impl Workbench {
                     div()
                         .text_size(px(11.))
                         .text_color(cx.theme().muted_foreground)
-                        .child(if panel.current_install().is_some_and(|task| task.cancel_requested) {
-                            "正在取消；状态写回完成前任务仍显示为运行中。"
-                        } else {
-                            "取消不会删除已准备的 recovery 或已制作介质；发布/写盘边界由执行层说明。"
-                        }),
+                        .child(
+                            if panel
+                                .current_install()
+                                .is_some_and(|task| task.cancel_requested)
+                            {
+                                "正在取消；状态写回完成前任务仍显示为运行中。"
+                            } else {
+                                "停止后会保留系统盘与当前进度。"
+                            },
+                        ),
                 );
-        } else {
-            if let Some(offer) = status.retry.as_ref() {
-                if runtime_ready
-                    && status.may_launch
-                    && status.preparation_state == RestorePreparationState::Current
-                {
-                    body = body.child(self.render_retry_controls(*offer, cx));
-                } else {
-                    let reason = if status.may_launch
-                        && status.preparation_state == RestorePreparationState::Current
-                    {
-                        "运行环境尚未就绪；先处理上方绑定与校验，再回到本卡片重新确认重试。"
-                    } else {
-                        "需要先处理进程对账或机器变更，当前不能确认重试。"
-                    };
-                    body = body.child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .text_color(cx.theme().danger)
-                            .child(reason),
-                    );
-                }
-            } else if status.start_allowed() {
-                if runtime_ready {
-                    body = body.child(self.render_install_authorization(cx));
-                } else {
-                    body = body.child(Self::runtime_not_ready(cx));
-                }
-            } else if status.preparation_state != RestorePreparationState::Blocked
-                && status.reconciliation.may_launch()
-            {
-                body = body.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().warning)
-                        .child("当前状态没有可执行的安装步骤；查看进程对账与下一步。"),
-                );
-            }
+        } else if let Some(submit) = RestoreSubmit::from_status(status)
+            && panel
+                .current_status()
+                .is_some_and(|task| task.status == TaskStatus::Ready)
+        {
+            body = body.child(if !runtime_ready {
+                Self::runtime_not_ready(cx)
+            } else if submit.phase.is_post_install() {
+                Self::render_post_install_action(submit, cx)
+            } else if let Some(offer) = submit.retry {
+                self.render_retry_controls(submit, offer, cx)
+            } else {
+                self.render_install_authorization(submit, cx)
+            });
         }
 
         if let Some(error) = panel.current_install().and_then(|task| task.error.as_ref()) {
@@ -1239,7 +1226,11 @@ impl Workbench {
     /// Shared three-item consent block used by initial install and every retry.
     /// It always reads the current per-machine draft and never auto-checks a box;
     /// the caller decides which action becomes available after all three are set.
-    fn render_consent_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_consent_controls(
+        &self,
+        machine_id: taovm_domain::MachineId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let panel = &self.installation;
         let consent = panel.current_consent();
         let items = [
@@ -1261,34 +1252,35 @@ impl Workbench {
         ];
         let mut body = v_flex().w_full().gap_2();
         for (id, label, selected) in items {
-            body = body.child(
-                Button::new(id)
-                    .ghost()
-                    .compact()
-                    .selected(selected)
-                    .label(format!("{} {label}", if selected { "☑" } else { "☐" }))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        let Some(view) = this.installation.current_view_mut() else {
-                            return;
-                        };
-                        let draft = &mut view.consent;
-                        match id {
-                            "install-consent-terms" => draft.apple_terms = !draft.apple_terms,
-                            "install-consent-network" => {
-                                draft.network_signing = !draft.network_signing
-                            }
-                            _ => draft.trusted_source = !draft.trusted_source,
-                        }
-                        cx.notify();
-                    })),
-            );
+            body = body.child(Checkbox::new(id).checked(selected).label(label).on_change(
+                cx.listener(move |this, checked: &bool, _window, cx| {
+                    cx.stop_propagation();
+                    if this.installation.selected != Some(machine_id) {
+                        return;
+                    }
+                    let Some(view) = this.installation.current_view_mut() else {
+                        return;
+                    };
+                    let draft = &mut view.consent;
+                    match id {
+                        "install-consent-terms" => draft.apple_terms = *checked,
+                        "install-consent-network" => draft.network_signing = *checked,
+                        _ => draft.trusted_source = *checked,
+                    }
+                    cx.notify();
+                }),
+            ));
         }
         body.into_any_element()
     }
 
     /// Three explicit confirmations plus one start button. The confirmation is
     /// cleared by the view when the request starts; it is not a saved setting.
-    fn render_install_authorization(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_install_authorization(
+        &self,
+        submit: RestoreSubmit,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let panel = &self.installation;
         let consent = panel.current_consent();
         let missing = consent.missing();
@@ -1315,7 +1307,7 @@ impl Workbench {
                         "将使用已绑定的现有 IPSW 和单独的新系统盘；不会覆盖原盘、已有恢复目录或旧客户端数据。Apple 条款与授权需你自行确认，制作/恢复可能联网使用 Apple 签名服务。提交后三项确认立即清空；重试时必须重新逐项确认。",
                     ),
             )
-            .child(self.render_consent_controls(cx));
+            .child(self.render_consent_controls(submit.machine_id, cx));
         body = body.child(
             h_flex()
                 .w_full()
@@ -1351,11 +1343,8 @@ impl Workbench {
                         } else {
                             "三项授权确认不全；需要用户逐项勾选后才可开始"
                         })
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            let Some(machine) = this.selected_machine() else {
-                                return;
-                            };
-                            this.start_restore_install(&machine, cx);
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.start_restore_install(submit, cx);
                         })),
                 ),
         );
@@ -1368,6 +1357,7 @@ impl Workbench {
     /// previous confirmation; incomplete input disables the button with a reason.
     fn render_retry_controls(
         &self,
+        submit: RestoreSubmit,
         offer: RestoreRetryOffer,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1407,7 +1397,7 @@ impl Workbench {
                         offer.next_attempt.saturating_sub(1)
                     )),
             )
-            .child(self.render_consent_controls(cx));
+            .child(self.render_consent_controls(submit.machine_id, cx));
         if panel
             .current_install()
             .map(|task| task.status)
@@ -1423,23 +1413,19 @@ impl Workbench {
         }
         body = body
             .child(
-                Button::new("restore-retry-confirm")
-                    .ghost()
-                    .compact()
-                    .selected(retry_confirmed)
+                Checkbox::new("restore-retry-confirm")
+                    .checked(retry_confirmed)
                     .label(format!(
-                        "{} 我确认重试 {} 第 {} 次尝试（可能再次擦写系统盘）",
-                        if retry_confirmed { "☑" } else { "☐" },
-                        offer.phase.label(),
+                        "我确认第 {} 次恢复可能再次擦写系统盘",
                         offer.next_attempt
                     ))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
+                    .on_change(cx.listener(move |this, checked: &bool, _window, cx| {
+                        cx.stop_propagation();
+                        if this.installation.selected != Some(submit.machine_id) {
+                            return;
+                        }
                         if let Some(view) = this.installation.current_view_mut() {
-                            view.retry_confirmed_for = if view.retry_confirmed_for == Some(offer) {
-                                None
-                            } else {
-                                Some(offer)
-                            };
+                            view.check_retry(offer, *checked);
                         }
                         cx.notify();
                     })),
@@ -1473,15 +1459,49 @@ impl Workbench {
                             .label(label)
                             .disabled(!ready)
                             .tooltip("必须重新确认三项授权并确认当前尝试号后才可重试")
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                let Some(machine) = this.selected_machine() else {
-                                    return;
-                                };
-                                this.start_restore_install(&machine, cx);
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.start_restore_install(submit, cx);
                             })),
                     ),
             );
         body.into_any_element()
+    }
+
+    /// 单独的显式启动按钮确认安装后动作，使用原盘并绑定当前尝试。
+    fn render_post_install_action(submit: RestoreSubmit, cx: &mut Context<Self>) -> AnyElement {
+        let continued = if submit.phase == RestoreInstallPhase::FirstBoot {
+            "继续首次启动"
+        } else {
+            "继续设置"
+        };
+        let label = match submit.retry {
+            Some(offer) if submit.interrupted => {
+                format!("{continued} · 第 {} 次", offer.next_attempt)
+            }
+            Some(offer) => offer.confirm_label(),
+            None => continued.to_owned(),
+        };
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("使用已恢复的系统盘继续当前阶段。"),
+            )
+            .child(
+                Button::new("restore-post-install-start")
+                    .primary()
+                    .small()
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.start_restore_install(submit, cx)
+                    })),
+            )
+            .into_any_element()
     }
 
     /// The result summary is an event line, not a second state card: the stage

@@ -33,6 +33,190 @@ fn settings() -> SupervisorSettings {
     }
 }
 
+/// 生成两次失败和第三次已确认启动的设置助理，模拟工作台离开时仍记录 Running。
+fn third_setup_assistant_attempt() -> (Fixture, PreparedInstall) {
+    let (fixture, mut prepared) = prepared_fixture("third-setup-interrupted");
+    let mut planner = FakeBootPlanner::new();
+    for (phase, evidence) in [
+        (LaunchPhase::Restore, DEV_COMPLETE),
+        (LaunchPhase::FirstBoot, FRAME_READY),
+    ] {
+        crate::run_phase(
+            &mut prepared,
+            phase,
+            None,
+            &mut planner,
+            &mut FakeDriver::new(vec![evidence]).lines_at_exit(),
+            &fixture.cancel,
+            &mut |_| {},
+            &settings(),
+        )
+        .expect("reach Setup Assistant on the restored disk");
+    }
+    for attempt in 1..=3 {
+        let orchestrator = prepared.orchestrator_mut();
+        let spec = orchestrator
+            .begin_launch(LaunchPhase::SetupAssistant, Timestamp::now())
+            .expect("launch setup");
+        assert_eq!(spec.attempt, attempt);
+        orchestrator
+            .acknowledge_launch(LaunchAck {
+                permit_id: spec.permit.id,
+                pid: 4242,
+                started_at: Timestamp::now(),
+                qemu_args_sha256: spec.boot_plan_command.fingerprint(),
+                qmp_socket: spec.qemu.qmp_socket.clone(),
+                process_start_time: Some(1),
+                port_forwards: Vec::new(),
+                port_check_passed: true,
+            })
+            .expect("record acknowledged launch");
+        if attempt < 3 {
+            let (progress, offset) = orchestrator.read_serial_tail().expect("serial tail");
+            assert_eq!(
+                orchestrator
+                    .on_process_exit(Some(1), &progress, offset, Timestamp::now())
+                    .unwrap(),
+                ExitDecision::RetryAvailable {
+                    phase: LaunchPhase::SetupAssistant
+                }
+            );
+        }
+    }
+    (fixture, prepared)
+}
+
+/// 重开结算第三次设置助理残留的 Running，继续使用原系统盘和同一阶段。
+#[test]
+fn third_setup_assistant_attempt_reopens_and_continues_on_original_disk() {
+    let (fixture, prepared) = third_setup_assistant_attempt();
+    let original_restore = prepared.record().restore.clone();
+    let original_media = prepared.media_receipt().unwrap().clone();
+    let restored_disk = original_media.paths().system_raw;
+    drop(prepared);
+    use taovm_stambha::process::ProcessProbe;
+    assert!(matches!(
+        crate::reconcile::reconcile_with_probe(&fixture.machine_dir, &|_| {
+            ProcessProbe::Unavailable {
+                reason: "synthetic probe denial".to_owned(),
+            }
+        })
+        .unwrap(),
+        Reconciliation::Unknown { .. },
+    ));
+    assert!(matches!(
+        crate::reconcile::reconcile_with_probe(&fixture.machine_dir, &|_| ProcessProbe::NotRunning)
+            .expect("settle lost child"),
+        Reconciliation::ProcessGone {
+            decision: ExitDecision::Stopped,
+            ..
+        },
+    ));
+    let mut reopened = Orchestrator::open(&fixture.machine_dir).expect("reopen settled state");
+    assert_eq!(reopened.record().stage, Stage::SetupAssistant);
+    let post = reopened.record().post_install.as_ref().unwrap();
+    assert!(matches!(
+        post.process,
+        taovm_restore::state::ProcessState::Exited {
+            exit_code: None,
+            ..
+        }
+    ));
+    assert_eq!(post.attempt, 3);
+    assert!(matches!(
+        reopened.next_action().unwrap(),
+        taovm_restore::state::NextAction::RetrySetupAssistant
+    ));
+    let resumed = reopened
+        .begin_launch(LaunchPhase::SetupAssistant, Timestamp::now())
+        .expect("continue the same stage");
+    assert_eq!(resumed.attempt, 4);
+    assert_eq!(resumed.phase, LaunchPhase::SetupAssistant);
+    assert!(
+        resumed
+            .boot_plan_command
+            .args
+            .iter()
+            .any(|arg| arg == "--boot-volume")
+    );
+    assert!(
+        !resumed
+            .boot_plan_command
+            .args
+            .iter()
+            .any(|arg| arg == "--usb-image")
+    );
+    assert!(
+        resumed
+            .boot_plan_command
+            .args
+            .windows(2)
+            .any(|pair| { pair[0] == "--disk" && Path::new(&pair[1]) == restored_disk.as_path() })
+    );
+    assert_eq!(reopened.record().restore, original_restore);
+    assert_eq!(reopened.record().media.as_ref(), Some(&original_media));
+    drop(reopened);
+    fixture.cleanup();
+}
+
+/// 串口文件已不可读且进程确定退出时，按原偏移结算。明确的固件失败仍保留。
+#[test]
+fn third_setup_assistant_attempt_with_unreadable_serial_keeps_saved_evidence() {
+    use taovm_stambha::process::ProcessProbe;
+
+    for failed in [false, true] {
+        let (fixture, mut prepared) = third_setup_assistant_attempt();
+        let serial = prepared.layout().serial_log();
+        if failed {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&serial)
+                .unwrap()
+                .write_all(b"STELA FATAL synthetic firmware failure\n")
+                .unwrap();
+            prepared
+                .orchestrator_mut()
+                .poll_serial(Timestamp::now())
+                .unwrap();
+        }
+        std::fs::remove_file(&serial).unwrap();
+        drop(prepared);
+        let result = crate::reconcile::reconcile_with_probe(&fixture.machine_dir, &|_| {
+            ProcessProbe::NotRunning
+        })
+        .expect("settle exited child without new serial evidence");
+        assert!(matches!(result, Reconciliation::ProcessGone { .. }));
+        let reopened = Orchestrator::open(&fixture.machine_dir).unwrap();
+        assert!(
+            !reopened
+                .record()
+                .post_install
+                .as_ref()
+                .unwrap()
+                .process
+                .is_active()
+        );
+        if failed {
+            assert!(matches!(
+                reopened.next_action().unwrap(),
+                taovm_restore::state::NextAction::NeedsUserDecision { .. }
+            ));
+            assert_eq!(
+                reopened.record().last_error.as_ref().unwrap().code,
+                taovm_restore::ErrorCode::FirmwareFatal
+            );
+        } else {
+            assert!(matches!(
+                reopened.next_action().unwrap(),
+                taovm_restore::state::NextAction::RetrySetupAssistant
+            ));
+        }
+        drop(reopened);
+        fixture.cleanup();
+    }
+}
+
 /// 未 ACK 的 Launching 不能被猜成已退出；用户显式放弃时必须先通过 permit，
 /// 再由注入的进程事实决定是否存在可排除候选，且不会启动新进程。
 #[test]

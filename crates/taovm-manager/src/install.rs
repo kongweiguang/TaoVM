@@ -421,6 +421,13 @@ impl ManagerBackend {
         if !status.recovery_exists {
             return Ok(status);
         }
+        let (record, layout) = self.read_install_record(&machine_dir)?;
+        project_install_record(&mut status, &record, &layout);
+        if record.accelerator_policy == taovm_restore::state::AcceleratorPolicy::TcgCompatibility {
+            status
+                .notes
+                .push("本机恢复使用显式 TCG 兼容策略（隔离验收）；默认 WHPX 路径未改变".to_owned());
+        }
 
         // 正常运行会话持有 recovery 的 OS 锁；在此调用 reconcile 会得到“另一个
         // 进程持有”，对用户没有意义。这里直接说明冲突来源，并禁止再次安装。
@@ -445,37 +452,6 @@ impl ManagerBackend {
         if let Some(active) = self.active_install(machine_id) {
             status.active = true;
             status.progress = Some(active.progress.snapshot());
-            // 活跃会话持有 recovery 锁，不能 reconcile；但状态文件是原子替换的，
-            // 可以无锁读取介质回执与重试提议，避免运行中把“已制作”显示成“未制作”。
-            if let Ok((record, layout)) = self.read_install_record(&machine_dir) {
-                status.preparation_revision = Some(record.revision);
-                status.media_ready = record.media.is_some();
-                status.media_label = if status.media_ready {
-                    "已制作（安装尚未完成）".to_owned()
-                } else {
-                    "未制作".to_owned()
-                };
-                status.media_receipt_sha256 = record
-                    .media
-                    .as_ref()
-                    .map(|receipt| receipt.receipt_sha256.clone());
-                status.accelerator_policy = map_accelerator_policy(record.accelerator_policy);
-                if record.accelerator_policy
-                    == taovm_restore::state::AcceleratorPolicy::TcgCompatibility
-                {
-                    status.notes.push(
-                        "本机恢复使用显式 TCG 兼容策略（隔离验收）；默认 WHPX 路径未改变"
-                            .to_owned(),
-                    );
-                }
-                let action = record.next_action(&layout).unwrap_or_else(|error| {
-                    NextAction::NeedsUserDecision {
-                        reason: error.diagnostic.message,
-                        diagnostic: None,
-                    }
-                });
-                status.retry = retry_offer(&record, &action);
-            }
             status.reconciliation = RestoreReconciliationKind::Idle;
             status.reconciliation_detail = format!(
                 "本进程内的后台任务正在运行（{} 秒），已持有恢复锁",
@@ -488,33 +464,6 @@ impl ManagerBackend {
             return Ok(status);
         }
 
-        let (record, layout) = self.read_install_record(&machine_dir)?;
-        status.preparation_revision = Some(record.revision);
-        status.media_ready = record.media.is_some();
-        status.media_label = if status.media_ready {
-            "已制作（安装尚未完成）".to_owned()
-        } else {
-            "未制作".to_owned()
-        };
-        status.media_receipt_sha256 = record
-            .media
-            .as_ref()
-            .map(|receipt| receipt.receipt_sha256.clone());
-        status.accelerator_policy = map_accelerator_policy(record.accelerator_policy);
-        if record.accelerator_policy == taovm_restore::state::AcceleratorPolicy::TcgCompatibility {
-            status
-                .notes
-                .push("本机恢复使用显式 TCG 兼容策略（隔离验收）；默认 WHPX 路径未改变".to_owned());
-        }
-        let action =
-            record
-                .next_action(&layout)
-                .unwrap_or_else(|error| NextAction::NeedsUserDecision {
-                    reason: error.diagnostic.message,
-                    diagnostic: None,
-                });
-        status.retry = retry_offer(&record, &action);
-
         match reconcile(&machine_dir) {
             Ok(reconciliation) => {
                 let (kind, detail) = reconcile_kind(&reconciliation);
@@ -525,20 +474,8 @@ impl ManagerBackend {
                 if matches!(reconciliation, Reconciliation::ProcessGone { .. }) {
                     // 对账已写入退出事实；重新读取阶段与重试提议，避免显示旧值。
                     let (record, layout) = self.read_install_record(&machine_dir)?;
-                    status.preparation_revision = Some(record.revision);
-                    status.accelerator_policy = map_accelerator_policy(record.accelerator_policy);
-                    status.stage = Some(record.stage.as_str().to_owned());
-                    status.stage_label = stage_label(record.stage).to_owned();
-                    status.installation_label =
-                        installation_label(record.stage, record.media.is_some());
-                    let action = record.next_action(&layout).unwrap_or_else(|error| {
-                        NextAction::NeedsUserDecision {
-                            reason: error.diagnostic.message,
-                            diagnostic: None,
-                        }
-                    });
-                    status.next_action = next_action_text(&action);
-                    status.retry = retry_offer(&record, &action);
+                    project_install_record(&mut status, &record, &layout);
+                    status.pending_launch = pending_launch(&record, &detail);
                 }
             }
             Err(error) if error.code() == taovm_restore::ErrorCode::MachineBusy => {
@@ -603,7 +540,7 @@ impl ManagerBackend {
             )
             .with_hint("Linux/Windows 目前只支持镜像识别、校验与建机绑定；尚未接入安装执行"));
         }
-        if !request.consent.all_confirmed() {
+        if request.post_install.is_none() && !request.consent.all_confirmed() {
             return Err(ServiceError::new(
                 ServiceErrorCode::RestoreInstallAuthorizationRequired,
                 "制作安装介质与联网签名需要三项明确确认",
@@ -653,7 +590,7 @@ impl ManagerBackend {
             ) => {
                 return Err(ServiceError::new(
                     ServiceErrorCode::RestoreInstallBlocked,
-                    "当前记录还有未确认/仍在运行的启动许可，不能开始新的安装",
+                "当前记录还有未确认或仍在运行的启动许可，暂不能再次启动",
                 )
                 .with_hint("回到恢复状态卡片完成进程对账；未确认启动可按安全入口处理，已证明运行的进程必须等待/关闭"));
             }
@@ -687,19 +624,23 @@ impl ManagerBackend {
         let _bridge = CancelBridge::new(cancel.clone(), install_cancel.clone());
 
         let mode = install_mode(request.mode);
-        let authorization = InstallAuthorization::explicit(
-            request.machine_id.as_uuid(),
-            mode,
-            MediaAuthorization {
-                user_confirmed_terms: true,
-                network_confirmed: true,
-                trusted_source_confirmed: true,
-            },
-            Timestamp::now(),
-        )
-        .map_err(|error| {
-            map_restore_error(error, ServiceErrorCode::RestoreInstallAuthorizationRequired)
-        })?;
+        let authorization = if request.post_install.is_some() {
+            InstallAuthorization::post_install(request.machine_id.as_uuid(), mode, Timestamp::now())
+        } else {
+            InstallAuthorization::explicit(
+                request.machine_id.as_uuid(),
+                mode,
+                MediaAuthorization {
+                    user_confirmed_terms: true,
+                    network_confirmed: true,
+                    trusted_source_confirmed: true,
+                },
+                Timestamp::now(),
+            )
+            .map_err(|error| {
+                map_restore_error(error, ServiceErrorCode::RestoreInstallAuthorizationRequired)
+            })?
+        };
 
         progress.emit(RestoreInstallProgress::new(
             RestoreInstallPhase::VerifyingIpsw,
@@ -757,16 +698,29 @@ impl ManagerBackend {
             format!("已打开恢复目录（{}）", open_report.stage.as_str()),
         ));
 
-        // 已经到达 Ready 的机器不需要再次探测宿主、制作介质或启动 QEMU；直接返回
-        // 状态机结论，避免因当前 WHPX/内存不足而把一个已完成的恢复误报为失败。
+        // 在独占锁内检查提交目标，再允许制作介质或启动。过期的安装后请求绝不能回落。
+        let action = open_report.next_action;
+        let offer = checked_launch_offer(install.record(), &action, &request)?;
+        // 已到 Ready 的普通查询式调用只返回状态机结论。
         if install.record().stage.is_terminal_success() {
             let result = result_from_state(&install, false, false, false, None, Vec::new());
             drop(guard);
             return Ok(result);
         }
 
+        if offer.is_some() && request.retry.is_none() {
+            return Ok(result_from_state(
+                &install,
+                false,
+                true,
+                cancel.is_cancelled(),
+                None,
+                Vec::new(),
+            ));
+        }
+
         let mut media_built = false;
-        if install.media_receipt().is_none() {
+        if matches!(action, NextAction::BuildMedia { .. }) {
             progress.emit(RestoreInstallProgress::new(
                 RestoreInstallPhase::VerifyingIpsw,
                 "制作介质前重新计算 IPSW 摘要",
@@ -792,40 +746,6 @@ impl ManagerBackend {
         let host = self.host_facts_for_preflight(cancel, true)?;
         install.update_host_facts(host);
 
-        let action = install
-            .next_action()
-            .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallFailed))?;
-        let offer = retry_offer(install.record(), &action);
-        if let Some(offer) = offer {
-            let Some(confirmation) = request.retry.as_ref() else {
-                return Ok(result_from_state(
-                    &install,
-                    media_built,
-                    true,
-                    cancel.is_cancelled(),
-                    None,
-                    Vec::new(),
-                ));
-            };
-            // 绑定机器、模式、准备修订、阶段与界面展示的具体尝试号。旧页面或
-            // 另一个实例推进状态后，任何一项不同都以“确认已过期”拒绝。
-            let expected = offer.confirmation(request.machine_id, request.mode);
-            if *confirmation != expected
-                || !retry_confirmation_matches(install.record(), request.mode, offer, confirmation)
-            {
-                return Err(ServiceError::new(
-                    ServiceErrorCode::RestoreInstallBlocked,
-                    "重试确认已过期：机器、模式、准备修订、阶段或尝试号与当前状态不一致",
-                )
-                .with_hint("刷新恢复状态，重新查看重试提议并再次确认；旧确认不会被重放"));
-            }
-        } else if request.retry.is_some() {
-            return Err(ServiceError::new(
-                ServiceErrorCode::RestoreInstallBlocked,
-                "当前没有需要确认的破坏性重试",
-            )
-            .with_hint("刷新安装状态后按最新步骤操作；不要重复提交旧的重试确认"));
-        }
         let retry = offer
             .map(|offer| {
                 RetryAuthorization::explicit(
@@ -996,6 +916,43 @@ fn status_from_preparation(
         "尚无恢复目录".to_owned()
     };
     status
+}
+
+/// 从同一份记录和下一步动作生成展示与门禁，避免把进程空闲解释为可安装。
+fn project_install_record(
+    status: &mut RestoreInstallStatus,
+    record: &InstallRecord,
+    layout: &taovm_restore::layout::RecoveryLayout,
+) {
+    status.stage = Some(record.stage.as_str().to_owned());
+    status.stage_label = stage_label(record.stage).to_owned();
+    status.preparation_revision = Some(record.revision);
+    status.accelerator_policy = map_accelerator_policy(record.accelerator_policy);
+    status.post_install_phase = record
+        .restored_post_install_phase()
+        .map(launch_phase_to_install);
+    status.post_install_interrupted = record.can_resume_interrupted_post_install();
+    status.installation_label = installation_label(record);
+    status.media_ready = record.media.is_some();
+    status.media_label = if status.media_ready {
+        "已制作"
+    } else {
+        "未制作"
+    }
+    .to_owned();
+    status.media_receipt_sha256 = record
+        .media
+        .as_ref()
+        .map(|receipt| receipt.receipt_sha256.clone());
+    let action = record.next_action(layout).ok();
+    status.start_phase = action.as_ref().and_then(start_phase);
+    status.retry = action
+        .as_ref()
+        .and_then(|action| retry_offer(record, action));
+    status.next_action = action.as_ref().map_or_else(
+        || "无法计算下一步，请重新读取恢复状态".to_owned(),
+        |action| install_next_action_text(record, action),
+    );
 }
 
 /// 把内部持久化策略映射为应用层只读状态字段，避免 UI/验收端解析 notes 文本。
@@ -1303,22 +1260,109 @@ fn retry_offer(record: &InstallRecord, action: &NextAction) -> Option<RestoreRet
         }),
         NextAction::RetryFirstBoot => Some(RestoreRetryOffer {
             phase: RestoreInstallPhase::FirstBoot,
-            next_attempt: record
-                .post_install
-                .as_ref()
-                .map_or(1, |post| post.attempt.saturating_add(1)),
+            next_attempt: record.post_install.as_ref()?.attempt.checked_add(1)?,
             preparation_revision: record.revision,
         }),
         NextAction::RetrySetupAssistant => Some(RestoreRetryOffer {
             phase: RestoreInstallPhase::SetupAssistant,
-            next_attempt: record
-                .post_install
-                .as_ref()
-                .map_or(1, |post| post.attempt.saturating_add(1)),
+            next_attempt: record.post_install.as_ref()?.attempt.checked_add(1)?,
             preparation_revision: record.revision,
         }),
         _ => None,
     }
+}
+
+/// 普通开始动作由状态机给出。终态、用户处理及对账动作没有提交阶段。
+fn start_phase(action: &NextAction) -> Option<RestoreInstallPhase> {
+    match action {
+        NextAction::BuildMedia { .. } | NextAction::LaunchRestore => {
+            Some(RestoreInstallPhase::Restore)
+        }
+        NextAction::LaunchFirstBoot => Some(RestoreInstallPhase::FirstBoot),
+        NextAction::LaunchSetupAssistant => Some(RestoreInstallPhase::SetupAssistant),
+        _ => None,
+    }
+}
+
+/// 核对锁内的阶段、原盘恢复证据、修订与尝试号。任何重试都在制作介质之前验证。
+fn checked_launch_offer(
+    record: &InstallRecord,
+    action: &NextAction,
+    request: &RestoreInstallRequest,
+) -> Result<Option<RestoreRetryOffer>, ServiceError> {
+    let offer = retry_offer(record, action);
+    let current_phase = offer
+        .map(|offer| offer.phase)
+        .or_else(|| start_phase(action));
+    if let Some(target) = request.post_install
+        && (!target.phase.is_post_install()
+            || record.machine_id != request.machine_id.as_uuid()
+            || current_phase != Some(target.phase)
+            || record
+                .restored_post_install_phase()
+                .map(launch_phase_to_install)
+                != Some(target.phase)
+            || record.revision != target.preparation_revision
+            || offer.is_some() != request.retry.is_some())
+    {
+        return Err(ServiceError::new(
+            ServiceErrorCode::RestoreInstallBlocked,
+            "安装后启动目标已变化或缺少恢复完成证据",
+        )
+        .with_hint("刷新状态后重新选择首次启动或设置助理"));
+    }
+    if let Some(confirmation) = request.retry.as_ref()
+        && !offer.is_some_and(|offer| {
+            *confirmation == offer.confirmation(request.machine_id, request.mode)
+                && retry_confirmation_matches(record, request.mode, offer, confirmation)
+        })
+    {
+        return Err(ServiceError::new(
+            ServiceErrorCode::RestoreInstallBlocked,
+            "重试确认与当前机器、模式、修订、阶段或尝试号不一致",
+        )
+        .with_hint("刷新恢复状态后重新确认当前尝试"));
+    }
+    if current_phase.is_none() && !matches!(action, NextAction::Done { .. }) {
+        return Err(ServiceError::new(
+            ServiceErrorCode::RestoreInstallBlocked,
+            install_next_action_text(record, action),
+        ));
+    }
+    Ok(offer)
+}
+
+/// 以持久化的次数解释阻断并保留原有错误，避免超限显示为可重试。
+pub(crate) fn install_next_action_text(record: &InstallRecord, action: &NextAction) -> String {
+    if matches!(action, NextAction::NeedsUserDecision { .. })
+        && record.launch_attempt_limit_reached()
+    {
+        return match &record.last_error {
+            Some(diagnostic) => format!(
+                "已达本阶段尝试上限。请检查保留的系统盘和日志。{}",
+                terminal_diagnostic_text(diagnostic)
+            ),
+            None => "已达本阶段尝试上限。请检查保留的系统盘和日志。".to_owned(),
+        };
+    }
+    if record.stage == Stage::Failed
+        && matches!(
+            action,
+            NextAction::RetryFirstBoot | NextAction::RetrySetupAssistant
+        )
+    {
+        return "固件启动失败。请修复启动配置后，使用原系统盘重试当前阶段。".to_owned();
+    }
+    if record.can_resume_interrupted_post_install() {
+        match action {
+            NextAction::RetryFirstBoot => return "首次启动已停止。可使用原系统盘继续。".to_owned(),
+            NextAction::RetrySetupAssistant => {
+                return "设置已中断。可使用原系统盘继续。".to_owned();
+            }
+            _ => {}
+        }
+    }
+    next_action_text(action)
 }
 
 /// 组装结果；所有字段来自持久化记录与本次监督报告。
@@ -1339,9 +1383,9 @@ fn result_from_state(
         stage_label: stage_label(record.stage).to_owned(),
         next_action: action
             .as_ref()
-            .map(next_action_text)
+            .map(|action| install_next_action_text(record, action))
             .unwrap_or_else(|| "无法计算下一步；请重新读取安装状态".to_owned()),
-        installation_label: installation_label(record.stage, record.media.is_some()),
+        installation_label: installation_label(record),
         media_built,
         retry_required,
         retry: action
@@ -1392,14 +1436,16 @@ pub(crate) fn restore_install_activity(
     }
 }
 
-/// 安装状态里的“未安装/就绪”文案必须由状态机阶段决定。
-fn installation_label(stage: Stage, media_ready: bool) -> String {
-    if stage.is_terminal_success() {
-        "恢复阶段已到达就绪；系统安装结果仍需实际验收".to_owned()
-    } else if media_ready {
-        "未安装（介质已制作，安装尚未完成）".to_owned()
+/// 准备、恢复执行和结果使用同一份显示事实，恢复完成后保留原盘阶段提示。
+pub(crate) fn installation_label(record: &InstallRecord) -> String {
+    if record.stage.is_terminal_success() {
+        "系统已就绪".to_owned()
+    } else if record.restored_post_install_phase().is_some() {
+        "系统已恢复，待完成首次设置".to_owned()
+    } else if record.media.is_some() {
+        "系统恢复尚未完成".to_owned()
     } else {
-        "未安装（恢复准备不等于安装完成）".to_owned()
+        "系统尚未恢复".to_owned()
     }
 }
 
@@ -1576,11 +1622,10 @@ mod tests {
         assert_eq!(phase_from_code(255), RestoreInstallPhase::CheckingRuntime);
     }
 
-    /// 重试提议必须绑定阶段和下一次尝试号；普通启动动作不产生提议。
-    #[test]
-    fn retry_offer_uses_persisted_attempt() {
+    /// 不分配真实资源的记录，用于验证管理器的状态与请求门禁。
+    fn example_install_record() -> InstallRecord {
         let id = MachineId::new_v4().as_uuid();
-        let mut record = InstallRecord::new(
+        InstallRecord::new(
             id,
             "测试".to_owned(),
             Timestamp::from_unix_ms(0),
@@ -1642,7 +1687,13 @@ mod tests {
                 operations_empty: true,
                 image: None,
             },
-        );
+        )
+    }
+
+    /// 重试提议必须绑定阶段和下一次尝试号；普通启动动作不产生提议。
+    #[test]
+    fn retry_offer_uses_persisted_attempt() {
+        let mut record = example_install_record();
         record.restore = Some(taovm_restore::state::RestoreAttempt {
             attempt: 2,
             started_at: Timestamp::from_unix_ms(0),
@@ -1712,11 +1763,62 @@ mod tests {
         ));
     }
 
-    /// 未安装文案不能因为介质制作完成就变成“已安装”。
+    /// 介质阶段仍需完成恢复。只有 Ready 可报告系统就绪。
     #[test]
     fn media_ready_is_not_installed() {
-        assert!(installation_label(Stage::MediaReady, true).contains("未安装"));
-        assert!(installation_label(Stage::Ready, true).contains("仍需实际验收"));
+        let mut record = example_install_record();
+        record.stage = Stage::MediaReady;
+        assert_ne!(installation_label(&record), "系统已就绪");
+        record.stage = Stage::Ready;
+        assert_eq!(installation_label(&record), "系统已就绪");
+    }
+
+    /// 使用无介质授权的安装后请求绝不能进入恢复或校验后误制作新介质。
+    #[test]
+    fn post_install_target_cannot_fall_back_to_restore() {
+        use taovm_application::RestorePostInstallTarget;
+        let record = example_install_record();
+        for phase in [
+            RestoreInstallPhase::FirstBoot,
+            RestoreInstallPhase::SetupAssistant,
+        ] {
+            let request = RestoreInstallRequest::continue_post_install(
+                MachineId::from_uuid(record.machine_id),
+                RestoreMode::Development,
+                RestorePostInstallTarget {
+                    phase,
+                    preparation_revision: record.revision,
+                },
+                None,
+            );
+            assert!(!request.consent.all_confirmed());
+            for action in [
+                NextAction::BuildMedia {
+                    command: taovm_restore::command::ProcessCommand {
+                        program: PathBuf::from("synthetic"),
+                        args: Vec::new(),
+                        cwd: PathBuf::new(),
+                        path_prepend: Vec::new(),
+                        env: Default::default(),
+                        stdout_path: None,
+                        stderr_path: None,
+                        timeout_ms: 1,
+                    },
+                    receipt_path: PathBuf::new(),
+                },
+                NextAction::LaunchRestore,
+                NextAction::RetryRestore,
+                NextAction::LaunchFirstBoot,
+                NextAction::LaunchSetupAssistant,
+            ] {
+                assert_eq!(
+                    checked_launch_offer(&record, &action, &request)
+                        .unwrap_err()
+                        .code(),
+                    ServiceErrorCode::RestoreInstallBlocked
+                );
+            }
+        }
     }
 
     /// 三项确认全部为 true 才允许通过应用层前置检查；该测试不触碰磁盘。

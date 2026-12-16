@@ -8,7 +8,6 @@
 //! ordering are view preferences persisted by the parent, not fields on the
 //! machine aggregate.
 
-use super::installation::TaskStatus;
 use super::{DetailTab, LifecycleAction, ToastKind, Workbench, WorkspacePage, disabled_menu_item};
 use crate::model::LayoutMetrics;
 use crate::{
@@ -755,7 +754,7 @@ impl Workbench {
         let state = machine.state();
         let sort = self.preferences.sort;
         let console_active = self.console_active(id);
-        let install_ready = self.install_ready(id);
+        let install_entry = self.install_entry(id);
         let ubuntu_menu = self.ubuntu_menu_state(id);
         let context_machine = machine.clone();
         let menu_weak = cx.entity().downgrade();
@@ -803,7 +802,7 @@ impl Workbench {
                         sort,
                         state,
                         console_active,
-                        install_ready,
+                        install_entry,
                         ubuntu: ubuntu_menu,
                     },
                 );
@@ -1061,13 +1060,9 @@ impl Workbench {
     /// 侧栏行、图标栏与页头都要据此决定“打开桌面”是否可用；集中一处避免三份
     /// 表达式各自漂移（已有实现里就出现过只看安装任务、漏掉桌面会话的写法）。
     pub(super) fn console_active(&self, id: MachineId) -> bool {
-        self.installation.view(id).is_some_and(|view| {
-            view.status
-                .value
-                .as_ref()
-                .is_some_and(|status| status.active)
-                || view.install.status == TaskStatus::Running
-        })
+        self.installation
+            .view(id)
+            .is_some_and(|view| view.install_running())
     }
 
     /// One machine row, or the inline rename editor when this row is being
@@ -1085,7 +1080,7 @@ impl Workbench {
         let id = machine.id();
         let selected = self.selected == Some(id);
         let console_active = self.console_active(id);
-        let install_ready = self.install_ready(id);
+        let install_entry = self.install_entry(id);
         let ubuntu_menu = self.ubuntu_menu_state(id);
         let renaming = self
             .rename
@@ -1245,7 +1240,7 @@ impl Workbench {
                         sort,
                         state,
                         console_active,
-                        install_ready,
+                        install_entry,
                         ubuntu: ubuntu_menu,
                     },
                 );
@@ -1971,8 +1966,8 @@ pub(super) struct MachineMenuContext {
     pub sort: MachineSort,
     pub state: LifecycleState,
     pub console_active: bool,
-    /// `None` = 安装状态尚未读取/读取失败；`Some(false)` 才把启动改成“去安装”。
-    pub install_ready: Option<bool>,
+    /// 持久化阶段对应的导航入口，供菜单与页头共用。
+    pub install_entry: Option<&'static str>,
     /// Ubuntu 机器的入口事实；其它家族为 None。
     pub ubuntu: Option<super::ubuntu::UbuntuMenuState>,
 }
@@ -1989,7 +1984,7 @@ pub(super) fn machine_menu(
         sort,
         state,
         console_active,
-        install_ready,
+        install_entry,
         ubuntu,
     } = context;
     let id = machine.id();
@@ -2003,9 +1998,7 @@ pub(super) fn machine_menu(
     // 启动入口只做结构性判断：运行时已绑定、状态已结算。真正的证据（安装 Ready、
     // 介质/运行时闸门、WHPX）由引擎在启动前重新探测；这里不能先替它下结论。
     let can_start = macos_installation && settled && machine.runtime().is_some();
-    // 已经读到安装状态且未到 Ready：入口改为“去安装”，不直接发起一次注定失败
-    // 的启动。`None` 表示尚未读/读取失败，不能据此把入口藏起来。
-    let needs_install = macos_installation && settled && install_ready == Some(false);
+    let install_entry = install_entry.filter(|_| macos_installation && settled);
     // 意图态由正在执行的用例拥有；引擎仍在执行时后端会拒绝恢复。
     let intent = state.is_intent();
     let running = state == LifecycleState::Running;
@@ -2058,8 +2051,8 @@ pub(super) fn machine_menu(
         } else {
             disabled_menu_item("打开桌面", "没有正在运行的控制台会话")
         })
-        .item(if needs_install {
-            PopupMenuItem::new("去安装…").on_click(move |_, window, cx| {
+        .item(if let Some(label) = install_entry {
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
                 let _ = guide_weak.update(cx, |this, cx| this.guide_to_install(id, window, cx));
             })
         } else if can_start {

@@ -429,7 +429,9 @@ fn validate_reopened_status(
     if status.active {
         return Err("重开后仍报告活动安装会话；禁止按成功验收".to_owned());
     }
-    if status.pending_launch.is_some() || !status.may_launch || !status.start_allowed() {
+    let can_continue =
+        status.start_allowed() || status.retry_allowed() || expected_stage == "ready";
+    if status.pending_launch.is_some() || !status.may_launch || !can_continue {
         return Err(format!(
             "重开后存在未确认/未回收启动或不可启动：pending={} may_launch={} start_allowed={} reconciliation={:?}",
             status.pending_launch.is_some(),
@@ -448,7 +450,9 @@ fn validate_reopened_status(
             status.reconciliation
         ));
     }
-    if status.retry.is_some() || status.stage.as_deref() != Some(expected_stage) {
+    if status.stage.as_deref() != Some(expected_stage)
+        || (expected_stage == "ready" && status.retry.is_some())
+    {
         return Err(format!(
             "重开后阶段不符合预期：expected={expected_stage} actual={:?} retry={}",
             status.stage,
@@ -665,7 +669,7 @@ fn run(args: Args) -> Result<(), String> {
     );
     let setup_seen = observer.setup_assistant_seen.load(Ordering::SeqCst);
     let timed_requested = timed_stop_requested.load(Ordering::SeqCst);
-    let clean_result = result.fault.is_none() && !result.retry_required && result.retry.is_none();
+    let clean_result = result.fault.is_none() && !result.retry_required;
     let phases_clean =
         !result.phases.is_empty() && result.phases.iter().all(|phase| phase.cleaned_up);
     let last_user_cancelled = result
@@ -673,8 +677,11 @@ fn run(args: Args) -> Result<(), String> {
         .last()
         .and_then(|phase| phase.stop_reason.as_deref())
         == Some("user_cancelled");
-    let accepted_ready =
-        result.reached_ready() && !result.cancelled && clean_result && phases_clean;
+    let accepted_ready = result.reached_ready()
+        && !result.cancelled
+        && result.retry.is_none()
+        && clean_result
+        && phases_clean;
     let expected_setup_stop = matches!(args.stop, StopPlan::OnSetupAssistant)
         && setup_seen
         && result.cancelled
@@ -727,6 +734,9 @@ fn run(args: Args) -> Result<(), String> {
     println!("reopen_status:");
     print_status(&status)?;
     validate_reopened_status(&status, &result.stage, args.accelerator_policy)?;
+    if status.retry != result.retry {
+        return Err("重开后重试提议与受控停止时的结果不一致".to_owned());
+    }
     println!(
         "acceptance: accelerator_policy={} setup_assistant_seen={} controlled_stop={} reached_ready={} source_unchanged=true",
         status.accelerator_policy.as_str(),

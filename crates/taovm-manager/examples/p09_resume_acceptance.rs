@@ -4,7 +4,8 @@
 //!
 //! 只接受现有隔离数据根及 Backend 当前提出的安装后重试；恢复完成证据、阶段、
 //! 重试次数和准备修订必须一致。此入口不准备恢复、不制作介质、不请求恢复重试。
-//! 安装后 FirmwareFatal 终态仅在进程已结算时支持显式同阶段重试。
+//! 安装后 FirmwareFatal 终态仅在进程已结算时支持显式同阶段重试。三项确认参数
+//! 保留给既有验收命令。实际请求仅授权从原系统盘启动。
 //! `Manager::open` 和 Backend 对账可能更新管理状态；应先关闭其他管理器，由用户
 //! 显式确认后再运行。看到设置助理后按既有取消路径停止，保留现场供用户接管。
 //!
@@ -23,19 +24,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use taovm_application::{
     CancelToken, InstallConsent, RestoreInstallObserver, RestoreInstallPhase,
-    RestoreInstallProgress, RestoreInstallRequest, RestoreInstallStatus, RestorePreparationState,
+    RestoreInstallProgress, RestoreInstallRequest, RestoreInstallStatus, RestorePostInstallTarget,
     RestoreRetryConfirmation,
 };
 use taovm_domain::MachineId;
 use taovm_manager::Manager;
 use taovm_restore::state::InstallRecord;
 
-/// 每次续接都必须重新提供机器、重试次数和三项授权，不能沿用旧确认。
+/// 每次续接须显式提供机器和本次提议中的尝试号。
 struct Args {
     data_root: PathBuf,
     machine_id: MachineId,
     retry_attempt: u32,
-    consent: InstallConsent,
 }
 
 /// 只接收任务指定的参数；重复、缺失和非规范值均在打开数据根之前拒绝。
@@ -89,7 +89,6 @@ fn parse_args(raw: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
         data_root,
         machine_id,
         retry_attempt,
-        consent,
     })
 }
 
@@ -143,14 +142,9 @@ fn validate_resume(
         _ => return Err(format!("不是已恢复的安装后阶段：{:?}", status.stage)),
     };
     if status.machine_id != args.machine_id
-        || !status.recovery_exists
         || !status.media_ready
         || !status.digest_verified
-        || status.preparation_state != RestorePreparationState::Current
-        || status.active
-        || status.pending_launch.is_some()
-        || !status.may_launch
-        || !status.reconciliation.may_launch()
+        || !status.retry_allowed()
     {
         return Err("恢复状态、介质、摘要或进程对账不允许安全续接；请手动检查".to_owned());
     }
@@ -264,8 +258,15 @@ fn run(args: Args) -> Result<(), String> {
         setup_seen: AtomicBool::new(false),
         unexpected_restore: AtomicBool::new(false),
     });
-    let request =
-        RestoreInstallRequest::new(args.machine_id, mode, args.consent, Some(confirmation));
+    let request = RestoreInstallRequest::continue_post_install(
+        args.machine_id,
+        mode,
+        RestorePostInstallTarget {
+            phase: confirmation.phase,
+            preparation_revision: confirmation.preparation_revision,
+        },
+        Some(confirmation),
+    );
     let result = match backend.run_restore_install(request, &cancel, observer.clone()) {
         Ok(result) => result,
         Err(error) => {
@@ -312,13 +313,14 @@ fn run(args: Args) -> Result<(), String> {
         || result.media_built
         || !result.cancelled
         || result.retry_required
-        || result.retry.is_some()
         || result.fault.is_some()
         || result.stage != "setup_assistant"
         || after.stage.as_deref() != Some("setup_assistant")
         || after.mode != Some(mode)
         || after.accelerator_policy != status.accelerator_policy
-        || !after.start_allowed()
+        || !after.post_install_interrupted
+        || !(after.start_allowed() || after.retry_allowed())
+        || result.retry != after.retry
         || after.pending_launch.is_some()
         || !after.reconciliation.may_launch()
     {

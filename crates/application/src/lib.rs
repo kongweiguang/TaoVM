@@ -124,7 +124,8 @@ pub use install::{
     InstallConsent, NoopRestoreInstallObserver, RestoreInstallObserver, RestoreInstallPhase,
     RestoreInstallProgress, RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus,
     RestoreLaunchAbandonRequest, RestorePendingLaunch, RestorePhaseSummary,
-    RestoreReconciliationKind, RestoreRetryConfirmation, RestoreRetryOffer,
+    RestorePostInstallTarget, RestoreReconciliationKind, RestoreRetryConfirmation,
+    RestoreRetryOffer,
 };
 pub use management::{
     MachineDeletionPlan, MachineDeletionReceipt, MachineDeletionRequest, MachineDirectoryOpen,

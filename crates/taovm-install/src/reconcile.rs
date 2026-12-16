@@ -190,7 +190,7 @@ pub(crate) fn reconcile_with_probe(
         ProcessClassification::Gone => {
             // 进程已不在；先扫描串口，再让状态机依据证据决定后续。退出码未知是
             // 诚实事实：调用方不能把 None 当成 0。
-            let (progress, serial_bytes) = final_serial_or_terminal(&orchestrator)?;
+            let (progress, serial_bytes) = final_serial_or_terminal(&orchestrator, true)?;
             let decision = orchestrator.on_process_exit(
                 None,
                 &progress,
@@ -207,9 +207,12 @@ pub(crate) fn reconcile_with_probe(
     }
 }
 
-/// 串口不可读时仅对已有终态和已保存证据使用原偏移结算；活动阶段必须继续
-/// 返回原始错误，不能用缺失证据猜测成功或自动重试。
-fn final_serial_or_terminal(orchestrator: &Orchestrator) -> Result<(SerialProgress, u64)> {
+/// 进程已证实退出时可用已保存进度结算原盘上的安装后会话。恢复仍要求实际尾读，
+/// 终态沿用旧证据。日志缺失不会产生任何新的成功证据。
+fn final_serial_or_terminal(
+    orchestrator: &Orchestrator,
+    confirmed_process_gone: bool,
+) -> Result<(SerialProgress, u64)> {
     match orchestrator.read_serial_tail() {
         Ok(value) => Ok(value),
         Err(error) => {
@@ -219,6 +222,21 @@ fn final_serial_or_terminal(orchestrator: &Orchestrator) -> Result<(SerialProgre
                 && let Some((_, offset)) = record.serial_attempt_cursor()
             {
                 return Ok((previous.clone(), offset));
+            }
+            if confirmed_process_gone
+                && error.code() == ErrorCode::SerialUnreadable
+                && record.restored_post_install_phase().is_some()
+                && record
+                    .post_install
+                    .as_ref()
+                    .is_some_and(|post| post.process.is_running())
+                && let Some((mode, offset)) = record.serial_attempt_cursor()
+            {
+                let progress = record
+                    .last_progress()
+                    .cloned()
+                    .unwrap_or_else(|| SerialProgress::new(mode));
+                return Ok((progress, offset));
             }
             Err(error)
         }
@@ -497,7 +515,7 @@ pub(crate) fn abandon_unreconciled_launch_with_scan(
             }
         }
     }
-    let (progress, serial_bytes) = final_serial_or_terminal(&orchestrator)?;
+    let (progress, serial_bytes) = final_serial_or_terminal(&orchestrator, false)?;
     orchestrator.on_process_exit(None, &progress, serial_bytes, Timestamp::now())
 }
 

@@ -190,7 +190,7 @@ impl Workbench {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(cx.theme().muted_foreground)
-                                .child(format!("{} 台运行中", running_machines)),
+                                .child(format!("{} 台正常运行", running_machines)),
                         )
                     }),
             )
@@ -350,8 +350,7 @@ impl Workbench {
 
         let metrics = LayoutMetrics::for_size(window.bounds().size);
 
-        // 选中机器的安装状态与侧栏/详情页的启动入口共用：未安装时入口显示
-        // “去安装”而不是先发起一次注定失败的启动。这里只读缓存，请求在后台。
+        // 侧栏与详情页共用安装状态来决定当前阶段的入口。请求在后台执行。
         if let Some(machine) = self.selected_machine() {
             self.ensure_installation_status(&machine, cx);
         }

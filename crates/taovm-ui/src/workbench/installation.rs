@@ -18,12 +18,13 @@ use std::sync::{
 use std::time::Duration;
 use taovm_application::CancelToken;
 use taovm_application::install::{
-    InstallConsent, RestoreInstallObserver, RestoreInstallProgress, RestoreInstallRequest,
-    RestoreInstallResult, RestoreInstallStatus, RestoreRetryOffer,
+    InstallConsent, RestoreInstallObserver, RestoreInstallPhase, RestoreInstallProgress,
+    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestorePostInstallTarget,
+    RestoreRetryOffer,
 };
 use taovm_application::restore::{
-    RestoreMode, RestorePreflightRequest, RestorePreflightResult, RestorePreparationState,
-    RestorePrepareObserver, RestorePreparePhase, RestorePrepareResult,
+    RestoreMode, RestorePreflightRequest, RestorePreflightResult, RestorePrepareObserver,
+    RestorePreparePhase, RestorePrepareResult,
 };
 use taovm_application::runtime::{DisklessCheckResult, MachineRuntimeStatus, RuntimeRegistration};
 use taovm_domain::MachineId;
@@ -241,6 +242,79 @@ pub(super) struct MachineInstallView {
     pub abandon_confirmed: bool,
 }
 
+/// 只有单独的提交按钮携带此目标。勾选框只能更新草稿，旧按钮也不能提交新状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RestoreSubmit {
+    pub machine_id: MachineId,
+    pub phase: RestoreInstallPhase,
+    pub retry: Option<RestoreRetryOffer>,
+    pub interrupted: bool,
+    mode: RestoreMode,
+    revision: u64,
+}
+
+impl RestoreSubmit {
+    /// 从 Backend 状态捕获当前可提交动作，保留机器、阶段、尝试和修订的绑定。
+    pub(super) fn from_status(status: &RestoreInstallStatus) -> Option<Self> {
+        let phase = if status.retry_allowed() {
+            status.retry?.phase
+        } else if status.start_allowed() {
+            status.start_phase?
+        } else {
+            return None;
+        };
+        if phase != RestoreInstallPhase::Restore && !phase.is_post_install() {
+            return None;
+        }
+        Some(Self {
+            machine_id: status.machine_id,
+            phase,
+            retry: status.retry,
+            interrupted: status.post_install_interrupted,
+            mode: status.mode?,
+            revision: status.preparation_revision?,
+        })
+    }
+
+    /// 点击提交时重新比较当前视图，实际恢复才消费勾选草稿和风险确认。
+    fn request(self, view: &MachineInstallView) -> Option<RestoreInstallRequest> {
+        if view.status.status != TaskStatus::Ready
+            || view.install.status == TaskStatus::Running
+            || Self::from_status(view.status.value.as_ref()?)? != self
+        {
+            return None;
+        }
+        let retry = self
+            .retry
+            .map(|offer| offer.confirmation(self.machine_id, self.mode));
+        if self.phase.is_post_install() {
+            return Some(RestoreInstallRequest::continue_post_install(
+                self.machine_id,
+                self.mode,
+                RestorePostInstallTarget {
+                    phase: self.phase,
+                    preparation_revision: self.revision,
+                },
+                retry,
+            ));
+        }
+        let consent = view.consent.consent();
+        if !consent.all_confirmed()
+            || self
+                .retry
+                .is_some_and(|offer| view.retry_confirmed_for != Some(offer))
+        {
+            return None;
+        }
+        Some(RestoreInstallRequest::new(
+            self.machine_id,
+            self.mode,
+            consent,
+            retry,
+        ))
+    }
+}
+
 /// Everything the machine overview needs for installation readiness.
 #[derive(Debug, Default)]
 pub(super) struct InstallationPanel {
@@ -295,6 +369,13 @@ impl InstallationPanel {
         })
     }
 
+    /// P09 的后台执行独立于机器领域任务。按机器取并集以免 UI 和 Backend 重复计数。
+    pub(super) fn active_install_ids(&self) -> impl Iterator<Item = MachineId> + '_ {
+        self.sessions
+            .iter()
+            .filter_map(|(&id, view)| view.install_running().then_some(id))
+    }
+
     /// 当前机器的恢复模式。
     pub(super) fn current_mode(&self) -> Option<RestoreMode> {
         self.current_view()?.mode
@@ -330,11 +411,6 @@ impl InstallationPanel {
         Some(&self.current_view()?.install)
     }
 
-    /// 当前机器的进度快照。
-    pub(super) fn current_progress(&self) -> Option<&Arc<InstallProgressSnapshot>> {
-        self.current_view()?.progress.as_ref()
-    }
-
     /// 当前机器的授权草稿。
     pub(super) fn current_consent(&self) -> ConsentDraft {
         self.current_view()
@@ -353,6 +429,48 @@ impl InstallationPanel {
     pub(super) fn current_abandon_confirmed(&self) -> bool {
         self.current_view()
             .is_some_and(|view| view.abandon_confirmed)
+    }
+}
+
+impl MachineInstallView {
+    /// 勾选只更新此机器的风险草稿，任务由独立提交按钮创建。
+    pub(super) fn check_retry(&mut self, offer: RestoreRetryOffer, checked: bool) {
+        self.retry_confirmed_for = checked.then_some(offer);
+    }
+
+    /// 工作台的任务与 Backend 的同机执行是同一会话，以任一当前证据为准。
+    pub(super) fn install_running(&self) -> bool {
+        self.install.status == TaskStatus::Running
+            || self
+                .status
+                .value
+                .as_ref()
+                .is_some_and(|status| status.active)
+    }
+
+    /// 正在运行的任务优先显示本次进度，已有对账状态作为回读来源。
+    pub(super) fn progress_snapshot(&self) -> Option<RestoreInstallProgress> {
+        self.progress
+            .as_ref()
+            .and_then(|snapshot| snapshot.snapshot())
+            .or_else(|| {
+                self.status
+                    .value
+                    .as_ref()
+                    .and_then(|status| status.progress.clone())
+            })
+    }
+
+    /// 首装会在原任务内推进到首次启动。进度到达安装后阶段即可更新标题和状态。
+    pub(super) fn shows_restored_system(&self) -> bool {
+        self.status
+            .value
+            .as_ref()
+            .is_some_and(|status| status.post_install_phase.is_some())
+            || (self.install_running()
+                && self
+                    .progress_snapshot()
+                    .is_some_and(|progress| progress.phase.is_post_install()))
     }
 }
 
@@ -833,49 +951,33 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Start the background media + staged restore operation after the user has
-    /// explicitly confirmed all three media items for this machine/mode.
-    ///
-    /// The confirmation is cleared as soon as the request is accepted: it is a
-    /// single-use action for this run, not a saved setting. The manager still
-    /// re-checks every gate immediately before writing/spawning.
+    /// 只由显式提交按钮启动。核对按钮捕获的目标和当前视图，再清空本次草稿。
     pub(super) fn start_restore_install(
         &mut self,
-        machine: &taovm_domain::Machine,
+        submit: RestoreSubmit,
         cx: &mut gpui::Context<Self>,
     ) {
-        let machine_id = machine.id();
-        let Some(view) = self.installation.view(machine_id) else {
-            return;
-        };
-        let Some(mode) = view.mode else {
-            return;
-        };
-        let Some(status) = view.status.value.clone() else {
-            return;
-        };
-        if view.install.status == TaskStatus::Running {
-            return;
-        }
-        if !status.recovery_exists || !status.may_launch || status.active {
-            return;
-        }
-        if status.preparation_state != RestorePreparationState::Current {
-            return;
-        }
-        if let Some(offer) = status.retry
-            && view.retry_confirmed_for != Some(offer)
+        let machine_id = submit.machine_id;
+        if self.page != super::WorkspacePage::Machines
+            || self.tab != super::DetailTab::Overview
+            || self.selected != Some(machine_id)
+            || self.installation.runtime_status_for != Some(machine_id)
+            || self.installation.runtime_loading
+            || !self
+                .installation
+                .runtime_status
+                .as_ref()
+                .is_some_and(|status| status.bound && status.ready)
         {
             return;
         }
-        let consent = view.consent.consent();
-        if !consent.all_confirmed() {
+        let Some(request) = self
+            .installation
+            .view(machine_id)
+            .and_then(|view| submit.request(view))
+        else {
             return;
-        }
-        let retry = status
-            .retry
-            .map(|offer| offer.confirmation(machine_id, mode));
-        let request = RestoreInstallRequest::new(machine_id, mode, consent, retry);
+        };
         let backend = self.backend.clone();
         let cancel = CancelToken::new();
         let progress = Arc::new(InstallProgressSnapshot::default());
@@ -1219,6 +1321,28 @@ mod tests {
         panel.ensure_view(first).install.begin(CancelToken::new());
         panel.select_machine(second);
         assert!(panel.any_work_running());
+        assert_eq!(panel.active_install_ids().collect::<Vec<_>>(), vec![first]);
+    }
+
+    /// 原状态缓存仍处于恢复时，已进入设置的真实进度也应更新概览标题。
+    #[test]
+    fn post_install_progress_updates_old_restore_view() {
+        let progress = Arc::new(InstallProgressSnapshot::default());
+        let mut view = MachineInstallView {
+            progress: Some(progress.clone()),
+            ..Default::default()
+        };
+        view.install.begin(CancelToken::new());
+        progress.observe(RestoreInstallProgress::new(
+            RestoreInstallPhase::Restore,
+            "",
+        ));
+        assert!(!view.shows_restored_system());
+        progress.observe(RestoreInstallProgress::new(
+            RestoreInstallPhase::SetupAssistant,
+            "",
+        ));
+        assert!(view.shows_restored_system());
     }
 
     /// 三项确认草稿缺一不可；开始后应清空，避免下一次静默复用。
@@ -1241,6 +1365,64 @@ mod tests {
         assert!(full.all());
         assert!(full.missing().is_empty());
         assert!(full.consent().all_confirmed());
+    }
+
+    /// 勾完第四项只更新草稿。提交必须带当时显示的有效阶段和尝试号。
+    #[test]
+    fn restore_retry_checkbox_does_not_submit() {
+        let (mut view, submit) = retry_view(RestoreInstallPhase::Restore);
+        view.consent = ConsentDraft {
+            apple_terms: true,
+            network_signing: true,
+            trusted_source: true,
+        };
+        assert!(submit.request(&view).is_none());
+        view.check_retry(submit.retry.unwrap(), true);
+        assert_eq!(view.install.status, TaskStatus::Idle);
+        let request = submit
+            .request(&view)
+            .expect("explicit submit becomes available");
+        assert!(request.consent.all_confirmed());
+        assert!(request.post_install.is_none());
+        assert_eq!(request.retry.unwrap().next_attempt, 2);
+        view.status.begin(CancelToken::new());
+        assert!(submit.request(&view).is_none());
+    }
+
+    /// 两个安装后阶段只构造原盘启动请求，修订变化后旧按钮无法提交。
+    #[test]
+    fn post_install_submit_uses_scoped_request_and_rejects_stale_button() {
+        for phase in [
+            RestoreInstallPhase::FirstBoot,
+            RestoreInstallPhase::SetupAssistant,
+        ] {
+            let (mut view, submit) = retry_view(phase);
+            let request = submit.request(&view).expect("submit installed boot");
+            assert_eq!(request.consent, InstallConsent::new(false, false, false));
+            assert_eq!(request.retry.unwrap().phase, phase);
+            assert_eq!(request.post_install.unwrap().phase, phase);
+            view.status.value.as_mut().unwrap().preparation_revision = Some(12);
+            assert!(submit.request(&view).is_none());
+        }
+    }
+
+    /// 用确定的 Backend 提议构造界面视图，测试不启动宿主任务。
+    fn retry_view(phase: RestoreInstallPhase) -> (MachineInstallView, RestoreSubmit) {
+        let mut status = RestoreInstallStatus::absent(MachineId::new_v4());
+        status.mode = Some(RestoreMode::Development);
+        status.recovery_exists = true;
+        status.may_launch = true;
+        status.preparation_revision = Some(11);
+        status.retry = Some(RestoreRetryOffer {
+            phase,
+            next_attempt: 2,
+            preparation_revision: 11,
+        });
+        let submit = RestoreSubmit::from_status(&status).unwrap();
+        let mut view = MachineInstallView::default();
+        let generation = view.status.begin(CancelToken::new());
+        assert!(view.status.apply(generation, Ok(status)));
+        (view, submit)
     }
 
     /// 重试二次确认绑定到具体 offer；尝试号/修订变化或切机后旧确认都不可复用，

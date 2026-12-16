@@ -9,8 +9,7 @@
 
 use super::sidebar::{MachineMenuContext, machine_menu};
 use super::{
-    BusyKind, DetailTab, RetryAction, ShownError, ToastKind, Workbench, WorkspacePage,
-    installation::TaskStatus, snapshots,
+    BusyKind, DetailTab, RetryAction, ShownError, ToastKind, Workbench, WorkspacePage, snapshots,
 };
 use crate::model::LayoutMetrics;
 use crate::{components, model};
@@ -264,16 +263,18 @@ impl Workbench {
                 ..
             }) => Some(ubuntu_status_badge(cx, session_paused)),
             _ => None,
-        }; // 安装会话优先；运行中的机器也可能有可观察的控制台。
-        let console_active = running
-            || paused
-            || self.installation.view(machine.id()).is_some_and(|view| {
-                view.status
-                    .value
-                    .as_ref()
-                    .is_some_and(|status| status.active)
-                    || view.install.status == TaskStatus::Running
-            });
+        };
+        let install_running = self.console_active(machine.id());
+        let console_active = running || paused || install_running;
+        let install_task_label = if self
+            .installation
+            .view(machine.id())
+            .is_some_and(|view| view.shows_restored_system())
+        {
+            "启动任务运行中"
+        } else {
+            "安装任务运行中"
+        };
         // 结构性判断：状态已结算且有运行时锁。真实证据（安装 Ready、介质/运行时
         // 闸门、WHPX）由引擎在启动前重新探测，界面不替它下结论。
         let can_start = macos_installation && state.is_settled() && machine.runtime().is_some();
@@ -311,13 +312,11 @@ impl Workbench {
             )
         };
         let header_machine_id = machine.id();
-        let install_ready = if macos_installation {
-            self.install_ready(header_machine_id)
+        let install_entry = if macos_installation && state.is_settled() {
+            self.install_entry(header_machine_id)
         } else {
             None
         };
-        let needs_install =
-            macos_installation && state.is_settled() && install_ready == Some(false);
         let intent = state.is_intent();
         let description = if machine.spec().description.is_empty() {
             format!(
@@ -372,6 +371,10 @@ impl Workbench {
                                     )
                                     .child(match ubuntu_badge {
                                         Some(badge) => badge,
+                                        None if install_running => div()
+                                            .text_size(px(11.5))
+                                            .text_color(cx.theme().primary)
+                                            .child(install_task_label),
                                         None => components::status_badge(cx, state),
                                     }),
                             )
@@ -408,7 +411,7 @@ impl Workbench {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_recover_confirmation(window, cx)
                             }))
-                    } else if running && console_active {
+                    } else if running || install_running {
                         Button::new("machine-desktop")
                             .secondary()
                             .small()
@@ -436,13 +439,12 @@ impl Workbench {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_limitation("暂不能继续", &control_reason, window, cx)
                             }))
-                    } else if needs_install {
-                        // 未安装不直接启动：把用户带到概览的安装与恢复卡片。
+                    } else if let Some(label) = install_entry {
                         Button::new("machine-install")
                             .secondary()
                             .small()
                             .icon(IconName::Play)
-                            .label("去安装")
+                            .label(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.guide_to_install(header_machine_id, window, cx)
                             }))
@@ -492,7 +494,7 @@ impl Workbench {
                                     sort,
                                     state,
                                     console_active,
-                                    install_ready,
+                                    install_entry,
                                     ubuntu: ubuntu_menu,
                                 },
                             )
@@ -865,13 +867,10 @@ impl Workbench {
             .runtime_status
             .as_ref()
             .is_some_and(|status| status.bound && status.ready);
-        let console_active = self.installation.view(machine_id).is_some_and(|view| {
-            view.status
-                .value
-                .as_ref()
-                .is_some_and(|status| status.active)
-                || view.install.status == TaskStatus::Running
-        });
+        let console_active = self
+            .installation
+            .view(machine_id)
+            .is_some_and(|view| view.install_running());
         let draft_dirty = self.config_has_unsaved_changes(cx);
         // Boot evidence lives in the live catalog row, not in the machine's
         // binding snapshot; show it only while that exact reference is loaded.
