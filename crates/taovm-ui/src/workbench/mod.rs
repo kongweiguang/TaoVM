@@ -69,8 +69,8 @@ use std::{
 };
 use taovm_application::{
     CancelToken, ControlChannelState, ControlHostSnapshot, HostShortcut, LoadIssue,
-    LocalControlHost, RestoreInstallStatus, ServiceError, ServiceErrorCode, WindowGeometry,
-    WorkbenchBackend, WorkbenchPreferences, suggested_file_name,
+    LocalControlHost, RestoreInstallStatus, ServiceError, ServiceErrorCode, StartResult,
+    WindowGeometry, WorkbenchBackend, WorkbenchPreferences, suggested_file_name,
 };
 use taovm_domain::{GuestFamily, HostPlatform, Machine, MachineId};
 
@@ -2105,20 +2105,44 @@ impl Workbench {
         };
         let id = machine.id();
         let revision = machine.revision();
+        let backend = self.backend.clone();
+        self.run_start(
+            move || backend.start_machine(id, revision),
+            "虚拟机已启动",
+            cx,
+        );
+    }
+
+    /// The desktop entry owns the one-shot request. Feed its result into the
+    /// same busy state and reload as a power-button start.
+    pub fn start_macos_tools_on_open(
+        &mut self,
+        launch: impl FnOnce() -> Result<StartResult, ServiceError> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_start(launch, "虚拟机已启动，请在来宾确认 Tools 介质", cx);
+    }
+
+    /// Run the manager call off the UI thread and reload its authoritative state
+    /// after either outcome, including a rejected start that rolled back intent.
+    fn run_start(
+        &mut self,
+        launch: impl FnOnce() -> Result<StartResult, ServiceError> + Send + 'static,
+        success_message: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = Some(BusyKind::Mutation);
         self.error = None;
-        let backend = self.backend.clone();
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { backend.start_machine(id, revision) })
-                .await;
+            let result = cx.background_spawn(async move { launch() }).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 match result {
                     Ok(started) => {
                         this.replace_machine(started.machine);
                         this.error = None;
-                        this.show_toast("虚拟机已启动", ToastKind::Success, cx);
+                        this.show_toast(success_message, ToastKind::Success, cx);
                     }
                     Err(error) => {
                         this.pending_error_after_reload = Some(ShownError::with_retry(

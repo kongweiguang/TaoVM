@@ -920,9 +920,8 @@ impl SnapshotCloneObserver for TeeCloneObserver {
 }
 
 impl ManagerBackend {
-    /// Only the locally owned host exposes this one-shot request. It follows the
-    /// same snapshot/install exclusion, lifecycle transaction and guest cleanup
-    /// as ordinary starts, without adding a shared CLI/MCP control operation.
+    /// The locally owned CLI host supplies the CLI lease identity for an explicit
+    /// one-shot media start. This path has no shared CLI/MCP operation.
     pub fn start_macos_tools_local(
         &self,
         machine: &str,
@@ -931,6 +930,26 @@ impl ManagerBackend {
         let id = MachineId::parse(machine).map_err(ServiceError::from)?;
         let holder =
             ClientHolder::new(ClientKind::Cli, "taovm-cli host").map_err(ServiceError::from)?;
+        self.start_macos_tools_for_holder(id, input, holder)
+    }
+
+    /// A cold workbench launch has the same lease identity as its power button.
+    pub fn start_macos_tools_from_desktop(
+        &self,
+        id: MachineId,
+        input: taovm_application::MacosToolsInput,
+    ) -> Result<StartResult, ServiceError> {
+        self.start_macos_tools_for_holder(id, input, Self::holder()?)
+    }
+
+    /// Read the current revision in the owning manager. Both local entries use
+    /// the same lifecycle gates, endpoint reservation and failure cleanup.
+    fn start_macos_tools_for_holder(
+        &self,
+        id: MachineId,
+        input: taovm_application::MacosToolsInput,
+        holder: ClientHolder,
+    ) -> Result<StartResult, ServiceError> {
         let revision = self.service.get_machine(id)?.revision();
         self.start_machine_with_macos_tools_cancellable(
             id,

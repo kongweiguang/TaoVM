@@ -6613,6 +6613,41 @@ fn dropping_the_manager_releases_the_backend() {
     );
 }
 
+/// A desktop media launch that fails the ordinary runtime gate must release
+/// its unused reservation while the manager is still serving the workbench.
+#[cfg(windows)]
+#[test]
+fn desktop_macos_tools_refusal_releases_the_prepared_port() {
+    let root = TempRoot::new("desktop-tools-refusal");
+    let manager = Manager::open(root.0.clone()).expect("open isolated manager");
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "介质启动端口回归").with_guest_tools(true))
+        .expect("create uninstalled machine without a runtime binding");
+    let endpoint = backend.prepare_macos_tools(machine.id()).expect("prepare");
+    let address = (std::net::Ipv4Addr::LOCALHOST, endpoint.tools_port);
+    assert!(std::net::TcpListener::bind(address).is_err());
+
+    let error = backend
+        .start_macos_tools_from_desktop(
+            machine.id(),
+            taovm_application::MacosToolsInput {
+                archive: root.0.join("unused.tar.gz"),
+                archive_sha256: "a".repeat(64),
+                installer: root.0.join("Install.command"),
+                installer_sha256: "b".repeat(64),
+                host_fingerprint: String::new(),
+                tools_port: 0,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::RuntimeUnavailable);
+    let current = backend.service.get_machine(machine.id()).unwrap();
+    assert_eq!(current.generation(), machine.generation());
+    let rebound = std::net::TcpListener::bind(address);
+    assert!(rebound.is_ok(), "unused port must be released: {rebound:?}");
+}
+
 /// 析构回归：通道适配器被丢弃时必须关掉回环监听并释放端口。
 ///
 /// 为什么单独测这一层：`Drop for GuestChannelService` 是“管理器销毁后端口一定

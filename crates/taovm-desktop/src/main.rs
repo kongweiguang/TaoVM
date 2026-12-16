@@ -20,6 +20,7 @@
 
 // The Windows Shell Link export is the only platform module allowed to opt out of
 // the crate-wide `unsafe_code = deny`; every other module stays safe Rust.
+mod macos_tools;
 mod notice;
 mod shell_link;
 
@@ -28,6 +29,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Global, Pixels, Subscription, TitlebarOptions, WindowBounds,
     WindowId, WindowOptions, point, px, size,
 };
+use macos_tools::{MacosToolsArgs, MacosToolsMediaRequest};
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -68,19 +70,28 @@ struct Command {
     /// manager is open; the parsed request is always queued for user confirmation
     /// and never activated by the startup path.
     open_shortcut: Option<PathBuf>,
+    /// A complete, validated request consumed by this workbench launch only.
+    macos_tools: Option<MacosToolsMediaRequest>,
 }
 
-/// Parse the documented flags. `--data-dir` accepts both `--data-dir PATH` and
-/// `--data-dir=PATH`; every other combination is rejected instead of being
-/// silently ignored.
+/// Pull a separate value without consuming another option as its argument.
+fn take_value(flag: &str, arguments: &mut impl Iterator<Item = String>) -> Result<String, String> {
+    arguments
+        .next()
+        .filter(|value| !value.is_empty() && !value.starts_with("--") && value != "-h")
+        .ok_or_else(|| format!("{flag} 需要一个非空参数值"))
+}
+
+/// Parse startup flags before opening the manager. A media request must be
+/// complete and usable in the selected mode.
 fn parse_args(arguments: Vec<String>) -> Result<Command, String> {
     let mut mode = Mode::Run;
     let mut data_dir = None;
     let mut apps_fixture = false;
     let mut open_shortcut = None;
-    let mut index = 0;
-    while index < arguments.len() {
-        let argument = &arguments[index];
+    let mut macos_tools = MacosToolsArgs::default();
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--check" => {
                 if mode == Mode::Help {
@@ -95,24 +106,10 @@ fn parse_args(arguments: Vec<String>) -> Result<Command, String> {
                 mode = Mode::Help;
             }
             "--data-dir" => {
-                index += 1;
-                let value = arguments
-                    .get(index)
-                    .ok_or_else(|| "--data-dir 需要一个目录参数".to_owned())?;
-                if value.is_empty() {
-                    return Err("--data-dir 不能为空".to_owned());
-                }
-                data_dir = Some(PathBuf::from(value));
+                data_dir = Some(PathBuf::from(take_value(&argument, &mut arguments)?));
             }
             "--open-shortcut" => {
-                index += 1;
-                let value = arguments
-                    .get(index)
-                    .ok_or_else(|| "--open-shortcut 需要一个快捷方式文件参数".to_owned())?;
-                if value.is_empty() {
-                    return Err("--open-shortcut 不能为空".to_owned());
-                }
-                open_shortcut = Some(PathBuf::from(value));
+                open_shortcut = Some(PathBuf::from(take_value(&argument, &mut arguments)?));
             }
             // The fixture channel exists only for isolated native-window checks on
             // a host without a macOS guest. Release builds reject the flag instead
@@ -141,20 +138,25 @@ fn parse_args(arguments: Vec<String>) -> Result<Command, String> {
                 }
                 open_shortcut = Some(PathBuf::from(value));
             }
-            other => return Err(format!("未知参数：{other}")),
+            other => {
+                if !macos_tools.read_arg(other, &mut arguments)? {
+                    return Err(format!("未知参数：{other}"));
+                }
+            }
         }
-        index += 1;
     }
     if apps_fixture && data_dir.is_none() {
         return Err(
             "--apps-fixture 只能与 --data-dir 一起使用；隔离夹具不允许写入默认用户目录".to_owned(),
         );
     }
+    let macos_tools = macos_tools.finish(mode == Mode::Run)?;
     Ok(Command {
         mode,
         data_dir,
         apps_fixture,
         open_shortcut,
+        macos_tools,
     })
 }
 
@@ -303,6 +305,7 @@ fn print_check(command: &Command) {
 const ENGINE_CHECK_LINE: &str = "engine: 已安装到 Ready 的 macOS ARM64 可启动/暂停/继续/重启/关机；Windows x64 上 Linux x86_64 的 Ubuntu 可只读试用、安装到新系统盘或从系统盘启动（需已校验 ISO 与受信运行时），由概览 Ubuntu 卡片提供；其它宿主或来宾保持明确不可用";
 
 /// Print the documented entry-point surface without initializing GPUI.
+/// List the complete opt-in bundle so callers can construct one media launch.
 fn print_help() {
     println!("{PRODUCT_NAME} {}", env!("CARGO_PKG_VERSION"));
     println!("用法: taovm-desktop [--data-dir <目录>] [--open-shortcut <文件>] [--check | --help]");
@@ -316,6 +319,14 @@ fn print_help() {
     println!("  --apps-fixture        仅限测试构建：启用应用目录夹具，必须与 --data-dir 同用");
     println!("  --check               打印平台、窗口约束与键盘路径，不打开窗口、不创建目录");
     println!("  --help                显示本说明");
+    println!("\n实验性单次 macOS ARM64 Tools 只读介质启动（五个参数须全齐，无 --check / --help）");
+    println!(
+        "  --experimental-macos-tools-vm <UUID>  已安装到 Ready 的目标机器，需启用 Tools 和 NAT"
+    );
+    println!("  --tools-archive <绝对路径>             可信 Tools 归档");
+    println!("  --tools-archive-sha256 <SHA256>        归档的可信 SHA-256");
+    println!("  --tools-installer <绝对路径>           可信 Install.command");
+    println!("  --tools-installer-sha256 <SHA256>      脚本的可信 SHA-256");
 }
 
 /// Resolve the root to open. Check/Help only print; Run opens it.
@@ -358,10 +369,15 @@ fn stale_shortcut_root(
 /// Open the manager, restore preferences and run the native application.
 ///
 /// Startup order is deliberate: the manager (and therefore the data-root instance
-/// lock) comes first. A second launch for the same root never reaches the window
-/// code: it hands its one shortcut request to the running workbench and exits, so
-/// there is always exactly one manager per data root.
-fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, notify: bool) {
+/// lock) comes first. A cold launch consumes the media request after the control
+/// service is assembled and the main window opens.
+fn run_app(root: PathBuf, command: Command, notify: bool) {
+    let Command {
+        apps_fixture,
+        open_shortcut,
+        macos_tools,
+        ..
+    } = command;
     #[cfg(debug_assertions)]
     let apps_mode = if apps_fixture {
         taovm_manager::apps::AppsChannelMode::Fixture
@@ -395,6 +411,16 @@ fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, no
     ) {
         Ok(manager) => manager,
         Err(error) if error.is_instance_busy() => {
+            if macos_tools.is_some() {
+                fail_before_window(
+                    Some(&root),
+                    notify,
+                    notice::LaunchProblem::new(
+                        "该数据目录已有 TaoVM 管理器，无法执行 Tools 介质启动",
+                        "退出占用该数据目录的工作台或 CLI host，再用完整参数启动工作台",
+                    ),
+                );
+            }
             hand_off_to_running_workbench(&root, open_shortcut.as_deref(), notify);
             return;
         }
@@ -419,9 +445,8 @@ fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, no
     // parks one future on it (no timer, no idle work); the manager only gets a
     // non-blocking notifier, so the control-host thread never waits for the UI.
     let (handoff_wake, handoff_events) = handoff_channel();
-    manager
-        .backend_handle()
-        .set_request_notifier(handoff_wake.notifier());
+    let owned_backend = manager.backend_handle();
+    owned_backend.set_request_notifier(handoff_wake.notifier());
     // The Shell Link folder picker needs an owner so it cannot fall behind the main
     // window. The handle is captured once the GPUI window exists; the exporter
     // reads it later, and `0` means "not available yet" (refused, not guessed).
@@ -596,7 +621,15 @@ fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, no
                         });
                     }
                     cx.set_global(MainWindow(Some(main_id)));
-                    workbench.update(cx, |view, cx| view.start(cx));
+                    workbench.update(cx, |view, cx| {
+                        view.start(cx);
+                        if let Some(request) = macos_tools {
+                            view.start_macos_tools_on_open(
+                                move || request.start_on(&owned_backend),
+                                cx,
+                            );
+                        }
+                    });
                 }
                 Err(error) => {
                     eprintln!("无法创建 TaoVM 主窗口: {error}");
@@ -753,12 +786,7 @@ fn main() -> ExitCode {
                     // so a scripted replay of `.lnk` arguments is never blocked.
                     std::io::stderr().is_terminal(),
                 );
-                run_app(
-                    root,
-                    command.apps_fixture,
-                    command.open_shortcut.clone(),
-                    notify,
-                );
+                run_app(root, command, notify);
                 ExitCode::SUCCESS
             }
             Err(message) => {
@@ -784,6 +812,7 @@ mod tests {
                 data_dir: None,
                 apps_fixture: false,
                 open_shortcut: None,
+                macos_tools: None,
             }
         );
         assert_eq!(
@@ -793,6 +822,7 @@ mod tests {
                 data_dir: None,
                 apps_fixture: false,
                 open_shortcut: None,
+                macos_tools: None,
             }
         );
         assert_eq!(
@@ -802,6 +832,7 @@ mod tests {
                 data_dir: None,
                 apps_fixture: false,
                 open_shortcut: None,
+                macos_tools: None,
             }
         );
         assert!(parse_args(vec!["--check".into(), "--help".into()]).is_err());
