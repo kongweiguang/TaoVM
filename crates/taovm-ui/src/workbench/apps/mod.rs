@@ -36,7 +36,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 use taovm_application::ServiceError;
 use taovm_application::ServiceErrorCode;
 use taovm_application::app_control::{
@@ -257,6 +257,7 @@ pub(super) fn host_window_action(
 }
 
 impl Default for AppsPanel {
+    /// Start with an empty thumbnail cache and no observed app windows.
     /// First render shows the quick-launch group, because that is the safe
     /// desktop-style action; "单独打开" is an explicit choice.
     fn default() -> Self {
@@ -276,7 +277,7 @@ impl Default for AppsPanel {
             reserved_owners: HashMap::new(),
             pending_windows: Vec::new(),
             pending_activate: Vec::new(),
-            icons: HashMap::new(),
+            icons: icon::AppIcons::default(),
             window_subscriptions: Vec::new(),
             fixture_seeded: false,
             last_shortcut: None,
@@ -320,9 +321,9 @@ pub(super) struct AppsPanel {
     pending_windows: Vec<(MachineId, AppsWindowKey)>,
     /// Existing host windows that must be raised on the next render.
     pending_activate: Vec<(MachineId, AppsWindowKey)>,
-    /// Decoded icons per machine and bundle; PNG bytes are decoded once per
-    /// snapshot, not per frame.
-    icons: HashMap<(MachineId, BundleId), Arc<::gpui::RenderImage>>,
+    /// Thumbnails for the selected machine's pinned apps. This owns the CPU
+    /// images and retires their texture IDs after replacement.
+    pub(super) icons: icon::AppIcons,
     /// Subscriptions from proxy windows. A proxy that adopts a dialog or retires
     /// a stream notifies the workbench so the host window set follows the
     /// session; without this a dialog would stay invisible.
@@ -350,10 +351,10 @@ pub(super) struct AppsPanel {
 }
 
 impl Workbench {
-    /// Drop panel state when the selected machine changes. Proxy windows stay in
-    /// the registry so another machine's windows keep working.
+    /// On selection change retire panel images. Proxy windows keep their own frame caches.
     pub(super) fn reset_apps_panel(&mut self) {
         self.apps.snapshot = None;
+        self.apps.icons.clear();
         self.apps.loading = false;
         self.apps.error = None;
         self.apps.machine = None;
@@ -455,7 +456,7 @@ impl Workbench {
         self.apply_apps_result_mode(result, true, cx);
     }
 
-    /// 同上，但允许快速启动的应用快照更新禁止自动排入对话框宿主窗口。
+    /// 刷新工作台缩略图与窗口清单。快速启动的快照更新可禁止自动排入对话框窗口。
     fn apply_apps_result_mode(
         &mut self,
         result: Result<AppsSnapshot, ServiceError>,
@@ -474,30 +475,11 @@ impl Workbench {
                     request_id: None,
                 };
                 self.apps.machine = Some(snapshot.machine);
-                self.apps.icons.clear();
-                // Only pinned entries need a decoded icon. This bounds the work
-                // to at most two groups of twelve PNGs; the catalog may hold many
-                // more rows than the page can display.
-                let pinned: Vec<BundleId> = snapshot
-                    .groups
-                    .iter()
-                    .flat_map(|group| group.slots.iter().map(|slot| slot.bundle_id.clone()))
-                    .collect();
-                for entry in &snapshot.entries {
-                    if !pinned
-                        .iter()
-                        .any(|bundle| bundle.matches(entry.bundle_id()))
-                    {
-                        continue;
-                    }
-                    if let Some(icon) = entry.icon()
-                        && let Some(render) = icon::icon_image(icon)
-                    {
-                        self.apps
-                            .icons
-                            .insert((snapshot.machine, entry.bundle_id().clone()), render);
-                    }
-                }
+                icon::update_app_icons(
+                    &mut self.apps.icons,
+                    &snapshot,
+                    self.apps.snapshot.as_ref(),
+                );
                 // 清理本机不再对应真实来宾窗口的宿主窗口：代理记录消失、句柄已死、
                 // 引擎代次改变（重启）或 pid/bundle/角色不一致都必须关闭；不能只看
                 // 窗口键是否仍在快照里，因为重启后同号窗口会被复用。
@@ -1233,7 +1215,7 @@ impl Workbench {
         }
     }
 
-    /// 程序化销毁一条宿主代理窗口：同步撤销本地授权与展示记录，再把带原
+    /// 程序化销毁一条宿主代理窗口：同步移除图集项、撤销本地授权与展示记录，再把带原
     /// 代次/实例身份的远程 Close 只异步派发一次。视图 owner 的幂等闸保证
     /// 这里的按钮/钩子/程序化销毁与后续析构不会重复调用后端，也不阻塞 UI。
     fn retire_proxy_window(
@@ -1250,7 +1232,7 @@ impl Workbench {
                 .downcast::<proxy::AppsWindowView>()
                 .is_some_and(|view| {
                     view.update(cx, |view, window, cx| {
-                        view.close_retaining(cx);
+                        view.close_retaining(window, cx);
                         window.remove_window();
                     })
                     .is_ok()

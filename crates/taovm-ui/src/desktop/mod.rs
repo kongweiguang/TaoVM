@@ -7,18 +7,19 @@
 //! QMP、不启动进程、不读磁盘；关闭窗口只 detach，不会停止虚拟机。
 //!
 //! 关键取舍：
-//! - 帧只在后台线程取，界面只持有最新一帧的 `RenderImage`；旧帧被替换，不排队；
+//! - 后台取帧，界面保留最新帧和上次绘制的帧，并在重绘或关窗时移除旧纹理；
 //! - 指针/键盘命令按顺序串行提交，指针移动在 UI 侧合并为“最新位置”，避免积压；
 //! - 失焦、用户接管与旧帧都先停手；后端闸门仍会再次校验，界面不是安全边界；
 //! - 没有画面、通道断开、会话代次变化都显示原因与重试，不伪造“已就绪”。
 
+use crate::window_images::WindowImages;
 use crate::workbench::disabled_menu_item;
 use crate::workbench::drop::{self, GuestDropUi};
 use ::gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, ExternalPaths, FocusHandle, Focusable,
     ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels,
     Render, RenderImage, ScrollDelta, SharedString, Styled as _, StyledImage as _, Subscription,
-    Window, div, img, point, px, size,
+    Task, Window, div, img, point, px, size,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -208,7 +209,7 @@ pub struct DesktopView {
     session: u64,
     /// 已渲染的帧序号；输入命令携带它，旧帧会被后端闸门拒绝。
     frame_seq: u64,
-    render: Option<Arc<RenderImage>>,
+    images: WindowImages<()>,
     error: Option<ConsoleErrorInfo>,
     notice: Option<SharedString>,
     notice_generation: u64,
@@ -223,7 +224,7 @@ pub struct DesktopView {
     capability_session: u64,
     /// 状态请求代次；只允许最后发出的请求更新视图，防止旧回调覆盖新会话。
     status_generation: u64,
-    frame_loop_started: bool,
+    frame_loop: Option<Task<()>>,
     started: bool,
     /// 桌面观察窗口的拖放上传面板；目标固定为本窗口对应的虚拟机。
     guest_drop: GuestDropUi,
@@ -231,7 +232,7 @@ pub struct DesktopView {
 }
 
 impl DesktopView {
-    /// 构造窗口视图。读取状态、取帧与输入都在后续异步循环/回调中完成。
+    /// 构造窗口视图。关闭钩子同步释放窗口图像并结束后台取帧循环。
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -259,14 +260,9 @@ impl DesktopView {
         // 是为了不在 UI 线程等待监督线程正持有的 QMP 锁；即使窗口先销毁，
         // 后台任务也只发送 detach，不影响进程。
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             if let Some(view) = weak.upgrade() {
-                view.update(cx, |this, cx| {
-                    // 关闭观察窗口必须同时解绑拖放：后端作业独立于窗口生命
-                    // 周期，不取消会继续向固定来宾写入或保留未确认源授权。
-                    drop::release_on_exit(this, cx);
-                    this.detach_async(cx);
-                });
+                view.update(cx, |this, cx| this.release_window_resources(window, cx));
             }
             true
         });
@@ -285,7 +281,7 @@ impl DesktopView {
             status,
             session: 0,
             frame_seq: 0,
-            render: None,
+            images: WindowImages::default(),
             error: None,
             notice: None,
             notice_generation: 0,
@@ -297,7 +293,7 @@ impl DesktopView {
             no_frame_since: None,
             capability_session: 0,
             status_generation: 0,
-            frame_loop_started: false,
+            frame_loop: None,
             started: false,
             guest_drop: GuestDropUi::default(),
             _subscriptions: vec![activation],
@@ -329,12 +325,17 @@ impl DesktopView {
         .detach();
     }
 
-    /// 菜单/页脚“关闭窗口”：先释放拖放作业与授权、异步 detach，再关闭原生
-    /// 窗口。`remove_window` 不经过 `on_window_should_close`，因此清理必须
-    /// 在这里显式执行，不能只依赖平台关闭钩子。
-    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 关闭时先取消取帧循环并逐出图集项，再释放拖放授权和 QMP 观察。
+    fn release_window_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.frame_loop.take();
+        self.images.release(window);
         drop::release_on_exit(self, cx);
         self.detach_async(cx);
+    }
+
+    /// 菜单和页脚使用 remove_window，必须在移除窗口前走同一清理路径。
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_window_resources(window, cx);
         window.remove_window();
     }
 
@@ -393,7 +394,7 @@ impl DesktopView {
                     // 会话归零（安装任务已结束）时保留最后一张图作为“最后的画面”；
                     // 新会话（>0）才清掉旧画面，避免把旧阶段当新阶段。
                     if next_session != 0 {
-                        self.render = None;
+                        self.images.clear();
                     }
                     self.no_frame_since = None;
                     self.last_viewport_sent = None;
@@ -414,15 +415,14 @@ impl DesktopView {
         }
     }
 
-    /// 帧循环：串行等待最新一帧，转换后交给界面；任何错误都显示原因与重试。
+    /// 串行等待和转换帧。窗口持有任务句柄，关窗后取消后续取帧和图像发布。
     fn start_frame_loop(&mut self, cx: &mut Context<Self>) {
-        if self.frame_loop_started {
+        if self.frame_loop.is_some() {
             return;
         }
-        self.frame_loop_started = true;
         let backend = self.backend.clone();
         let id = self.machine_id;
-        cx.spawn(async move |this, cx| {
+        self.frame_loop = Some(cx.spawn(async move |this, cx| {
             loop {
                 let state = this.update(cx, |view, _| {
                     (view.session, view.frame_seq, view.status.attached)
@@ -475,7 +475,7 @@ impl DesktopView {
                             view.error = None;
                             match render {
                                 Ok(render) => {
-                                    view.render = Some(render);
+                                    view.images.set_frame(render);
                                 }
                                 Err(detail) => {
                                     view.error = Some(ConsoleErrorInfo {
@@ -560,8 +560,7 @@ impl DesktopView {
                     }
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     /// 标记“还没有可用帧”的起点，用于首帧前不闪错误。
@@ -732,6 +731,7 @@ impl DesktopView {
         }
     }
 
+    /// Require a frame before mapping a press into guest coordinates.
     fn on_mouse_down(
         &mut self,
         event: &::gpui::MouseDownEvent,
@@ -739,7 +739,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        if self.render.is_none() || self.frame_seq == 0 {
+        if !self.images.has_frame() || self.frame_seq == 0 {
             self.show_notice("还没有可用画面；等待 QMP 单帧后再操作", cx);
             return;
         }
@@ -780,13 +780,14 @@ impl DesktopView {
         self.queue_control(ConsoleControl::PointerRelease { button }, cx);
     }
 
+    /// Coalesce moves while the displayed frame and absolute pointer are available.
     fn on_mouse_move(
         &mut self,
         event: &::gpui::MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.render.is_none() || !self.status.absolute_pointer {
+        if !self.images.has_frame() || !self.status.absolute_pointer {
             return;
         }
         // AI 正在写时指针归 AI：掠过的移动既不改画面也不夺权（后端也同样忽略）。
@@ -802,8 +803,9 @@ impl DesktopView {
         self.flush_input(cx);
     }
 
+    /// Route scroll only against a current frame and its viewport.
     fn on_scroll(&mut self, event: &::gpui::ScrollEvent, cx: &mut Context<Self>) {
-        if self.render.is_none() || self.frame_seq == 0 {
+        if !self.images.has_frame() || self.frame_seq == 0 {
             return;
         }
         self.take_over_if_ai_writes(cx);
@@ -823,6 +825,7 @@ impl DesktopView {
         );
     }
 
+    /// Keep host shortcuts available before a frame arrives and gate guest input on a frame.
     fn on_key_down(
         &mut self,
         event: &::gpui::KeyDownEvent,
@@ -839,7 +842,7 @@ impl DesktopView {
             cx.notify();
             return;
         }
-        if self.render.is_none() || self.frame_seq == 0 {
+        if !self.images.has_frame() || self.frame_seq == 0 {
             return;
         }
         if is_modifier_only(key) {
@@ -1005,6 +1008,7 @@ impl DesktopView {
         cx.notify();
     }
 
+    /// Present the desktop actions using the current frame and session state.
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let fullscreen = window.is_fullscreen();
@@ -1013,7 +1017,7 @@ impl DesktopView {
         let absolute = self.status.absolute_pointer;
         // 正常运行会话没有“停止任务”；在闭包外先算好，避免捕获 `&self`。
         let runtime_session = self.status.phase == "运行中";
-        let has_frame = self.render.is_some();
+        let has_frame = self.images.has_frame();
         h_flex()
             .h(px(48.))
             .flex_shrink_0()
@@ -1206,9 +1210,10 @@ impl DesktopView {
             .into_any_element()
     }
 
+    /// 构建当前帧元素，旧纹理由窗口绘制入口统一回收。
     fn render_canvas(&self, cx: &mut Context<Self>) -> AnyElement {
         let bounds = self.canvas_bounds.clone();
-        let body: AnyElement = if let Some(render) = self.render.clone() {
+        let body: AnyElement = if let Some(render) = self.images.frame() {
             img(ImageSource::Render(render))
                 .object_fit(ObjectFit::Contain)
                 .w_full()
@@ -1452,7 +1457,9 @@ impl Focusable for DesktopView {
 }
 
 impl Render for DesktopView {
+    /// 先逐出已退出画面的图集项，再构建新场景。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.images.prepare_draw(window);
         let header = self.render_header(window, cx);
         let canvas = self.render_canvas(cx);
         let footer = self.render_footer(cx);

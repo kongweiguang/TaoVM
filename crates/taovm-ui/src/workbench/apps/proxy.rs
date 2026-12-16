@@ -22,14 +22,15 @@
 
 use super::geometry;
 use super::input::{HeldModifiers, ImeComposition, utf16_len};
+use crate::window_images::WindowImages;
 use crate::workbench::drop::{self, GuestDropUi};
 use crate::{components, error::UiError};
 use ::gpui::{
     AnyElement, AppContext as _, Bounds, Context, ElementInputHandler, EntityInputHandler,
     ExternalPaths, FocusHandle, Focusable, ImageSource, InteractiveElement as _, IntoElement,
     ObjectFit, ParentElement as _, Pixels, Render, SharedString, Styled as _, StyledImage as _,
-    Subscription, UTF16Selection, Window, WindowBounds, WindowOptions, canvas, div, img, point, px,
-    size,
+    Subscription, Task, UTF16Selection, Window, WindowBounds, WindowOptions, canvas, div, img,
+    point, px, size,
 };
 use gpui_kit::TitlebarOptions;
 use gpui_kit::assets::IconName;
@@ -648,7 +649,7 @@ pub(super) struct AppsWindowView {
     last_size: Option<(u32, u32)>,
     /// Latest validated frame and its sequence. `frame_seq` is the cursor sent to
     /// the next poll; a lower sequence arriving late is ignored.
-    render: Option<Arc<::gpui::RenderImage>>,
+    images: WindowImages<()>,
     frame_seq: u64,
     frame_size: Option<(u32, u32)>,
     /// Canvas bounds for normalizing pointer coordinates into the guest surface.
@@ -673,7 +674,7 @@ pub(super) struct AppsWindowView {
     focus_sync_attempted_generation: u64,
     /// Session generation the current picture belongs to; a reconnect clears it.
     frame_generation: u64,
-    frame_loop_started: bool,
+    frame_loop: Option<Task<()>>,
     started: bool,
     /// 代理窗口的统一生命周期拥有者；程序化销毁也由 Drop 触发清理。
     /// 拖放面板声明在 lifecycle 之前：即使视图被直接析构（退出/父窗口销毁），
@@ -687,8 +688,7 @@ pub(super) struct AppsWindowView {
 }
 
 impl AppsWindowView {
-    /// Build the window view. Focus, resize and close subscriptions are installed
-    /// here; nothing is captured or started.
+    /// Install focus, resize and close hooks. The close hook also evicts the last drawn frame.
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>, request: ProxyRequest) -> Self {
         let ProxyRequest {
             backend,
@@ -724,9 +724,9 @@ impl AppsWindowView {
         });
 
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             if let Some(view) = weak.upgrade() {
-                view.update(cx, |this, cx| this.close_retaining(cx));
+                view.update(cx, |this, cx| this.close_retaining(window, cx));
             }
             true
         });
@@ -759,7 +759,7 @@ impl AppsWindowView {
             notice: None,
             busy: false,
             last_size: None,
-            render: None,
+            images: WindowImages::default(),
             frame_seq: 0,
             frame_size: None,
             canvas_bounds: Rc::new(Cell::new(Bounds::new(
@@ -773,7 +773,7 @@ impl AppsWindowView {
             focus_sync_pending: false,
             focus_sync_attempted_generation: 0,
             frame_generation: 0,
-            frame_loop_started: false,
+            frame_loop: None,
             started: false,
             guest_drop: GuestDropUi::default(),
             lifecycle: ProxyWindowOwner::new(
@@ -861,7 +861,7 @@ impl AppsWindowView {
     }
 
     /// Keep this window's record; a missing record means the session was reset
-    /// (for example a machine restart) and the window cannot pretend to be live.
+    /// (for example a machine restart), so the window drops its frame and retires its texture.
     ///
     /// 返回会话/引擎代次是否变化：调用方据此通知工作台更新宿主窗口条目的会话戳。
     fn apply_snapshot(&mut self, result: Result<AppsSnapshot, ServiceError>) -> bool {
@@ -892,7 +892,7 @@ impl AppsWindowView {
                 // the old picture would show a frame from a previous guest process.
                 if snapshot.session_generation != self.frame_generation {
                     self.frame_generation = snapshot.session_generation;
-                    self.render = None;
+                    self.images.clear();
                     self.frame_seq = 0;
                     self.frame_size = None;
                     // A new helper session must be allowed one automatic focus
@@ -907,7 +907,7 @@ impl AppsWindowView {
                             "窗口记录已随会话重置；来宾应用没有被重新启动",
                             Some("关闭此窗口后从“单独打开”重新附着"),
                         ));
-                        self.render = None;
+                        self.images.clear();
                         self.frame_seq = 0;
                         self.frame_size = None;
                     }
@@ -919,7 +919,7 @@ impl AppsWindowView {
                             record.phase,
                             StreamPhase::AwaitingFirstFrame | StreamPhase::Streaming
                         ) {
-                            self.render = None;
+                            self.images.clear();
                             self.frame_seq = 0;
                             self.frame_size = None;
                         }
@@ -954,7 +954,7 @@ impl AppsWindowView {
         self.session_generation = session_generation;
         if self.frame_generation != session_generation {
             self.frame_generation = session_generation;
-            self.render = None;
+            self.images.clear();
             self.frame_seq = 0;
             self.frame_size = None;
             self.focus_sync_pending = true;
@@ -1101,9 +1101,11 @@ impl AppsWindowView {
 
     /// Close only the host window. The guest window identity is retained by the
     /// session, so reopening does not relaunch the app.
-    /// 所有关闭入口先同步释放拖放授权/本地状态，再由 lifecycle 只异步派发一次
+    /// 所有关闭入口先停止取帧、释放纹理和拖放授权，再由 lifecycle 只异步派发一次
     /// 受控 Close；重复调用由 owner.closed 幂等，不阻塞 UI 线程。
-    pub(super) fn close_retaining(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_retaining(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.frame_loop.take();
+        self.images.release(window);
         self.input_queue.clear();
         self.ime.cancel();
         drop::release_on_exit(self, cx);
@@ -1239,16 +1241,16 @@ impl AppsWindowView {
         self.send(AppsWindowCommand::AdoptDialogs, cx);
     }
 
-    /// Ask for the next validated frame and render it if it is accepted.
+    /// Poll and convert one frame at a time. Keeping the task on the view cancels
+    /// any pending publish when the host window closes.
     fn start_frame_loop(&mut self, cx: &mut Context<Self>) {
-        if self.frame_loop_started {
+        if self.frame_loop.is_some() {
             return;
         }
-        self.frame_loop_started = true;
         let backend = self.backend.clone();
         let machine = self.machine;
         let key = self.key;
-        cx.spawn(async move |this, cx| {
+        self.frame_loop = Some(cx.spawn(async move |this, cx| {
             loop {
                 let state = this.update(cx, |this, _| {
                     let booking = this.lifecycle.coordinator.write_booking();
@@ -1278,6 +1280,7 @@ impl AppsWindowView {
                     let _ = this.update(cx, |this, cx| this.reload_quiet(cx));
                     continue;
                 }
+                let frame_booking = booking.clone();
                 let result = cx
                     .background_spawn({
                         let backend = backend.clone();
@@ -1299,15 +1302,17 @@ impl AppsWindowView {
                             .background_spawn(async move { super::frame::to_render_image(&frame) })
                             .await;
                         let _ = this.update(cx, |this, cx| {
-                            // A frame older than the rendered one is a late event;
-                            // keeping the newer picture is the correct outcome.
-                            if sequence <= this.frame_seq {
+                            // Reconnect may complete while pixels are being converted.
+                            if sequence <= this.frame_seq
+                                || this.lifecycle.coordinator.write_booking().as_ref()
+                                    != Some(&frame_booking)
+                            {
                                 return;
                             }
                             this.frame_seq = sequence;
                             match render {
                                 Ok(render) => {
-                                    this.render = Some(render);
+                                    this.images.set_frame(render);
                                     this.frame_size = Some(size);
                                     this.error = None;
                                     // Ask for focus once the surface exists; the
@@ -1345,8 +1350,7 @@ impl AppsWindowView {
                     }
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     /// Normalize a host pointer position into the guest surface (`0.0..=1.0`).
@@ -1364,7 +1368,7 @@ impl AppsWindowView {
 
     /// Queue one input event unless it would overflow the protective bound.
     fn queue_input(&mut self, event: AppsInputEvent, cx: &mut Context<Self>) {
-        if self.render.is_none() || !self.input_capable() {
+        if !self.images.has_frame() || !self.input_capable() {
             // Without a declared+granted input capability there is no send path;
             // attempting one would only produce false "input failed" notices.
             return;
@@ -1429,6 +1433,7 @@ impl AppsWindowView {
         .detach();
     }
 
+    /// Route a press only when the proxy has a current guest surface.
     fn on_mouse_down(
         &mut self,
         event: &::gpui::MouseDownEvent,
@@ -1436,7 +1441,7 @@ impl AppsWindowView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        if self.render.is_none() {
+        if !self.images.has_frame() {
             return;
         }
         // A click inside an already-active window does not fire activation. If
@@ -1479,13 +1484,14 @@ impl AppsWindowView {
         );
     }
 
+    /// Normalize movement only when the proxy has a current guest surface.
     fn on_mouse_move(
         &mut self,
         event: &::gpui::MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.render.is_none() {
+        if !self.images.has_frame() {
             return;
         }
         let Some((x, y)) = self.surface_point(event.position) else {
@@ -1494,13 +1500,14 @@ impl AppsWindowView {
         self.queue_input(AppsInputEvent::PointerMove { x, y }, cx);
     }
 
+    /// Map wheel motion using the current surface bounds.
     fn on_scroll(
         &mut self,
         event: &::gpui::ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.render.is_none() {
+        if !self.images.has_frame() {
             return;
         }
         let (delta_x, delta_y) = match event.delta {
@@ -1519,13 +1526,14 @@ impl AppsWindowView {
         );
     }
 
+    /// Gate guest keys on the frame so a proxy waiting for pixels cannot take input.
     fn on_key_down(
         &mut self,
         event: &::gpui::KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.render.is_none() {
+        if !self.images.has_frame() {
             return;
         }
         // An open IME composition owns this keystroke. Forwarding it would make
@@ -1570,10 +1578,9 @@ impl AppsWindowView {
     /// Close the host window through the footer button. The session keeps the
     /// guest window record.
     ///
-    /// `remove_window` 不经过 `on_window_should_close`，统一 owner 已在此前
-    /// 同步完成拖放与 input4 清理；随后 window Drop 再调用 owner.close 幂等。
+    /// `remove_window` 绕过平台关闭钩子，先显式释放纹理、取帧任务和输入状态。
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_retaining(cx);
+        self.close_retaining(window, cx);
         window.remove_window();
     }
 
@@ -1689,7 +1696,7 @@ impl AppsWindowView {
             .snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.adapter.is_fixture());
-        let body: AnyElement = if let Some(render) = self.render.clone() {
+        let body: AnyElement = if let Some(render) = self.images.frame() {
             img(ImageSource::Render(render))
                 .object_fit(ObjectFit::Contain)
                 .w_full()
@@ -2211,9 +2218,9 @@ impl drop::GuestDropHost for AppsWindowView {
 }
 
 impl Render for AppsWindowView {
-    /// Layout: fixed header/footer, the surface in between. The surface is the
-    /// only flexible region, so a small window never clips the actions.
+    /// Evict the previous frame before laying out the flexible rendering surface.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.images.prepare_draw(window);
         // The first frame can arrive after the activation event. If the window is
         // already active but the session has no focus, re-assert focus once so
         // input is handed over without requiring another click.

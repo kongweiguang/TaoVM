@@ -2367,7 +2367,7 @@ impl Workbench {
     }
     /// Guard the main-window close path. The desktop entry still owns process
     /// exit, but it must only receive an approved close: no dirty config draft,
-    /// no open wizard and no in-flight mutation.
+    /// no open wizard and no in-flight mutation. Free thumbnails on approved close.
     fn should_close_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let wizard_open = self
             .wizard_window
@@ -2383,6 +2383,7 @@ impl Workbench {
                 // 只属于这个窗口的缓存，避免退出过程中再读一次进程表。
                 drop::release_on_exit(self, cx);
                 self.stop_metrics();
+                self.apps.icons.release(window);
                 // Closing the main window quits the app. Stop a settings probe that
                 // may still be waiting on PowerShell or hashing files so quitting
                 // does not leave a child process running behind the UI.
@@ -2428,8 +2429,8 @@ impl Workbench {
         }
     }
 
-    /// Ask before discarding a dirty config draft on exit. The safe action is
-    /// "继续编辑"; only the explicit discard exits the process.
+    /// Ask before discarding a dirty config draft on exit. Free the window's
+    /// thumbnails on confirmed exit, which bypasses the platform close hook.
     fn open_exit_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = dialog_width(window.bounds().size.width, 420.);
         // The confirmation dialog does not pass through the window close guard
@@ -2505,6 +2506,7 @@ impl Workbench {
                                                 // 丢弃在途结果，不能把清理绑在按钮回调上。
                                                 drop::release_on_exit(this, cx);
                                                 this.stop_metrics();
+                                                this.apps.icons.release(window);
                                                 window.close_dialog(cx);
                                                 cx.quit();
                                             });
@@ -2792,9 +2794,9 @@ impl Focusable for Workbench {
 }
 
 impl Render for Workbench {
-    /// GPUI's render entry point delegates to the shell composition. Keeping the
-    /// layout in one method makes it obvious that the root does not scroll.
+    /// Retire the previous catalog's atlas entries before rendering the shell.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apps.icons.prepare_draw(window);
         // Proxy windows are created here because a background callback has no
         // `Window` to open one with. The queue is filled by the app section and by
         // adapter-reported dialog records.

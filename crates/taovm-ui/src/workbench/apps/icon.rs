@@ -8,12 +8,64 @@
 //! the tile falls back to a neutral mark. It must never draw a guessed icon:
 //! showing the wrong app icon is worse than showing a placeholder.
 //!
-//! Decoding happens off the UI thread in the caller; this function is pure and
-//! allocation-only, so it can also run in tests.
+//! The workbench reuses matching decoded icons across catalog snapshots.
 
+use crate::window_images::WindowImages;
 use ::gpui::RenderImage;
 use image::{Frame as ImageFrame, ImageBuffer, Rgba};
+use std::collections::HashMap;
 use std::sync::Arc;
+use taovm_application::apps::{AppsSnapshot, BundleId, MAX_LAYOUT_ENTRIES};
+use taovm_domain::MachineId;
+
+pub(super) type AppIcons = WindowImages<(MachineId, BundleId)>;
+
+/// Reconcile just the pinned slots for the selected machine. Compare the source
+/// icons before decoding so unchanged snapshots share the same atlas entries.
+pub(super) fn update_app_icons(
+    cache: &mut AppIcons,
+    snapshot: &AppsSnapshot,
+    previous: Option<&AppsSnapshot>,
+) {
+    let previous = previous.filter(|previous| previous.machine == snapshot.machine);
+    let mut icons = HashMap::new();
+    for slot in snapshot
+        .groups
+        .iter()
+        .flat_map(|group| &group.slots)
+        .take(2 * MAX_LAYOUT_ENTRIES)
+    {
+        let key = (snapshot.machine, slot.bundle_id.clone());
+        if icons.contains_key(&key) {
+            continue;
+        }
+        let Some(icon) = snapshot
+            .entries
+            .iter()
+            .find(|entry| slot.bundle_id.matches(entry.bundle_id()))
+            .and_then(|entry| entry.icon())
+        else {
+            continue;
+        };
+        let old_icon = previous
+            .and_then(|previous| {
+                previous
+                    .entries
+                    .iter()
+                    .find(|entry| slot.bundle_id.matches(entry.bundle_id()))
+            })
+            .and_then(|entry| entry.icon());
+        let reused = if old_icon == Some(icon) {
+            cache.get(&key).cloned()
+        } else {
+            None
+        };
+        if let Some(image) = reused.or_else(|| icon_image(icon)) {
+            icons.insert(key, image);
+        }
+    }
+    cache.replace(icons);
+}
 
 /// Decode one icon into a GPUI render image.
 ///
