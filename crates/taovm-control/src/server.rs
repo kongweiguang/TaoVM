@@ -49,7 +49,7 @@ use taovm_application::{
 use taovm_domain::{ClientHolder, ClientKind, MachineId};
 use tokio::{
     io::{AsyncBufRead, AsyncWrite, BufReader},
-    sync::{Semaphore, watch},
+    sync::{Semaphore, oneshot, watch},
     time::timeout,
 };
 use zeroize::Zeroizing;
@@ -108,9 +108,11 @@ pub struct HostReportSummary {
     pub started_at_ms: i64,
 }
 
-/// One long-term grant ready to be shown to the user.
+/// The console holds one pending request. The decision belongs to the pipe
+/// connection that opened the slot, including when the same identity retries.
 #[derive(Debug)]
 struct PendingPairing {
+    connection: u64,
     client_id: String,
     label: String,
     kind: String,
@@ -118,31 +120,29 @@ struct PendingPairing {
     code: Zeroizing<String>,
     expires_at: Instant,
     attempts: u32,
+    verdict: oneshot::Sender<Result<(), ControlError>>,
 }
 
-/// What a waiting connection learns about its pending pairing.
-#[derive(Debug)]
-enum PairingVerdict {
-    Pending,
-    Approved,
-    Denied { code: &'static str, message: String },
-    Expired,
+/// Clear the console slot and deliver its terminal decision to the owner. A
+/// replacement request cannot overwrite a decision already sent to this pipe.
+fn finish_pairing(slot: &mut Option<PendingPairing>, verdict: Result<(), ControlError>) {
+    if let Some(pending) = slot.take() {
+        let _ = pending.verdict.send(verdict);
+    }
 }
 
-#[derive(Debug)]
-enum PairingState {
-    Idle,
-    Pending(PendingPairing),
-    /// Decision recorded for the connection that owns `client_id`; cleared when
-    /// that connection observes it. `code` distinguishes "the user declined" from
-    /// "the code was wrong too many times", which are different problems for the
-    /// person standing at the manager window.
-    Decided {
-        client_id: String,
-        decision: PairState,
-        code: &'static str,
-        message: String,
-    },
+/// Disabled requests keep this reason even if the user immediately enables again.
+fn pairing_disabled() -> ControlError {
+    ControlError::new(codes::AI_CONTROL_STOPPED, "AI 控制入口已由用户关闭")
+        .with_hint("重新 enable 后再发起配对")
+}
+
+/// Use the original data root in the retry hint when a code expires.
+fn pairing_expired(data_root: &Path) -> ControlError {
+    ControlError::new(codes::PAIRING_EXPIRED, "配对窗口已结束").with_hint(format!(
+        "重新运行 {}，并在两分钟内由用户在管理器窗口输入配对码",
+        pipe::cli_pair_hint(data_root)
+    ))
 }
 
 /// One in-flight request, tracked so revocation/takeover can cancel it.
@@ -165,7 +165,7 @@ struct Session {
 struct Shared {
     backend: Arc<dyn WorkbenchBackend>,
     registry: Arc<Mutex<ClientRegistry>>,
-    pairing: Mutex<PairingState>,
+    pairing: Mutex<Option<PendingPairing>>,
     /// 入口开关、接管标志与执行面写入共用的 FIFO 策略闸门。
     ///
     /// 关闭入口默认值、控制台变更与执行面提交都在同一把闸门下有序化，避免
@@ -209,9 +209,18 @@ impl Shared {
         self.policy.is_enabled()
     }
 
-    /// Open or close the control entry and return the previous value.
+    /// Closing and invalidating pending pairing are ordered under the same lock
+    /// as claiming the slot and recording an approval. Existing grants survive.
     fn set_enabled(&self, enabled: bool) -> bool {
-        self.policy.set_enabled(enabled)
+        if enabled {
+            return self.policy.set_enabled(true);
+        }
+        let mut pairing = self.pairing.lock().ok();
+        let was_enabled = self.policy.set_enabled(false);
+        if let Some(slot) = pairing.as_mut() {
+            finish_pairing(slot, Err(pairing_disabled()));
+        }
+        was_enabled
     }
 
     /// 切换用户接管标志并返回此前值；调用方必须持有策略闸门。
@@ -345,70 +354,19 @@ impl Shared {
         self.inflight.lock().map(|guard| guard.len()).unwrap_or(0)
     }
 
-    /// Current pairing state for `client_id`.
-    ///
-    /// Expiry is evaluated here so a client that keeps polling learns the verdict
-    /// without the console having to run: the deadline belongs to the protocol,
-    /// not to whether a user is looking at the window.
-    fn pairing_verdict(&self, client_id: &str) -> PairingVerdict {
-        let mut guard = match self.pairing.lock() {
-            Ok(guard) => guard,
-            Err(_) => return PairingVerdict::Expired,
-        };
-        match &mut *guard {
-            PairingState::Idle => PairingVerdict::Expired,
-            PairingState::Decided {
-                client_id: owner,
-                decision,
-                code,
-                message,
-            } => {
-                if owner != client_id {
-                    return PairingVerdict::Denied {
-                        code: codes::PAIRING_DENIED,
-                        message: "配对请求已被新的请求取代".to_owned(),
-                    };
-                }
-                let decision = *decision;
-                let code = *code;
-                let message = message.clone();
-                *guard = PairingState::Idle;
-                match decision {
-                    PairState::Approved => PairingVerdict::Approved,
-                    PairState::Denied => PairingVerdict::Denied { code, message },
-                    PairState::Expired | PairState::Pending => PairingVerdict::Expired,
-                }
-            }
-            PairingState::Pending(pending) => {
-                if pending.client_id != client_id {
-                    return PairingVerdict::Denied {
-                        code: codes::PAIRING_DENIED,
-                        message: "配对请求已被新的请求取代".to_owned(),
-                    };
-                }
-                if Instant::now() >= pending.expires_at {
-                    *guard = PairingState::Decided {
-                        client_id: client_id.to_owned(),
-                        decision: PairState::Expired,
-                        code: codes::PAIRING_EXPIRED,
-                        message: "配对窗口已结束".to_owned(),
-                    };
-                    return PairingVerdict::Expired;
-                }
-                PairingVerdict::Pending
-            }
-        }
-    }
-
-    /// Drop a pending pairing owned by a disconnected client so it cannot be
-    /// approved after the requester is gone (which would leave a grant nobody
-    /// holds and make the approval ambiguous).
-    fn abandon_pairing(&self, client_id: &str) {
-        if let Ok(mut guard) = self.pairing.lock()
-            && let PairingState::Pending(pending) = &*guard
-            && pending.client_id == client_id
+    /// Resolve only the slot owned by this connection. EOF and failed writes
+    /// discard the code. Expiry still tells the owner the precise reason.
+    fn close_pairing(&self, connection: u64, error: Option<ControlError>) {
+        if let Ok(mut slot) = self.pairing.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|pending| pending.connection == connection)
         {
-            *guard = PairingState::Idle;
+            if let Some(error) = error {
+                finish_pairing(&mut slot, Err(error));
+            } else {
+                *slot = None;
+            }
         }
     }
 }
@@ -477,7 +435,7 @@ impl ManagerHost {
         let shared = Arc::new(Shared {
             backend,
             registry: Arc::new(Mutex::new(registry)),
-            pairing: Mutex::new(PairingState::Idle),
+            pairing: Mutex::new(None),
             policy: Arc::new(ControlPolicy::new()),
             inflight: Mutex::new(Vec::new()),
             probe_gate: Arc::new(Semaphore::new(1)),
@@ -519,10 +477,7 @@ impl ManagerHost {
             .pairing
             .lock()
             .ok()
-            .and_then(|guard| match &*guard {
-                PairingState::Pending(pending) => Some(pending.label.clone()),
-                _ => None,
-            });
+            .and_then(|slot| slot.as_ref().map(|pending| pending.label.clone()));
         HostReportSummary {
             pipe: self.pipe.clone(),
             data_root: self.shared.data_root.clone(),
@@ -690,10 +645,7 @@ impl HostConsole {
                 .pairing
                 .lock()
                 .ok()
-                .and_then(|guard| match &*guard {
-                    PairingState::Pending(pending) => Some(pending.label.clone()),
-                    _ => None,
-                }),
+                .and_then(|slot| slot.as_ref().map(|pending| pending.label.clone())),
             started_at_ms: self.shared.started_at_ms,
         };
         let mut text = String::new();
@@ -784,30 +736,21 @@ impl HostConsole {
             Ok(guard) => guard,
             Err(_) => return Err("授权状态不可用，请重启管理器".to_owned()),
         };
-        let PairingState::Pending(pending) = &mut *guard else {
+        let Some(pending) = guard.as_mut() else {
             return Err("当前没有等待批准的配对请求".to_owned());
         };
         if Instant::now() >= pending.expires_at {
-            let client_id = pending.client_id.clone();
-            *guard = PairingState::Decided {
-                client_id,
-                decision: PairState::Expired,
-                code: codes::PAIRING_EXPIRED,
-                message: "配对窗口已结束".to_owned(),
-            };
+            finish_pairing(&mut guard, Err(pairing_expired(&self.shared.data_root)));
             return Err("配对窗口已结束，请让客户端重新发起配对".to_owned());
         }
         if !secret::codes_match(&pending.code, entered) {
             pending.attempts += 1;
             if pending.attempts >= PAIRING_MAX_ATTEMPTS {
                 let message = "配对码连续错误，请求已作废".to_owned();
-                let client_id = pending.client_id.clone();
-                *guard = PairingState::Decided {
-                    client_id,
-                    decision: PairState::Denied,
-                    code: codes::PAIRING_FAILED,
-                    message: message.clone(),
-                };
+                finish_pairing(
+                    &mut guard,
+                    Err(ControlError::new(codes::PAIRING_FAILED, message.clone())),
+                );
                 return Err(format!("{message}；请让客户端重新发起配对"));
             }
             let remaining = PAIRING_MAX_ATTEMPTS - pending.attempts;
@@ -825,13 +768,10 @@ impl HostConsole {
         let record = match ClientRecord::new(&client_id, &label, &kind, &secret, now_ms()) {
             Ok(record) => record,
             Err(error) => {
-                let message = error.message().to_owned();
-                *guard = PairingState::Decided {
-                    client_id,
-                    decision: PairState::Denied,
-                    code: codes::PAIRING_FAILED,
-                    message,
-                };
+                finish_pairing(
+                    &mut guard,
+                    Err(ControlError::new(codes::PAIRING_FAILED, error.message())),
+                );
                 return Err(format!("无法保存授权：{}", error.render()));
             }
         };
@@ -841,12 +781,7 @@ impl HostConsole {
         };
         match inserted {
             Ok(()) => {
-                *guard = PairingState::Decided {
-                    client_id: client_id.clone(),
-                    decision: PairState::Approved,
-                    code: codes::PAIRING_DENIED,
-                    message: String::new(),
-                };
+                finish_pairing(&mut guard, Ok(()));
                 drop(guard);
                 self.shared.say(format!(
                     "已批准客户端 {label}（{kind}）长期操作全部虚拟机；撤销使用 revoke {client_id}"
@@ -854,12 +789,10 @@ impl HostConsole {
                 Ok(format!("已批准 {label}（{client_id}）"))
             }
             Err(error) => {
-                *guard = PairingState::Decided {
-                    client_id,
-                    decision: PairState::Denied,
-                    code: codes::PAIRING_FAILED,
-                    message: error.message().to_owned(),
-                };
+                finish_pairing(
+                    &mut guard,
+                    Err(ControlError::new(codes::PAIRING_FAILED, error.message())),
+                );
                 Err(format!("无法批准配对：{}", error.render()))
             }
         }
@@ -884,17 +817,21 @@ impl HostConsole {
             Ok(guard) => guard,
             Err(_) => return Err("授权状态不可用，请重启管理器".to_owned()),
         };
-        let PairingState::Pending(pending) = &*guard else {
+        let Some(pending) = guard.as_ref() else {
             return Err("当前没有等待批准的配对请求".to_owned());
         };
-        let client_id = pending.client_id.clone();
+        if Instant::now() >= pending.expires_at {
+            finish_pairing(&mut guard, Err(pairing_expired(&self.shared.data_root)));
+            return Err("配对窗口已结束，请让客户端重新发起配对".to_owned());
+        }
         let label = pending.label.clone();
-        *guard = PairingState::Decided {
-            client_id,
-            decision: PairState::Denied,
-            code: codes::PAIRING_DENIED,
-            message: "用户拒绝了配对请求".to_owned(),
-        };
+        finish_pairing(
+            &mut guard,
+            Err(ControlError::new(
+                codes::PAIRING_DENIED,
+                "用户拒绝了配对请求",
+            )),
+        );
         Ok(format!("已拒绝 {label} 的配对请求"))
     }
 
@@ -1155,17 +1092,14 @@ impl HostConsole {
 
     /// Human text for a pending pairing (used after the notice).
     pub fn pending_notice(&self) -> Option<String> {
-        self.shared
-            .pairing
-            .lock()
-            .ok()
-            .and_then(|guard| match &*guard {
-                PairingState::Pending(pending) => Some(format!(
+        self.shared.pairing.lock().ok().and_then(|slot| {
+            slot.as_ref().map(|pending| {
+                format!(
                     "配对请求：{}（自报类型 {}）已连接到管理器；请核对客户端显示的配对码后输入",
                     pending.label, pending.kind
-                )),
-                _ => None,
+                )
             })
+        })
     }
 
     /// Structured state for the native settings page and the status bar.
@@ -1178,8 +1112,8 @@ impl HostConsole {
         let (pending_pairing, clients) =
             match (self.shared.pairing.lock(), self.shared.registry.lock()) {
                 (Ok(pairing), Ok(registry)) => {
-                    let pending = match &*pairing {
-                        PairingState::Pending(pending) if pending.expires_at > now => {
+                    let pending = match pairing.as_ref() {
+                        Some(pending) if pending.expires_at > now => {
                             Some(PendingPairingInfo {
                                 label: pending.label.clone(),
                                 kind: pending.kind.clone(),
@@ -1571,6 +1505,7 @@ async fn handle_connection(stream: PipeServer, shared: Arc<Shared>) {
     // 编号从 1 开始单调递增，不复用，因此旧连接的“释放”不会误伤新连接。
     let connection = shared.next_connection.fetch_add(1, Ordering::SeqCst) + 1;
     let result = session(&mut reader, &mut writer, shared.clone(), connection).await;
+    shared.close_pairing(connection, None);
     match result {
         Ok(()) => {}
         Err(error) => {
@@ -1968,10 +1903,9 @@ where
 
 /// One-time pairing on the same connection.
 ///
-/// The pending request is tied to this connection: if it disconnects, the entry
-/// is dropped and the code cannot be approved later. Approval writes the registry
-/// (one grant for all current and future machines) and the connection continues as
-/// an authenticated session without reconnecting.
+/// Each poll receives the current state. The terminal verdict and the pending
+/// slot belong to this connection, so disconnect discards only its code.
+/// Approval writes the grant before the connection becomes authenticated.
 #[allow(clippy::too_many_arguments)]
 async fn pairing_phase<R, W>(
     reader: &mut R,
@@ -2037,36 +1971,39 @@ where
     }
 
     let code = secret::new_pairing_code()?;
-    // Decide under the lock, but never await while holding it: a mutex guard is
-    // not `Send`, and holding it across the acknowledgement would also stall the
-    // console while a pipe write is blocked.
-    let busy = {
-        let mut guard = shared
+    let (decision, mut verdict) = oneshot::channel();
+    let expires_at = Instant::now() + PAIRING_TTL;
+    // Claim the slot under the same lock used to close the entry. Never hold
+    // the guard across a pipe write.
+    let admission = {
+        let mut slot = shared
             .pairing
             .lock()
             .map_err(|_| ControlError::new(codes::INTERNAL, "授权状态不可用"))?;
-        if matches!(*guard, PairingState::Pending(_)) {
-            true
+        if !shared.is_enabled() {
+            Err(pairing_disabled())
+        } else if slot.is_some() {
+            Err(
+                ControlError::new(codes::PAIRING_BUSY, "已有另一个配对请求等待用户批准")
+                    .with_hint("等用户在管理器中处理当前请求后再配对"),
+            )
         } else {
-            *guard = PairingState::Pending(PendingPairing {
+            *slot = Some(PendingPairing {
+                connection,
                 client_id: client_id.to_owned(),
                 label: normalize_label(label),
                 kind: kind.to_owned(),
                 secret: Zeroizing::new(secret),
                 code: code.clone(),
-                expires_at: Instant::now() + PAIRING_TTL,
+                expires_at,
                 attempts: 0,
+                verdict: decision,
             });
-            false
+            Ok(())
         }
     };
-    if busy {
-        return Err(fail(
-            writer,
-            ControlError::new(codes::PAIRING_BUSY, "已有另一个配对请求等待用户批准")
-                .with_hint("等用户在管理器中处理当前请求后再配对"),
-        )
-        .await);
+    if let Err(error) = admission {
+        return Err(fail(writer, error).await);
     }
     write_frame(
         writer,
@@ -2080,120 +2017,97 @@ where
         "配对请求：{label}（自报类型 {kind}）请求长期操作全部虚拟机；请在客户端查看配对码后输入本窗口"
     ));
 
-    let deadline = Instant::now() + PAIRING_TTL;
-    loop {
-        // The user may disable the entry while a pairing request is waiting.
-        if !shared.is_enabled() {
-            shared.abandon_pairing(client_id);
-            return Err(fail(
-                writer,
-                ControlError::new(codes::AI_CONTROL_STOPPED, "AI 控制入口已由用户关闭")
-                    .with_hint("重新 enable 后再发起配对"),
-            )
-            .await);
-        }
-        match shared.pairing_verdict(client_id) {
-            PairingVerdict::Pending => {}
-            PairingVerdict::Approved => {
-                write_frame(
-                    writer,
-                    &ServerFrame::PairState {
-                        state: PairState::Approved,
-                    },
-                )
-                .await?;
-                // Reload the approved record so the session uses the name the
-                // user actually saw, not the per-request claim.
-                let session = match shared.authorization(client_id) {
-                    ClientAuthorization::Paired {
-                        label,
-                        kind,
-                        paired_at_ms,
-                    } => Session {
-                        client_id: client_id.to_owned(),
-                        label,
-                        kind: parse_client_kind(&kind)
-                            .ok_or_else(|| ControlError::new(codes::INTERNAL, "客户端类型无效"))?,
-                        paired_at_ms,
-                    },
-                    _ => {
-                        return Err(fail(
-                            writer,
-                            ControlError::new(codes::AUTHORIZATION_REVOKED, "配对在批准后立即失效"),
-                        )
-                        .await);
-                    }
-                };
-                return request_loop(reader, writer, shared, session, connection).await;
-            }
-            PairingVerdict::Denied { code, message } => {
-                let _ = write_frame(
-                    writer,
-                    &ServerFrame::PairState {
-                        state: PairState::Denied,
-                    },
-                )
-                .await;
-                shared.say(format!("配对未通过：{message}"));
-                return Err(fail(writer, ControlError::new(code, message)).await);
-            }
-            PairingVerdict::Expired => {
-                let _ = write_frame(
-                    writer,
-                    &ServerFrame::PairState {
-                        state: PairState::Expired,
-                    },
-                )
-                .await;
-                shared.say("配对请求超时，已作废");
-                return Err(fail(
-                    writer,
-                    ControlError::new(codes::PAIRING_EXPIRED, "配对窗口已结束").with_hint(format!(
-                        "重新运行 {}，并在两分钟内由用户在管理器窗口输入配对码",
-                        pipe::cli_pair_hint(&shared.data_root)
-                    )),
-                )
-                .await);
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = write_frame(
-                writer,
-                &ServerFrame::PairState {
-                    state: PairState::Expired,
-                },
-            )
-            .await;
-            shared.abandon_pairing(client_id);
-            return Err(fail(
-                writer,
-                ControlError::new(codes::PAIRING_EXPIRED, "配对窗口已结束"),
-            )
-            .await);
-        }
-        // Read the client's poll (or notice a disconnect), then loop. The polling
-        // interval bounds how quickly the user's decision reaches the client.
-        match read_timed(reader, PAIRING_POLL).await {
-            Ok(Some(ClientFrame::PairPoll)) => {}
+    let mut buffer = Vec::new();
+    let outcome = loop {
+        // A poll expects one reply. Read first so a decision that arrives while
+        // waiting takes precedence over Pending. An idle read still lets us
+        // deliver terminal states. Preserve partial frames across idle reads.
+        let limit = PAIRING_POLL.min(expires_at.saturating_duration_since(Instant::now()));
+        let polled = match read_timed_into(reader, limit, &mut buffer).await {
+            Ok(Some(ClientFrame::PairPoll)) => true,
             Ok(Some(_)) => {
-                shared.abandon_pairing(client_id);
+                shared.close_pairing(connection, None);
                 return Err(fail(
                     writer,
                     ControlError::new(codes::BAD_FRAME, "配对期间只接受 pair_poll"),
                 )
                 .await);
             }
-            Ok(None) => {
-                shared.abandon_pairing(client_id);
-                return Err(ControlError::new(codes::BAD_FRAME, "客户端在配对期间断开"));
-            }
-            Err(error) if error.code() == codes::TIMEOUT => {}
-            Err(error) => {
-                shared.abandon_pairing(client_id);
-                return Err(error);
+            Ok(None) => return Ok(()),
+            Err(error) if error.code() == codes::TIMEOUT => false,
+            Err(error) => return Err(error),
+        };
+        let expired = Instant::now() >= expires_at;
+        if expired {
+            shared.close_pairing(connection, Some(pairing_expired(&shared.data_root)));
+        }
+        match verdict.try_recv() {
+            Ok(outcome) => break outcome,
+            Err(oneshot::error::TryRecvError::Empty) if !expired => {}
+            Err(_) => {
+                return Err(
+                    fail(writer, ControlError::new(codes::INTERNAL, "配对结果不可用")).await,
+                );
             }
         }
+        if polled {
+            // A peer that stops reading must not hold the only pairing slot
+            // beyond the original deadline.
+            tokio::time::timeout_at(
+                expires_at.into(),
+                write_frame(
+                    writer,
+                    &ServerFrame::PairState {
+                        state: PairState::Pending,
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| ControlError::new(codes::TIMEOUT, "发送配对状态超时"))??;
+        }
+    };
+
+    if let Err(error) = outcome {
+        let state = match error.code() {
+            codes::AI_CONTROL_STOPPED => None,
+            codes::PAIRING_EXPIRED => Some(PairState::Expired),
+            _ => Some(PairState::Denied),
+        };
+        if let Some(state) = state {
+            let _ = write_frame(writer, &ServerFrame::PairState { state }).await;
+        }
+        return Err(fail(writer, error).await);
     }
+
+    // Confirm the grant still exists before telling the client it succeeded.
+    let session = match shared.authorization(client_id) {
+        ClientAuthorization::Paired {
+            label,
+            kind,
+            paired_at_ms,
+        } => Session {
+            client_id: client_id.to_owned(),
+            label,
+            kind: parse_client_kind(&kind)
+                .ok_or_else(|| ControlError::new(codes::INTERNAL, "客户端类型无效"))?,
+            paired_at_ms,
+        },
+        _ => {
+            return Err(fail(
+                writer,
+                ControlError::new(codes::AUTHORIZATION_REVOKED, "配对在批准后立即失效"),
+            )
+            .await);
+        }
+    };
+    write_frame(
+        writer,
+        &ServerFrame::PairState {
+            state: PairState::Approved,
+        },
+    )
+    .await?;
+    request_loop(reader, writer, shared, session, connection).await
 }
 
 /// Sequential request loop. Only one request runs at a time; the reader is used
@@ -2270,7 +2184,6 @@ where
                 paired_at_ms,
             } => (label, kind, paired_at_ms),
             ClientAuthorization::Revoked | ClientAuthorization::Unknown => {
-                shared.abandon_pairing(&session.client_id);
                 return Err(fail(
                     writer,
                     ControlError::new(codes::AUTHORIZATION_REVOKED, "该客户端的授权已被用户撤销"),

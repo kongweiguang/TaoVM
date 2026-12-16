@@ -10,7 +10,7 @@
 use crate::{actions::CloseOverlay, components, error::UiError};
 use ::gpui::{
     AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
@@ -21,7 +21,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use std::sync::Arc;
-use std::time::Duration;
 use taovm_application::host::HostProbeRequest;
 use taovm_application::runtime::RuntimeImportRequest;
 use taovm_application::{CancelToken, ControlFeedback, LocalControlHost, WorkbenchBackend};
@@ -162,6 +161,8 @@ pub struct SettingsView {
     /// Local control host; the MCP page and the status bar read the same object.
     control: Arc<dyn LocalControlHost>,
     control_page: control::ControlPageState,
+    control_poll: Option<Task<()>>,
+    _control_window_closed: Subscription,
     /// Cached client snippet: computing it checks the sibling executable on disk,
     /// which must not happen on every render. It is rebuilt when the client-name
     /// field changes, because the name is part of the snippet's identity selector.
@@ -345,8 +346,9 @@ impl SettingsView {
         let subscription = cx.subscribe_in(
             &search,
             window,
-            |_this, _input, event: &InputEvent, _window, cx| {
+            |this, _input, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.sync_control_poll(cx);
                     cx.notify();
                 }
             },
@@ -389,12 +391,17 @@ impl SettingsView {
                 this.update(cx, |this, cx| this.maybe_start_probe(cx));
             }
         });
-        // The MCP page shows pairing requests that arrive while it is open, so a
-        // slow poll starts with the window instead of only on section entry.
         let control_weak = cx.entity().downgrade();
         window.defer(cx, move |_window, cx| {
-            if let Some(this) = control_weak.upgrade() {
-                this.update(cx, |this, cx| this.start_control_poll(cx));
+            let _ = control_weak.update(cx, |this, cx| this.sync_control_poll(cx));
+        });
+        // The workbench can retain the view entity after its window closes.
+        // Tie cancellation to window closure, including direct removal via Esc.
+        let settings_id = window.window_handle().window_id();
+        let control_weak = cx.entity().downgrade();
+        let control_window_closed = cx.on_window_closed(move |cx, closed_id| {
+            if closed_id == settings_id {
+                let _ = control_weak.update(cx, |this, _| this.control_poll = None);
             }
         });
         let parent_for_close = parent_window;
@@ -432,6 +439,8 @@ impl SettingsView {
                 snapshot: control_snapshot,
                 ..control::ControlPageState::default()
             },
+            control_poll: None,
+            _control_window_closed: control_window_closed,
             client_config,
             client_name_input,
             pair_code_input,
@@ -611,42 +620,42 @@ impl SettingsView {
         }
     }
 
-    /// Refresh the AI-control snapshot once and repaint on a real change.
-    ///
-    /// Called before every render of the MCP page and by the slow poll, so a
-    /// pairing request that arrived while another category was open is visible as
-    /// soon as the user switches back. Reading the snapshot never opens the pipe.
-    pub(super) fn refresh_control(&mut self, cx: &mut Context<Self>) {
+    /// Refresh on page entry, after a local action and on each visible poll.
+    /// The snapshot is in-process, and only a changed snapshot needs a repaint.
+    fn refresh_control(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.control.snapshot();
         if self.control_page.apply_snapshot(snapshot) {
             cx.notify();
         }
     }
 
-    /// Poll the control host while the settings window is open.
-    ///
-    /// One second is short enough that a pairing request appears while the user is
-    /// still looking at the client's code window, and long enough that an idle
-    /// settings window costs nothing measurable (a few mutex reads). The loop ends
-    /// when the view is gone.
-    pub(super) fn start_control_poll(&mut self, cx: &mut Context<Self>) {
-        self.refresh_control(cx);
-        let control = self.control.clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let snapshot = control.snapshot();
-                let alive = this.update(cx, |this, cx| {
-                    if this.control_page.apply_snapshot(snapshot) {
-                        cx.notify();
+    /// Own one polling task while the MCP content is visible. Dropping the
+    /// handle cancels it immediately when the category or search hides the page.
+    fn sync_control_poll(&mut self, cx: &mut Context<Self>) {
+        let query = if self.clear_search_pending {
+            String::new()
+        } else {
+            self.query(cx)
+        };
+        let visible = control::mcp_visible(self.section, &query);
+        let started = control::sync_poll_task(&mut self.control_poll, visible, || {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(control::REFRESH_INTERVAL)
+                        .await;
+                    if this
+                        .update(cx, |this, cx| this.refresh_control(cx))
+                        .is_err()
+                    {
+                        break;
                     }
-                });
-                if alive.is_err() {
-                    break;
                 }
-            }
-        })
-        .detach();
+            })
+        });
+        if started {
+            self.refresh_control(cx);
+        }
     }
 
     /// Store one action result and refresh the snapshot it may have changed.
@@ -765,11 +774,7 @@ impl SettingsView {
         self.section = section;
         self.clear_search_pending = true;
         self.maybe_start_probe(cx);
-        // Switching to the MCP page must show the current pairing request instead
-        // of waiting up to a second for the poll.
-        if section == SettingsSection::Mcp {
-            self.refresh_control(cx);
-        }
+        self.sync_control_poll(cx);
     }
 
     /// Parse the current defaults form using the same validation rules as the
@@ -840,9 +845,7 @@ impl SettingsView {
         self.search
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.maybe_start_probe(cx);
-        if section == SettingsSection::Mcp {
-            self.refresh_control(cx);
-        }
+        self.sync_control_poll(cx);
         cx.notify();
     }
 

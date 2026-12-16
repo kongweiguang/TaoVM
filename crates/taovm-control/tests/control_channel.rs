@@ -287,6 +287,88 @@ async fn unpaired_client_is_refused_before_any_data_is_read() {
     stop_host(host).await;
 }
 
+/// The real client must survive multiple poll round trips while a user reads
+/// and types the code. Immediate approval never exercises the pending reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_waits_for_human_approval_across_multiple_polls() {
+    let root = TempRoot::new("pairing-human-delay");
+    let host = start_host(&root).await;
+    let client = client_for(&root, "mcp-delayed", identity::KIND_MCP).expect("client");
+    let (code_tx, mut code_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pairing = tokio::spawn(async move {
+        client
+            .pair(|code| {
+                let _ = code_tx.send(code.to_owned());
+            })
+            .await
+    });
+    let code = tokio::time::timeout(Duration::from_secs(10), code_rx.recv())
+        .await
+        .expect("pairing code arrives")
+        .expect("pairing code");
+
+    let delay = Duration::from_millis(3_250).max(wire::PAIRING_POLL * 7);
+    let early = tokio::time::timeout(delay, &mut pairing).await;
+    assert!(
+        early.is_err(),
+        "pairing finished before approval: {early:?}"
+    );
+    let report = host.console.approve(&code);
+    assert!(report.contains("已批准"), "approval report: {report}");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), pairing)
+            .await
+            .expect("pair future finishes")
+            .expect("pair task")
+            .expect("pairing succeeds after the delay"),
+        taovm_control::PairOutcome::Paired
+    );
+    stop_host(host).await;
+}
+
+/// A proactively sent terminal reply can already be queued when the next poll
+/// starts. Hold the callback until the pipe closes to reproduce that ordering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_reads_terminal_reply_after_the_server_closes() {
+    let root = TempRoot::new("pairing-terminal-race");
+    let host = start_host(&root).await;
+    let client = client_for(&root, "mcp-denied", identity::KIND_MCP).expect("client");
+    let (code_ready, mut code_received) = tokio::sync::mpsc::unbounded_channel();
+    let (resume, wait_for_resume) = std::sync::mpsc::channel();
+    let pairing = tokio::spawn(async move {
+        client
+            .pair(move |_| {
+                code_ready.send(()).expect("code receiver");
+                tokio::task::block_in_place(|| {
+                    wait_for_resume
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("resume client");
+                });
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), code_received.recv())
+        .await
+        .expect("pairing code arrives")
+        .expect("code callback entered");
+    assert!(host.console.deny_feedback().ok);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while host.console.snapshot().connections > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the server sends the verdict and closes");
+    resume.send(()).expect("resume the polling client");
+    let error = tokio::time::timeout(Duration::from_secs(5), pairing)
+        .await
+        .expect("client receives terminal verdict")
+        .expect("pair task")
+        .expect_err("the user declined");
+    assert_eq!(error.code(), codes::PAIRING_DENIED, "{error}");
+    stop_host(host).await;
+}
+
 /// One approval must survive a host restart, and re-running `pair` must be a
 /// no-op rather than a second grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -755,6 +837,42 @@ impl RawConnection {
         ));
     }
 
+    /// Submit a real pairing request on this connection and return its code.
+    async fn begin_pairing(&mut self, identity: &ClientIdentity) -> String {
+        let (_, answer) = self.hello(identity).await;
+        let wire::ServerFrame::Unpaired { server_nonce, .. } = answer else {
+            panic!("expected an unpaired identity");
+        };
+        self.send(&wire::ClientFrame::Pair {
+            server_nonce,
+            client_id: identity.client_id().to_owned(),
+            secret: identity.secret_hex().to_owned(),
+            label: identity.label().to_owned(),
+            kind: identity.kind().to_owned(),
+        })
+        .await;
+        let Some(wire::ServerFrame::PairPending {
+            code,
+            expires_in_ms,
+        }) = self.recv().await
+        else {
+            panic!("expected a pairing code");
+        };
+        assert_eq!(expires_in_ms, wire::PAIRING_TTL.as_millis() as u64);
+        code
+    }
+
+    /// Read one response within the same per-poll budget as the real client.
+    async fn assert_pairing_pending(&mut self) {
+        self.send(&wire::ClientFrame::PairPoll).await;
+        assert!(matches!(
+            tokio::time::timeout(wire::PAIRING_POLL * 4, self.recv()).await,
+            Ok(Some(wire::ServerFrame::PairState {
+                state: taovm_control::PairState::Pending
+            }))
+        ));
+    }
+
     /// Send a frame.
     async fn send(&mut self, frame: &wire::ClientFrame) {
         wire::write_frame(&mut self.writer, frame)
@@ -949,6 +1067,44 @@ async fn a_second_pending_pairing_is_refused() {
         } => {}
         other => panic!("unexpected verdict: {other:?}"),
     }
+
+    stop_host(host).await;
+}
+
+/// Every poll has a reply. Disabling keeps its terminal reason across a
+/// re-enable, and a disconnected retry releases the slot and invalidates its code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_poll_reports_disable_and_discards_disconnected_requests() {
+    let root = TempRoot::new("pairing-poll-terminal");
+    let host = start_host(&root).await;
+    let identity = create_identity(&root, "mcp-poller", identity::KIND_MCP).expect("identity");
+    let mut first = RawConnection::connect(&root).await;
+    let first_code = first.begin_pairing(&identity).await;
+    first.assert_pairing_pending().await;
+    first.assert_pairing_pending().await;
+    host.console.disable();
+    host.console.enable();
+    assert!(!host.console.approve_feedback(&first_code).ok);
+    match first.recv().await {
+        Some(wire::ServerFrame::Bye { error }) => {
+            assert_eq!(error.code(), codes::AI_CONTROL_STOPPED)
+        }
+        _ => panic!("disabled pairing must end with AI_CONTROL_STOPPED"),
+    }
+
+    let mut retry = RawConnection::connect(&root).await;
+    let retry_code = retry.begin_pairing(&identity).await;
+    retry.assert_pairing_pending().await;
+    drop(retry);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while host.console.snapshot().pending_pairing.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("disconnect releases the pending slot");
+    assert!(!host.console.approve_feedback(&retry_code).ok);
+    assert_eq!(host.console.snapshot().paired_clients, 0);
 
     stop_host(host).await;
 }

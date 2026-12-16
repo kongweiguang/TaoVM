@@ -312,8 +312,8 @@ impl ControlClient {
     /// Request pairing and wait for the local user's decision.
     ///
     /// `on_code` receives the one-time code exactly once, after the manager
-    /// accepted the request. The callback is how the CLI prints it; the MCP server
-    /// never pairs on its own, so an AI client cannot approve itself.
+    /// accepted the request. The callback is how the CLI prints it. Between polls
+    /// the client keeps reading so a terminal reply cannot be lost to pipe closure.
     pub async fn pair(&self, mut on_code: impl FnMut(&str)) -> Result<PairOutcome, ControlError> {
         let stream = pipe::connect_client_pipe(&self.pipe)
             .await
@@ -350,6 +350,9 @@ impl ControlClient {
         on_code(&code);
 
         let deadline = Instant::now() + PAIRING_TTL + Duration::from_secs(30);
+        let mut poll = tokio::time::interval(PAIRING_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut buffer = Vec::new();
         loop {
             if Instant::now() >= deadline {
                 return Err(
@@ -357,8 +360,28 @@ impl ControlClient {
                         .with_hint(format!("重新运行 {}；配对窗口为两分钟", self.pair_hint())),
                 );
             }
-            write_frame(&mut writer, &ClientFrame::PairPoll).await?;
-            match read_bounded(&mut reader, PAIRING_POLL * 4).await? {
+            // A terminal frame can arrive between polls. Prefer a queued reply,
+            // including when the pipe closed before the next poll was written.
+            let reply = tokio::select! {
+                biased;
+                response = crate::wire::read_frame_into(&mut reader, &mut buffer) => response?,
+                _ = poll.tick() => {
+                    let sent = write_frame(&mut writer, &ClientFrame::PairPoll).await;
+                    match read_bounded_into(
+                        &mut reader,
+                        PAIRING_POLL * 4,
+                        &mut buffer,
+                        crate::wire::MAX_FRAME_BYTES,
+                    ).await {
+                        Ok(Some(frame)) => Some(frame),
+                        absent => {
+                            sent?;
+                            absent?
+                        }
+                    }
+                }
+            };
+            match reply {
                 Some(ServerFrame::PairState {
                     state: PairState::Approved,
                 }) => return Ok(PairOutcome::Paired),
@@ -388,7 +411,6 @@ impl ControlClient {
                 Some(_) => return Err(protocol_error("配对期间收到意外消息")),
                 None => return Err(unavailable("管理器在配对期间关闭了连接", &self.data_root)),
             }
-            sleep(PAIRING_POLL).await;
         }
     }
 

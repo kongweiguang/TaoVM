@@ -16,7 +16,38 @@
 //! * Revoking every grant is a two-step action because it affects all clients at
 //!   once; the arming flag resets after any completed action.
 
+use super::SettingsSection;
+use std::time::Duration;
 use taovm_application::{ControlChannelState, ControlFeedback, ControlHostSnapshot};
+
+/// Leave time for rendering inside the one-second pairing visibility target.
+pub(super) const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Search renders all matches, regardless of the last selected category.
+pub(super) fn mcp_visible(section: SettingsSection, query: &str) -> bool {
+    if query.is_empty() {
+        section == SettingsSection::Mcp
+    } else {
+        SettingsSection::Mcp.matches(query)
+    }
+}
+
+/// Keep at most one task. The view uses the start signal to refresh immediately.
+pub(super) fn sync_poll_task<T>(
+    handle: &mut Option<T>,
+    visible: bool,
+    spawn: impl FnOnce() -> T,
+) -> bool {
+    if !visible {
+        *handle = None;
+        return false;
+    }
+    if handle.is_some() {
+        return false;
+    }
+    *handle = Some(spawn());
+    true
+}
 
 /// Fields the page owns beyond the last host snapshot.
 #[derive(Debug)]
@@ -268,6 +299,77 @@ mod tests {
         state.apply_feedback(ControlFeedback::ok("已撤销"));
         assert!(!state.revoke_all_armed);
         assert!(state.feedback.is_some_and(|feedback| feedback.ok));
+    }
+
+    /// One task belongs to visible MCP content, including a matching search.
+    /// Repeated updates keep the handle, and leaving the page drops it.
+    #[test]
+    fn poll_task_follows_visible_mcp_content() {
+        use std::cell::Cell;
+
+        struct PollHandle<'a>(&'a Cell<u32>);
+        impl Drop for PollHandle<'_> {
+            /// Record cancellation through the same dropped-handle path as GPUI.
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let stopped = Cell::new(0);
+        let mut task = None;
+        assert!(!sync_poll_task(
+            &mut task,
+            mcp_visible(SettingsSection::General, ""),
+            || panic!()
+        ));
+        assert!(sync_poll_task(
+            &mut task,
+            mcp_visible(SettingsSection::Mcp, ""),
+            || PollHandle(&stopped)
+        ));
+        assert!(!sync_poll_task(
+            &mut task,
+            mcp_visible(SettingsSection::General, "配对"),
+            || panic!()
+        ));
+        assert_eq!(stopped.get(), 0);
+        assert!(!sync_poll_task(
+            &mut task,
+            mcp_visible(SettingsSection::Mcp, "运行时"),
+            || panic!()
+        ));
+        assert_eq!(stopped.get(), 1);
+        assert!(sync_poll_task(
+            &mut task,
+            mcp_visible(SettingsSection::Mcp, ""),
+            || PollHandle(&stopped)
+        ));
+        drop(task);
+        assert_eq!(stopped.get(), 2);
+    }
+
+    /// An arriving request changes the visible snapshot and enables the same
+    /// controls rendered by the settings page once the user types the code.
+    #[test]
+    fn poll_snapshot_exposes_an_arriving_pairing_request() {
+        let mut state = ControlPageState::default();
+        let mut next = enabled_running();
+        assert!(state.apply_snapshot(next.clone()));
+        assert!(!can_deny(&state.snapshot));
+        next.pending_pairing = Some(PendingPairingInfo {
+            label: "mcp-poller".to_owned(),
+            kind: "mcp".to_owned(),
+            expires_in_seconds: 119,
+        });
+        assert!(state.apply_snapshot(next));
+        assert_eq!(
+            state.snapshot.pending_pairing.as_ref().unwrap().label,
+            "mcp-poller"
+        );
+        assert!(can_deny(&state.snapshot));
+        assert!(!can_approve(&state.snapshot, ""));
+        assert!(can_approve(&state.snapshot, "ABCD-EFGH"));
+        assert!(state.apply_snapshot(enabled_running()));
+        assert!(!can_deny(&state.snapshot));
     }
 
     /// The page starts as "not read" and only reports a change once.
