@@ -64,6 +64,12 @@ const NO_FRAME_GRACE: Duration = Duration::from_secs(3);
 struct LocalInputQueue {
     queue: VecDeque<ConsoleControl>,
     pending_pointer: Option<(f64, f64)>,
+    /// 画布独占焦点且所属窗口处于激活状态，才有权向来宾发送本机输入。
+    canvas_focused: bool,
+    pending_focus_gain: bool,
+    pending_focus_loss: bool,
+    /// 后端释放本地输入时作废帧绑定。等待随后产生的新帧再投递新的键鼠。
+    frame_at_focus_loss: Option<u64>,
     /// 队列清除代次：FocusLost/Takeover/Detach/会话切换时递增，阻止在途旧帧
     /// 拒绝把已被停止动作取消的输入重新放回队列。
     epoch: u64,
@@ -87,6 +93,10 @@ impl LocalInputQueue {
         LocalInputQueue {
             queue: VecDeque::new(),
             pending_pointer: None,
+            canvas_focused: false,
+            pending_focus_gain: false,
+            pending_focus_loss: false,
+            frame_at_focus_loss: None,
             epoch: 1,
             stale_retry_frame: None,
         }
@@ -99,6 +109,32 @@ impl LocalInputQueue {
         self.pending_pointer = None;
         self.stale_retry_frame = None;
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// 合并焦点变化。即使迅速重新聚焦，也先送失焦释放，再向后端报告重新聚焦。
+    fn set_canvas_focus(&mut self, focused: bool) {
+        if self.canvas_focused == focused {
+            return;
+        }
+        self.canvas_focused = focused;
+        self.pending_focus_gain = focused;
+        if !focused {
+            self.clear();
+            self.pending_focus_loss = true;
+        }
+    }
+
+    /// 新会话的后端焦点从关闭开始。保留画布的实际焦点并向新会话重新通告。
+    fn rebind_session(&mut self) {
+        self.clear();
+        self.pending_focus_loss = false;
+        self.pending_focus_gain = self.canvas_focused;
+        self.frame_at_focus_loss = None;
+    }
+
+    /// 记录处理 FocusLost 时后端的帧序号，让重新聚焦后的输入等待新绑定。
+    fn acknowledge_focus_loss(&mut self, frame_seq: Option<u64>) {
+        self.frame_at_focus_loss = frame_seq;
     }
 
     /// 排队一条控制；超过上限返回 `false`，由界面明确提示而不是静默丢弃。
@@ -126,6 +162,24 @@ impl LocalInputQueue {
     /// 队首重试项；同一帧重复调用返回 `None`，让帧循环驱动下一次发送而不是
     /// 紧循环重试。
     fn next(&mut self, frame_seq: u64) -> Option<DispatchedInput> {
+        let control = if std::mem::take(&mut self.pending_focus_loss) {
+            Some(ConsoleControl::FocusLost)
+        } else if std::mem::take(&mut self.pending_focus_gain) {
+            Some(ConsoleControl::FocusGained)
+        } else {
+            None
+        };
+        if let Some(control) = control {
+            return Some(DispatchedInput {
+                control,
+                bound_frame: None,
+                epoch: self.epoch,
+            });
+        }
+        let fresh_after_focus_loss = self.frame_at_focus_loss.is_none_or(|seq| frame_seq > seq);
+        if fresh_after_focus_loss {
+            self.frame_at_focus_loss = None;
+        }
         if let Some(failed) = self.stale_retry_frame {
             if frame_seq <= failed {
                 return None;
@@ -135,13 +189,17 @@ impl LocalInputQueue {
         let mut control = if let Some(control) = self.queue.pop_front() {
             control
         } else {
-            let (x, y) = self.pending_pointer.take()?;
-            if frame_seq == 0 {
+            if frame_seq == 0 || !fresh_after_focus_loss {
                 return None;
             }
+            let (x, y) = self.pending_pointer.take()?;
             ConsoleControl::PointerMove { frame_seq, x, y }
         };
         let bound_frame = bind_control_frame(&mut control, frame_seq).then_some(frame_seq);
+        if bound_frame.is_some() && !fresh_after_focus_loss {
+            self.queue.push_front(control);
+            return None;
+        }
         Some(DispatchedInput {
             control,
             bound_frame,
@@ -232,7 +290,8 @@ pub struct DesktopView {
 }
 
 impl DesktopView {
-    /// 构造窗口视图。关闭钩子同步释放窗口图像并结束后台取帧循环。
+    /// 构造窗口视图。激活的窗口和聚焦的画布共同决定来宾输入权限，
+    /// 关闭钩子同步释放窗口图像并结束后台取帧循环。
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -246,14 +305,14 @@ impl DesktopView {
             size(px(0.), px(0.)),
         )));
 
-        // 失焦必须停手：宿主不会再送抬起事件，不释放就会让来宾一直认为
-        // Shift/Ctrl 按着。激活/失活是窗口级事件，和控件焦点分开。
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.queue_control(ConsoleControl::FocusGained, cx);
-            } else {
-                this.queue_control(ConsoleControl::FocusLost, cx);
-            }
+            this.sync_canvas_focus(window, cx);
+        });
+        let focus = cx.on_focus(&focus_handle, window, |this, window, cx| {
+            this.sync_canvas_focus(window, cx);
+        });
+        let blur = cx.on_blur(&focus_handle, window, |this, window, cx| {
+            this.sync_canvas_focus(window, cx);
         });
 
         // 关闭窗口只 detach：停止观察、释放按键，绝不停止虚拟机。异步提交
@@ -296,7 +355,7 @@ impl DesktopView {
             frame_loop: None,
             started: false,
             guest_drop: GuestDropUi::default(),
-            _subscriptions: vec![activation],
+            _subscriptions: vec![activation, focus, blur],
         }
     }
 
@@ -378,7 +437,7 @@ impl DesktopView {
         .detach();
     }
 
-    /// 应用状态快照。会话代次变化时清掉旧帧/旧序号，避免把旧坐标套到新阶段。
+    /// 切换会话时清除旧输入，并向新会话同步当前画布焦点。
     fn apply_status(&mut self, result: Result<ConsoleSessionStatus, ServiceError>) {
         match result {
             Ok(mut status) => {
@@ -399,7 +458,7 @@ impl DesktopView {
                     self.no_frame_since = None;
                     self.last_viewport_sent = None;
                     self.capability_session = 0;
-                    self.input.clear();
+                    self.input.rebind_session();
                     status.frame = None;
                 }
                 self.error = status.last_error.clone();
@@ -490,8 +549,7 @@ impl DesktopView {
                         if updated.is_err() {
                             break;
                         }
-                        // 帧到达意味着已经 watch；此时可以把打开窗口时排队的
-                        // FocusGained 等无害控制送出，并补拉指针能力。
+                        // 取帧已建立观察，此时可同步画布焦点并补拉指针能力。
                         let _ = this.update(cx, |view, cx| {
                             view.flush_input(cx);
                         });
@@ -570,15 +628,24 @@ impl DesktopView {
         }
     }
 
+    /// 在控件和窗口事件中检查实际焦点。用户点开菜单或切换窗口时立即清掉待发输入。
+    fn sync_canvas_focus(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let focused = window.is_window_active() && self.focus_handle.is_focused(window);
+        if !focused && self.input.canvas_focused {
+            // 待发的视口可能与输入一同被清掉，重新聚焦后按当前尺寸补发。
+            self.last_viewport_sent = None;
+        }
+        self.input.set_canvas_focus(focused);
+        self.flush_input(cx);
+        focused
+    }
+
     /// 入队一条控制命令；队列满时明确提示，不静默丢弃按键。
     fn queue_control(&mut self, control: ConsoleControl, cx: &mut Context<Self>) {
-        // 失焦/接管是停止动作：立即丢弃尚未发出的旧输入，不能让它们排在
-        // FocusLost 后面，等用户重新聚焦后再投到新状态。
-        if matches!(
-            control,
-            ConsoleControl::FocusLost | ConsoleControl::Takeover | ConsoleControl::Detach
-        ) {
+        // 接管丢弃待发的旧输入。画布失焦由队列优先提交释放。
+        if matches!(control, ConsoleControl::Takeover | ConsoleControl::Detach) {
             self.input.clear();
+            self.last_viewport_sent = None;
         }
         if !self.input.push_back(control) {
             self.show_notice("输入过快，已丢弃本次操作；请稍后再试", cx);
@@ -589,8 +656,8 @@ impl DesktopView {
 
     /// 串行提交控制命令；一次只允许一个在途，完成后再取下一条。
     ///
-    /// 帧绑定在真正发送时由队列状态机完成；若仍被闸门以旧帧拒绝（未发送），
-    /// 同一控制按原顺序放回队首并等待更新的渲染帧，不让后续按键插队或丢失。
+    /// 先传递画布焦点，再发送与当前帧绑定的输入。释放后的新输入等待新帧，
+    /// 遇到未写出的旧帧拒绝也按原顺序等待下一帧。
     fn flush_input(&mut self, cx: &mut Context<Self>) {
         if self.input_busy {
             return;
@@ -607,6 +674,7 @@ impl DesktopView {
         let retry_epoch = dispatched.epoch;
         let retry_control = dispatched.control.clone();
         let control = dispatched.control;
+        let loses_focus = matches!(control, ConsoleControl::FocusLost);
         let backend = self.backend.clone();
         let id = self.machine_id;
         let session = self.session;
@@ -621,6 +689,10 @@ impl DesktopView {
                     Ok(result) => {
                         // 旧会话在途的输入结果不能把新会话拉回旧状态。
                         if this.session == session {
+                            if loses_focus {
+                                let frame_seq = result.status.frame.as_ref().map(|frame| frame.seq);
+                                this.input.acknowledge_focus_loss(frame_seq);
+                            }
                             this.apply_status(Ok(result.status));
                             if let Some(screenshot) = result.screenshot {
                                 this.show_notice(
@@ -731,7 +803,7 @@ impl DesktopView {
         }
     }
 
-    /// Require a frame before mapping a press into guest coordinates.
+    /// 点击时同步画布焦点，有可用帧时再换算来宾坐标。
     fn on_mouse_down(
         &mut self,
         event: &::gpui::MouseDownEvent,
@@ -739,12 +811,15 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        if !self.sync_canvas_focus(window, cx) {
+            return;
+        }
         if !self.images.has_frame() || self.frame_seq == 0 {
             self.show_notice("还没有可用画面；等待 QMP 单帧后再操作", cx);
             return;
         }
         if !self.status.absolute_pointer {
-            self.show_notice("当前引擎未提供绝对指针；只能使用键盘", cx);
+            self.show_notice("当前会话尚无绝对指针，画布聚焦后可用键盘", cx);
             return;
         }
         // 用户动手 = 立即接管：必须在计算坐标前就发出，避免把旧缩放下的坐标带上去。
@@ -756,7 +831,6 @@ impl DesktopView {
             return;
         };
         self.ensure_viewport(cx);
-        self.queue_control(ConsoleControl::FocusGained, cx);
         self.queue_control(
             ConsoleControl::PointerPress {
                 frame_seq: self.frame_seq,
@@ -780,14 +854,17 @@ impl DesktopView {
         self.queue_control(ConsoleControl::PointerRelease { button }, cx);
     }
 
-    /// Coalesce moves while the displayed frame and absolute pointer are available.
+    /// 画布聚焦且当前会话有绝对指针时，合并位置更新。
     fn on_mouse_move(
         &mut self,
         event: &::gpui::MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.images.has_frame() || !self.status.absolute_pointer {
+        if !self.sync_canvas_focus(window, cx)
+            || !self.images.has_frame()
+            || !self.status.absolute_pointer
+        {
             return;
         }
         // AI 正在写时指针归 AI：掠过的移动既不改画面也不夺权（后端也同样忽略）。
@@ -803,9 +880,9 @@ impl DesktopView {
         self.flush_input(cx);
     }
 
-    /// Route scroll only against a current frame and its viewport.
-    fn on_scroll(&mut self, event: &::gpui::ScrollEvent, cx: &mut Context<Self>) {
-        if !self.images.has_frame() || self.frame_seq == 0 {
+    /// 向具有当前帧的聚焦画布发送滚轮输入。
+    fn on_scroll(&mut self, event: &::gpui::ScrollEvent, window: &Window, cx: &mut Context<Self>) {
+        if !self.sync_canvas_focus(window, cx) || !self.images.has_frame() || self.frame_seq == 0 {
             return;
         }
         self.take_over_if_ai_writes(cx);
@@ -825,13 +902,16 @@ impl DesktopView {
         );
     }
 
-    /// Keep host shortcuts available before a frame arrives and gate guest input on a frame.
+    /// 只有活动窗口中的聚焦画布可接收按键，来宾按键还需要有效帧。
     fn on_key_down(
         &mut self,
         event: &::gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.sync_canvas_focus(window, cx) {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         if key == "f11" {
             self.toggle_fullscreen(window, cx);
@@ -1008,7 +1088,7 @@ impl DesktopView {
         cx.notify();
     }
 
-    /// Present the desktop actions using the current frame and session state.
+    /// 按当前帧显示桌面操作，按会话的指针能力提示键鼠限制。
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let fullscreen = window.is_fullscreen();
@@ -1192,17 +1272,17 @@ impl DesktopView {
                         )
                     }),
             )
-            .child(if absolute || !attached {
+            .child(if !absolute || !attached {
                 Button::new("desktop-input-hint")
                     .ghost()
                     .compact()
                     .label(if !attached {
                         "等待连接"
                     } else {
-                        "仅键盘"
+                        "无绝对指针"
                     })
                     .disabled(true)
-                    .tooltip("当前引擎未报告绝对指针；键盘输入仍可用")
+                    .tooltip("当前会话未确认绝对定位设备。点击画布聚焦后可用键盘")
                     .into_any_element()
             } else {
                 div().into_any_element()
@@ -1210,7 +1290,7 @@ impl DesktopView {
             .into_any_element()
     }
 
-    /// 构建当前帧元素，旧纹理由窗口绘制入口统一回收。
+    /// 构建当前帧元素并绑定画布输入，旧纹理由窗口绘制入口统一回收。
     fn render_canvas(&self, cx: &mut Context<Self>) -> AnyElement {
         let bounds = self.canvas_bounds.clone();
         let body: AnyElement = if let Some(render) = self.images.frame() {
@@ -1274,9 +1354,9 @@ impl DesktopView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll({
                 let weak = cx.entity().downgrade();
-                move |event, _window, cx| {
+                move |event, window, cx| {
                     if let Some(entity) = weak.upgrade() {
-                        entity.update(cx, |view, cx| view.on_scroll(event, cx));
+                        entity.update(cx, |view, cx| view.on_scroll(event, window, cx));
                     }
                 }
             })
@@ -1526,6 +1606,7 @@ fn pointer_button(button: ::gpui::MouseButton) -> Option<ConsolePointerButton> {
     }
 }
 
+/// 把 GPUI 的方向键名称和其他导航键映射为来宾具名键。
 fn named_key(key: &str) -> Option<ConsoleNamedKey> {
     match key {
         "return" | "enter" => Some(ConsoleNamedKey::Return),
@@ -1611,6 +1692,7 @@ mod tests {
     #[test]
     fn key_mapping_is_explicit() {
         assert_eq!(named_key("return"), Some(ConsoleNamedKey::Return));
+        assert_eq!(named_key("down"), Some(ConsoleNamedKey::ArrowDown));
         assert_eq!(named_key("esc"), None);
         assert!(is_modifier_only("shift"));
         assert_eq!(single_ascii("a"), Some('a'));
@@ -1636,6 +1718,62 @@ mod tests {
                 ConsoleModifier::Meta,
                 ConsoleModifier::Shift
             ]
+        );
+    }
+
+    /// 画布可以先于 QMP 会话获得焦点。重绑后先通告焦点，再投递第一条方向键。
+    #[test]
+    fn canvas_focus_is_resynced_before_first_key_of_the_new_session() {
+        let mut input = LocalInputQueue::new();
+        input.set_canvas_focus(true);
+        for frame_seq in [2, 5] {
+            input.rebind_session();
+            assert!(input.push_back(ConsoleControl::NamedKey {
+                frame_seq,
+                key: named_key("down").unwrap(),
+            }));
+            let focus = input.next(frame_seq).unwrap();
+            assert_eq!(focus.control, ConsoleControl::FocusGained);
+            assert_eq!(focus.bound_frame, None);
+            assert_eq!(input.next(frame_seq).unwrap().bound_frame, Some(frame_seq));
+            assert!(input.next(frame_seq).is_none());
+        }
+    }
+
+    /// 快速失焦及回焦不能吞掉释放，也不能重放旧键或用旧帧处理新键。
+    #[test]
+    fn canvas_blur_releases_input_before_regain_and_waits_for_a_fresh_frame() {
+        let mut input = LocalInputQueue::new();
+        input.set_canvas_focus(true);
+        assert_eq!(input.next(1).unwrap().control, ConsoleControl::FocusGained);
+        let key = |key| ConsoleControl::NamedKey { frame_seq: 1, key };
+        assert!(input.push_back(key(ConsoleNamedKey::Return)));
+        let old = input.next(1).unwrap();
+        assert!(input.push_back(key(ConsoleNamedKey::Tab)));
+        input.set_pointer(10.0, 10.0);
+
+        input.set_canvas_focus(false);
+        input.set_canvas_focus(true);
+        assert!(!input.retry_after_frame_mismatch(old.control, old.epoch, 1));
+        assert!(input.push_back(key(ConsoleNamedKey::ArrowDown)));
+        assert_eq!(input.next(3).unwrap().control, ConsoleControl::FocusLost);
+        input.acknowledge_focus_loss(Some(4));
+        assert_eq!(input.next(4).unwrap().control, ConsoleControl::FocusGained);
+        assert!(input.next(4).is_none());
+        assert_eq!(
+            input.next(5).unwrap().control,
+            ConsoleControl::NamedKey {
+                frame_seq: 5,
+                key: ConsoleNamedKey::ArrowDown
+            }
+        );
+        assert!(input.next(5).is_none());
+
+        input.set_canvas_focus(false);
+        input.rebind_session();
+        assert!(
+            input.next(1).is_none(),
+            "inactive canvas must not announce focus"
         );
     }
 

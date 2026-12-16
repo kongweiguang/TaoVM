@@ -569,14 +569,14 @@ impl ConsoleHub {
             Ok(mice) if mice.absolute => (None, None),
             Ok(mice) => (
                 None,
-                Some(format!(
-                    "引擎报告指针为相对设备（{}）；仅键盘输入可用",
-                    mice.current.unwrap_or_else(|| "未命名".to_owned())
-                )),
+                Some(match mice.current {
+                    Some(device) => format!("当前指针为相对设备（{device}），绝对定位不可用"),
+                    None => "引擎未报告当前指针设备，绝对定位不可用".to_owned(),
+                }),
             ),
             Err(error) => (
                 Some(ErrorInfo::from_error(&error)),
-                Some("未能确认绝对指针能力；界面按仅键盘处理".to_owned()),
+                Some("指针探测失败，绝对定位不可用".to_owned()),
             ),
         };
         let _admission = self.text_admission();
@@ -1460,7 +1460,6 @@ fn push_note(notes: &mut Vec<String>, note: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::MiceReport;
     use crate::error::QmpFail;
     use crate::frame::ScreendumpDevice;
     use crate::geometry::{Viewport, ViewportPoint};
@@ -1468,7 +1467,7 @@ mod tests {
 
     struct TestChannel {
         usable: bool,
-        mice: MiceReport,
+        mice: Value,
         ppm: Vec<u8>,
         events: Vec<Value>,
         input_requests: usize,
@@ -1485,10 +1484,7 @@ mod tests {
             ppm.extend(std::iter::repeat_n(3u8, (width * height * 3) as usize));
             TestChannel {
                 usable: true,
-                mice: MiceReport {
-                    current: Some("tablet".to_owned()),
-                    absolute: true,
-                },
+                mice: json!([{"name": "tablet", "index": 0, "current": true, "absolute": true}]),
                 ppm,
                 events: Vec::new(),
                 input_requests: 0,
@@ -1502,6 +1498,7 @@ mod tests {
     }
 
     impl Channel for TestChannel {
+        /// 模拟 QMP 客户端解包后的 return 值，指针列表在该层是数组。
         fn execute(&mut self, command: &str, arguments: Option<Value>) -> Result<Value> {
             if !self.usable {
                 return Err(ConsoleError::qmp(
@@ -1516,14 +1513,7 @@ mod tests {
                 self.command_log.push(command.to_owned());
             }
             match command {
-                "query-mice" => Ok(json!({
-                    "mice": [{
-                        "name": self.mice.current,
-                        "index": 0,
-                        "current": true,
-                        "absolute": self.mice.absolute,
-                    }]
-                })),
+                "query-mice" => Ok(self.mice.clone()),
                 "screendump" => {
                     self.screendump_requests += 1;
                     if let Some(kind) = self.screendump_fail {
@@ -1587,6 +1577,75 @@ mod tests {
             screendump_root: root.join("frames"),
             screenshot_root: root.join("shots"),
             ..ConsoleOptions::default()
+        }
+    }
+
+    /// 模拟真实 QMP return 形状。恢复只通告正在使用的相对设备，安装后的会话
+    /// 在报告当前 virtio tablet 后才通告绝对坐标，能力不能跨阶段继承。
+    #[test]
+    fn query_mice_array_announces_current_pointer_per_session() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-mice-{}", std::process::id()));
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(32, 24);
+        let mut last_session = 0;
+        for phase in ["恢复", "首次启动", "设置助理", "运行中"] {
+            let (device, absolute) = if phase == "恢复" {
+                channel.mice = json!([
+                    {"name": "QEMU PS/2 Mouse", "index": 1, "current": true, "absolute": false}
+                ]);
+                ("QEMU PS/2 Mouse", false)
+            } else {
+                channel.mice = json!([
+                    {"name": "QEMU Virtio Tablet", "index": 2, "current": true, "absolute": true}
+                ]);
+                ("QEMU Virtio Tablet", true)
+            };
+            let session = hub
+                .begin_session(phase, &mut channel, options(&root))
+                .unwrap();
+            assert!(last_session < session);
+            let status = hub.status();
+            assert_eq!(status.session, session);
+            assert_eq!(status.pointer_device.as_deref(), Some(device));
+            assert_eq!(status.absolute_pointer, absolute);
+            assert!(status.last_error.is_none());
+            hub.end_session("phase ended");
+            assert!(!hub.status().absolute_pointer);
+            last_session = session;
+        }
+    }
+
+    /// 缺少当前设备或首选设备为相对鼠标时关闭绝对定位，畸形数据要有结构化错误。
+    #[test]
+    fn query_mice_only_trusts_unambiguous_current_device() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-hub-mice-invalid-{}", std::process::id()));
+        let first = json!({"name": "relative", "index": 0, "current": true, "absolute": false});
+        let second = json!({"name": "tablet", "index": 1, "current": true, "absolute": true});
+        let standby = json!({"name": "tablet", "index": 1, "current": false, "absolute": true});
+        for (mice, device, error) in [
+            (json!([]), None, None),
+            (json!([first, standby]), Some("relative"), None),
+            (json!([first, second]), None, Some("qmp_malformed")),
+            (
+                json!([{"current": true, "absolute": true}]),
+                None,
+                Some("qmp_malformed"),
+            ),
+            (json!({"mice": [second]}), None, Some("qmp_malformed")),
+        ] {
+            let hub = ConsoleHub::new();
+            let mut channel = TestChannel::new(32, 24);
+            channel.mice = mice;
+            hub.begin_session("测试", &mut channel, options(&root))
+                .unwrap();
+            let status = hub.status();
+            assert!(!status.absolute_pointer);
+            assert_eq!(status.pointer_device.as_deref(), device);
+            assert_eq!(
+                status.last_error.as_ref().map(|error| error.code.as_str()),
+                error
+            );
         }
     }
 
@@ -1863,11 +1922,12 @@ mod tests {
         }
 
         impl Channel for SlowChannel {
+            /// 指针探测遵循 QMP 数组格式。只延迟取帧以模拟关窗与采集的竞态。
             fn execute(&mut self, command: &str, arguments: Option<Value>) -> Result<Value> {
                 match command {
-                    "query-mice" => Ok(json!({
-                        "mice": [{"name": "slow-tablet", "index": 0, "current": true, "absolute": true}]
-                    })),
+                    "query-mice" => Ok(json!([
+                        {"name": "slow-tablet", "index": 0, "current": true, "absolute": true}
+                    ])),
                     "screendump" => {
                         let path = arguments
                             .and_then(|value| value.get("filename").cloned())

@@ -62,9 +62,9 @@ fn console_request_stop(
 | `attached` | 当前是否绑定唯一 QMP；不代表“桌面已就绪” |
 | `phase` | 恢复/首次启动/设置助理/已就绪；只用于显示 |
 | `frame` | 最新帧标记；没有帧时为空 |
-| `absolute_pointer` / `pointer_device` | `query-mice` 结论；false 时鼠标不可用，键盘仍可 |
+| `absolute_pointer` / `pointer_device` | `query-mice` 数组中唯一当前设备的绝对定位能力与名称。相对设备保留名称，查不到当前设备时名称为空。`absolute_pointer=false` 时仍可键入 |
 | `watching` | 是否有窗口在观察；关闭窗口后为 false，但虚拟机仍在运行 |
-| `focus_owned` / `taken_over` | 输入闸门状态 |
+| `focus_owned` / `taken_over` | 本机画布焦点与 AI 接管状态。只有活动窗口的画布可通告本地焦点，画布失焦后停止本地输入并释放本地键鼠 |
 | `stop_requested` | 是否已请求停止安装任务 |
 | `power_down_sent` / `reset_sent` | 是否已发送正常关机/复位请求 |
 | `ended` | 会话结束原因（阶段切换/进程退出/通道断开） |
@@ -72,7 +72,7 @@ fn console_request_stop(
 | `pixel_source` | 当前固定为 `qmp_screendump_ppm` |
 | `verified_guest_pixels` | 当前恒为 false；不得写成真实 vGPU 桌面已验收 |
 
-`can_send_input()` 仅在 `attached && frame.is_some() && focus_owned && !taken_over` 时为真。
+`can_send_input()` 在 `attached && frame.is_some() && focus_owned` 时为真。AI 写入权单独校验。
 
 ### 2.2 取帧
 

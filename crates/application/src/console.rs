@@ -285,7 +285,7 @@ pub enum ConsoleControl {
     SetAiViewport { width: f64, height: f64 },
     /// 窗口获得焦点。
     FocusGained,
-    /// 窗口失焦；后端释放仍按住的键（AI 持权时不释放、不丢帧绑定）。
+    /// 窗口或画布失焦。后端释放本地键鼠并保留 AI 的输入状态。
     FocusLost,
     /// 用户接管（粘性），同时收回 AI 写入权。
     Takeover,

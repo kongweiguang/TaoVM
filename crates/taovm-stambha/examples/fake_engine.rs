@@ -119,7 +119,7 @@ fn main() {
             }
             "query-mice" => reply(
                 &mut out,
-                "{\"mice\":[{\"name\":\"fake\",\"index\":0,\"current\":true,\"absolute\":false}]}",
+                "[{\"name\":\"fake\",\"index\":0,\"current\":true,\"absolute\":false}]",
                 id_raw.as_deref(),
             ),
             "quit" => {

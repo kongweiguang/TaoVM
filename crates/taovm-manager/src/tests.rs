@@ -41,9 +41,9 @@ impl taovm_install::console::Channel for StopConsoleChannel {
         arguments: Option<serde_json::Value>,
     ) -> taovm_install::console::Result<serde_json::Value> {
         if command == "query-mice" {
-            return Ok(serde_json::json!({
-                "mice": [{"name": "test-tablet", "index": 0, "current": true, "absolute": true}]
-            }));
+            return Ok(serde_json::json!([
+                {"name": "test-tablet", "index": 0, "current": true, "absolute": true}
+            ]));
         }
         if command == "screendump" {
             let path = arguments

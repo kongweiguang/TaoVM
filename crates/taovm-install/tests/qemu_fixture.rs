@@ -19,7 +19,7 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 模拟受控 QMP 消息。用不同尺寸区分 VGA 和 Reims，以便真实子进程测试检查选屏和后台环境。
+/// 模拟受控 QMP 消息。绝对指针取决于最终计划是否挂载了 virtio-tablet。
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -28,6 +28,9 @@ fn main() {
     let hosted = args
         .windows(2)
         .any(|pair| pair == ["-device", "reims-graphics-pci,id=gfx,x-hosted-arm64=on"]);
+    let has_tablet = args
+        .windows(2)
+        .any(|pair| pair == ["-device", "virtio-tablet-pci"]);
     if hosted
         && (std::env::var("REIMS_VGPU_WINDOW").as_deref() != Ok("0")
             || !args.windows(2).any(|pair| pair == ["-display", "none"]))
@@ -68,12 +71,12 @@ fn main() {
             }
             Some("query-mice") => {
                 let response = serde_json::json!({
-                    "return": {"mice": [{
-                        "name": "taovm-fixture-tablet",
+                    "return": [{
+                        "name": if has_tablet { "QEMU Virtio Tablet" } else { "QEMU PS/2 Mouse" },
                         "index": 0,
                         "current": true,
-                        "absolute": true
-                    }]},
+                        "absolute": has_tablet
+                    }],
                     "id": id
                 });
                 write_line(&mut stdout, &response.to_string());

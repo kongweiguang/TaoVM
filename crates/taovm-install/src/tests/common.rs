@@ -748,9 +748,9 @@ impl taovm_console::Channel for FakeConsoleChannel {
         arguments: Option<serde_json::Value>,
     ) -> taovm_console::Result<serde_json::Value> {
         match command {
-            "query-mice" => Ok(serde_json::json!({
-                "mice": [{"name": "fake-tablet", "index": 0, "current": true, "absolute": true}]
-            })),
+            "query-mice" => Ok(serde_json::json!([
+                {"name": "fake-tablet", "index": 0, "current": true, "absolute": true}
+            ])),
             "screendump" => {
                 let path = arguments
                     .and_then(|value| value.get("filename").cloned())
@@ -1011,7 +1011,7 @@ impl MachineDriver for FakeDriver {
     }
 }
 
-/// 在安装接续和正常运行入口锁定实测的 4 核 16 GiB 参数与产品控制台设备。
+/// 在安装接续和正常运行入口锁定实测的 4 核 16 GiB 参数与控制台设备，含配套键鼠。
 pub fn assert_installed_whpx_plan(plan: &FinalBootPlan) {
     let args = plan.args();
     for (flag, value) in [
@@ -1026,6 +1026,8 @@ pub fn assert_installed_whpx_plan(plan: &FinalBootPlan) {
         ("-object", "memory-backend-ram,id=ram,size=16384M,share=on"),
         ("-device", "VGA,id=stela-console"),
         ("-device", "reims-graphics-pci,id=gfx,x-hosted-arm64=on"),
+        ("-device", "virtio-keyboard-pci"),
+        ("-device", "virtio-tablet-pci"),
         ("-device", "virtio-blk-pci,drive=volume"),
         ("-device", "nvme,drive=guest,serial=STELAANS"),
         ("-display", "none"),
@@ -1122,14 +1124,14 @@ impl Channel for SchedulingConsoleChannel {
         arguments: Option<serde_json::Value>,
     ) -> taovm_console::Result<serde_json::Value> {
         match command {
-            "query-mice" => Ok(serde_json::json!({
-                "mice": [{
+            "query-mice" => Ok(serde_json::json!([
+                {
                     "name": "scheduling-test-tablet",
                     "index": 0,
                     "current": true,
                     "absolute": true
-                }]
-            })),
+                }
+            ])),
             "screendump" => {
                 let path = arguments
                     .and_then(|value| value.get("filename").cloned())

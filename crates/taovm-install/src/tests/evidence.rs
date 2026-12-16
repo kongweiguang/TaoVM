@@ -126,7 +126,7 @@ fn macos_tools_are_added_only_after_original_plan_validation() {
 }
 
 /// 恢复期真实形状：usb-storage/xhci/snapshot、chardev 串口、pflash vars、accel/cpu
-/// 改写后必须重建为 NVMe STELAMEDIA，且保留 -no-reboot/-display none/stdio QMP。
+/// 改写后使用 NVMe STELAMEDIA 与原恢复输入设备，并保留阶段的重启和显示约束。
 #[test]
 fn real_restore_plan_is_parsed_and_rebuilt() {
     let fixture = Fixture::new("evidence-restore");
@@ -155,6 +155,9 @@ fn real_restore_plan_is_parsed_and_rebuilt() {
     assert!(args_contain(args, ("-cpu", "host")));
     assert!(!args_any(args, "max-ram-below-4g"));
     assert!(!args_any(args, "memory-backend=ram"));
+    assert!(args_any(args, "i8042=on"));
+    assert!(!args_contain(args, ("-device", "virtio-tablet-pci")));
+    assert!(!args_contain(args, ("-device", "virtio-keyboard-pci")));
     assert!(!plan.uses_hosted_reims());
     assert!(args_contain(args, ("-monitor", "none")));
     assert!(args_contain(args, ("-nic", "none")));
@@ -589,7 +592,8 @@ fn real_driver_uses_rebuilt_argv_and_qmp_child_fixture() {
 }
 
 /// P10：控制台借用 `RealMachineDriver` 的唯一 QMP 通道，完成截图/指针/键入/
-/// 截图落盘后，同一会话仍能回应 P09 的 query-status。fixture 不加载固件或磁盘。
+/// 截图落盘后，同一会话仍能回应 P09 的 query-status。使用含 virtio-tablet 的
+/// 首次启动计划，夹具只按 QMP 协议应答。
 #[test]
 fn real_driver_console_uses_the_same_qmp_channel() {
     let fixture = Fixture::new("driver-console");
@@ -602,11 +606,12 @@ fn real_driver_console_uses_the_same_qmp_channel() {
     )
     .expect("media");
     ensure_uefi_vars(&fixture);
-    let raw = sanitized_boot_plan(&fixture, &prepared, "preview3-restore.json");
+    let phase = LaunchPhase::FirstBoot;
+    let raw = sanitized_boot_plan(&fixture, &prepared, "preview3-boot.json");
     let rebuilt = finalize_boot_plan(
         prepared.layout(),
         prepared.record(),
-        LaunchPhase::Restore,
+        phase,
         raw,
         &fixture.runtime_dir,
         true,
@@ -622,19 +627,19 @@ fn real_driver_console_uses_the_same_qmp_channel() {
     let recovery = layout.recovery_dir().to_path_buf();
     let qmp_socket = layout.qmp_socket();
     let child_plan = FinalBootPlan::for_test_child(
-        LaunchPhase::Restore,
+        phase,
         qemu_path.clone(),
         rebuilt.args().to_vec(),
         recovery.clone(),
         layout.serial_log(),
     );
     let spec = LaunchSpec {
-        phase: LaunchPhase::Restore,
+        phase,
         attempt: 1,
         permit: LaunchPermit {
             id: Uuid::new_v4(),
             machine_id: fixture.machine_id,
-            phase: LaunchPhase::Restore,
+            phase,
             attempt: 1,
             requested_at: Timestamp::now(),
         },
@@ -654,7 +659,7 @@ fn real_driver_console_uses_the_same_qmp_channel() {
             work_dir: recovery.clone(),
             serial_log: layout.serial_log(),
         },
-        qemu: QemuRequirements::for_phase(LaunchPhase::Restore, &qmp_socket),
+        qemu: QemuRequirements::for_phase(phase, &qmp_socket),
         serial_log: layout.serial_log(),
         qemu_stdout_log: recovery.join("qemu.log"),
         qemu_stderr_log: recovery.join("qemu.log"),
@@ -688,6 +693,7 @@ fn real_driver_console_uses_the_same_qmp_channel() {
         let mut console = ConsoleCore::attach(1, options).expect("console core");
         let mice = console.query_pointer(channel).expect("query-mice");
         assert!(mice.absolute);
+        assert_eq!(mice.current.as_deref(), Some("QEMU Virtio Tablet"));
         console.set_viewport(64.0, 48.0).expect("viewport");
         console.focus_gained();
         let marker = console.capture(channel).expect("capture");

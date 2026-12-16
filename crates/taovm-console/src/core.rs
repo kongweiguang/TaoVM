@@ -434,41 +434,48 @@ impl ConsoleCore {
         self.ai_grant
     }
 
-    /// 探测绝对指针能力。失败不销毁会话；界面应明确显示“仅键盘/未验证”，
-    /// 而不是把缺失设备伪装成坐标换算缺陷。
+    /// QMP 客户端已解包 return。只按数组里当前被选中的设备报告能力，
+    /// 以免把未选中的 tablet 或恢复环境的相对鼠标当成绝对指针。
     pub fn query_pointer(&mut self, channel: &mut dyn Channel) -> Result<MiceReport> {
+        self.mice = None;
         let raw = channel.execute("query-mice", None)?;
-        let Some(mice) = raw.get("mice").and_then(Value::as_array) else {
-            return Err(ConsoleError::qmp(
+        let malformed = |detail| {
+            ConsoleError::qmp(
                 "query-mice",
                 QmpFail::Malformed,
                 Some("query-mice"),
                 None,
-                "reply has no mice array",
-            ));
+                detail,
+            )
         };
-        let current = mice.iter().find(|entry| {
-            entry
-                .get("current")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        });
-        let absolute = current
-            .and_then(|entry| entry.get("absolute"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let name = current
-            .and_then(|entry| entry.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let report = MiceReport {
-            current: name,
-            absolute,
+        let mice = raw
+            .as_array()
+            .ok_or_else(|| malformed("return is not a MouseInfo array"))?;
+        let mut report = MiceReport {
+            current: None,
+            absolute: false,
         };
-        self.mice = Some(report.clone());
-        if !absolute {
-            self.push_note("当前引擎未报告绝对指针；桌面窗口只发送键盘输入");
+        for entry in mice {
+            let (Some(name), Some(current), Some(absolute)) = (
+                entry.get("name").and_then(Value::as_str),
+                entry.get("current").and_then(Value::as_bool),
+                entry.get("absolute").and_then(Value::as_bool),
+            ) else {
+                return Err(malformed(
+                    "MouseInfo is missing a valid name/current/absolute field",
+                ));
+            };
+            if current {
+                if report.current.is_some() {
+                    return Err(malformed("more than one current pointing device"));
+                }
+                report = MiceReport {
+                    current: Some(name.to_owned()),
+                    absolute,
+                };
+            }
         }
+        self.mice = Some(report.clone());
         Ok(report)
     }
 
@@ -1287,16 +1294,9 @@ impl ConsoleCore {
         self.gate.release_takeover();
     }
 
-    /// 窗口失焦：停止**本地**输入并释放按键，避免用户回到窗口时第一个键变成组合键。
-    ///
-    /// AI 持有写入权时不释放、也不丢帧绑定：窗口失焦是窗口事件，与 AI 无关；
-    /// 旧实现把两者混在一起，导致“AI 取权后用户不点鼠标就打字”会收到 `input_focus_lost`。
+    /// 窗口或画布失焦时只释放本地输入，保留 AI 的写入权、按键账本和帧绑定。
     pub fn focus_lost(&mut self, channel: &mut dyn Channel) -> ReleaseReport {
         self.gate.focus_lost();
-        if self.gate.ai_authority() {
-            return ReleaseReport::empty();
-        }
-        // 只抬本地的键：AI 持权时的早退已经处理，剩下情况里 AI 的键也不该被窗口事件抬高。
         self.release_owned_by(channel, InputSource::Local)
     }
 
@@ -1621,6 +1621,7 @@ impl ConsoleCore {
         ))
     }
 
+    /// 绝对坐标要求已确认当前设备，键盘和滚轮走各自的校验路径。
     fn require_absolute_pointer(&self) -> Result<()> {
         if self.absolute_pointer() {
             return Ok(());
@@ -1628,7 +1629,7 @@ impl ConsoleCore {
         Err(ConsoleError::input(
             InputFail::NotAbsolutePointer,
             false,
-            "query-mice reports no absolute pointing device; only keyboard input is available",
+            "query-mice did not confirm a current absolute pointing device",
         ))
     }
 
@@ -1737,7 +1738,7 @@ mod tests {
     }
 
     impl Channel for ScriptedChannel {
-        /// 记录拒绝前收到的请求，便于检查采集失败后仍使用指定显示头。
+        /// 返回解包后的 QMP 数据，并记录注入失败时收到的请求。
         fn execute(&mut self, command: &str, arguments: Option<Value>) -> Result<Value> {
             if !self.usable {
                 return Err(ConsoleError::qmp(
@@ -1749,14 +1750,14 @@ mod tests {
                 ));
             }
             match command {
-                "query-mice" => Ok(json!({
-                    "mice": [{
+                "query-mice" => Ok(json!([
+                    {
                         "name": self.mice.current,
                         "index": 0,
                         "current": true,
                         "absolute": self.mice.absolute,
-                    }]
-                })),
+                    }
+                ])),
                 "screendump" => {
                     let Some(arguments) = arguments else {
                         return Err(ConsoleError::qmp(
@@ -1839,6 +1840,36 @@ mod tests {
 
     fn core(root: &Path) -> ConsoleCore {
         ConsoleCore::attach(1, options(root)).expect("core")
+    }
+
+    /// 只有当前会话和画布焦点都匹配时，方向键才作为一次完整的 QMP 按下与抬起发送。
+    #[test]
+    fn local_arrow_down_respects_focus_and_frame_binding() {
+        let root = std::env::temp_dir().join(format!("taovm-core-arrow-{}", std::process::id()));
+        let mut channel = ScriptedChannel::new(64, 48);
+        let mut console = core(&root);
+        let old = console.capture(&mut channel).unwrap().id();
+        let down = |frame| Control::NamedKey {
+            frame,
+            key: NamedKey::ArrowDown,
+        };
+        let error = console.apply(&mut channel, down(old)).unwrap_err();
+        assert_eq!(error.code(), "input_focus_lost");
+        console.apply(&mut channel, Control::FocusGained).unwrap();
+        console.apply(&mut channel, down(old)).unwrap();
+        assert_eq!(
+            channel.events,
+            vec![key_event(true, "down"), key_event(false, "down")]
+        );
+
+        console.apply(&mut channel, Control::FocusLost).unwrap();
+        console.apply(&mut channel, Control::FocusGained).unwrap();
+        let error = console.apply(&mut channel, down(old)).unwrap_err();
+        assert_eq!(error.code(), "input_no_frame");
+        let fresh = console.capture(&mut channel).unwrap().id();
+        console.apply(&mut channel, down(fresh)).unwrap();
+        assert_eq!(channel.input_requests, 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// 正常路径：截图后可按视口换算点击并键入，像素只保留最新一帧。
@@ -2633,17 +2664,23 @@ mod tests {
         assert_eq!(error.code(), "input_no_write_authority");
     }
 
-    /// 窗口失焦不影响 AI：AI 没有窗口，焦点是窗口的属性。
-    ///
-    /// 旧实现把两者混在一起，导致“AI 取权后不点鼠标只打字”会立即收到
-    /// `input_focus_lost`；这条回退用例锁住那个修复。
+    /// AI 持权时窗口失焦仍须抬起本地按钮，并保留 AI 已按下的按钮和帧绑定。
     #[test]
     fn window_focus_loss_does_not_break_ai_input() {
         let root = std::env::temp_dir().join(format!("taovm-core-focus-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut channel = ScriptedChannel::new(64, 48);
         let mut console = core(&root);
-        let _frame = ready_console(&mut console, &mut channel, VIEWPORT);
+        let frame = ready_console(&mut console, &mut channel, VIEWPORT);
+        console
+            .pointer_press(
+                &mut channel,
+                InputSource::Local,
+                frame,
+                ViewportPoint { x: 32.0, y: 24.0 },
+                MouseButton::Left,
+            )
+            .expect("local button");
         console
             .apply(
                 &mut channel,
@@ -2656,21 +2693,32 @@ mod tests {
         console
             .apply(&mut channel, Control::AiClaim)
             .expect("ai claim");
+        console
+            .pointer_press(
+                &mut channel,
+                InputSource::Ai,
+                frame,
+                ViewportPoint { x: 32.0, y: 24.0 },
+                MouseButton::Right,
+            )
+            .expect("AI button");
 
-        let report = console
+        let before_blur = channel.events.len();
+        console
             .apply(&mut channel, Control::FocusLost)
             .expect("focus lost");
+        assert_eq!(
+            &channel.events[before_blur..],
+            &[button_event(false, MouseButton::Left)]
+        );
         assert!(
-            report
-                .release
-                .as_ref()
-                .is_none_or(|release| release.is_empty()),
-            "focus loss must not release keys the AI is holding"
+            console
+                .ledger
+                .holds_button(InputSource::Ai, MouseButton::Right)
         );
         assert!(console.snapshot().ai_authority, "AI keeps its authority");
         assert!(!console.snapshot().focus_owned);
 
-        let frame = console.capture(&mut channel).expect("capture").id();
         console
             .apply(
                 &mut channel,
