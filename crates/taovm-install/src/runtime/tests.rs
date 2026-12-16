@@ -114,6 +114,7 @@ fn request(fixture: &Fixture, generation: u64) -> RunRequest {
             .map(|file| file.sha256.clone()),
         network_nat: true,
         whpx_ready: true,
+        macos_tools: None,
     }
 }
 
@@ -239,6 +240,258 @@ fn wait_exit(engine: &RuntimeEngine, machine_id: Uuid, generation: u64) -> RunEx
             )),
         }
     })
+}
+
+/// The optional image belongs to one Ready run only; digest failure happens
+/// before spawn, and the confirmed stop removes the generated image.
+#[test]
+fn macos_tools_one_shot_and_digest_failure() {
+    let fixture = ready_fixture("run-macos-tools");
+    let engine = engine(&fixture);
+    let temp = fixture.machine_dir.join("recovery").join("tmp");
+    let input =
+        crate::macos_tools_media::fixture_input(&temp, fixture.machine_id, b"synthetic archive");
+    let images = || {
+        std::fs::read_dir(&temp)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("taovm-tools-")
+            })
+            .count()
+    };
+    engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .unwrap();
+    assert_eq!(images(), 0);
+    engine.stop(fixture.machine_id, 1).unwrap();
+    let mut bad = request(&fixture, 2);
+    bad.macos_tools = Some(crate::macos_tools_media::MacosToolsInput {
+        archive_sha256: "0".repeat(64),
+        ..input.clone()
+    });
+    let failure = engine.start(&bad, InstallCancelToken::new()).unwrap_err();
+    assert!(!failure.may_have_started);
+    assert_eq!(images(), 0);
+    let mut requested = request(&fixture, 3);
+    requested.macos_tools = Some(input);
+    engine.start(&requested, InstallCancelToken::new()).unwrap();
+    assert_eq!(images(), 1);
+    engine.stop(fixture.machine_id, 3).unwrap();
+    wait_until("tools image removal", || {
+        if images() == 0 {
+            Ok(())
+        } else {
+            Err(blocked(
+                ErrorCode::ProcessTimeout,
+                "image still present",
+                "wait",
+            ))
+        }
+    });
+    engine
+        .start(&request(&fixture, 4), InstallCancelToken::new())
+        .unwrap();
+    assert_eq!(images(), 0);
+    engine.stop(fixture.machine_id, 4).unwrap();
+    fixture.cleanup();
+}
+
+/// A runtime integrity failure before process creation is definite: it must
+/// release the permit, image and staged boot files so repair can be retried;
+/// cleanup follows the error reply on the supervisor thread and must be awaited.
+#[test]
+fn macos_tools_pre_spawn_failure_allows_retry() {
+    let fixture = ready_fixture("run-macos-tools-uncertain");
+    let temp = fixture.machine_dir.join("recovery").join("tmp");
+    let mut run = request(&fixture, 1);
+    run.macos_tools = Some(crate::macos_tools_media::fixture_input(
+        &temp,
+        fixture.machine_id,
+        b"archive",
+    ));
+    let engine =
+        engine(&fixture).with_launch_factory(Arc::new(FnFactory(|preflight: &RunPreflight| {
+            Ok(RunLaunch {
+                planner: Box::new(crate::tests::common::MutatingQemuPlanner {
+                    qemu: preflight.trusted.root.join(REL_QEMU),
+                }),
+                driver: real_driver(preflight)?,
+            })
+        })));
+    let error = engine.start(&run, InstallCancelToken::new()).unwrap_err();
+    let phase = engine
+        .session_record(fixture.machine_id)
+        .unwrap()
+        .unwrap()
+        .phase;
+    let images = std::fs::read_dir(&temp)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("taovm-tools-")
+        })
+        .count();
+    wait_until("staged boot removal", || {
+        let stages = std::fs::read_dir(fixture.machine_dir.join("recovery"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".taovm-boot-")
+            })
+            .count();
+        if stages == 0 {
+            Ok(())
+        } else {
+            Err(blocked(
+                ErrorCode::ProcessTimeout,
+                "staged boot still present",
+                "wait",
+            ))
+        }
+    });
+    fixture.cleanup();
+    assert!(!error.may_have_started);
+    assert_eq!(phase, RunSessionPhase::Exited);
+    assert_eq!(images, 0);
+}
+
+/// 即使包内身份自洽，也不能把另一台机器的介质挂入当前运行。
+#[test]
+fn macos_tools_rejects_valid_package_for_a_different_vm() {
+    let fixture = ready_fixture("run-macos-tools-cross-machine");
+    let temp = fixture.machine_dir.join("recovery").join("tmp");
+    let mut run = request(&fixture, 1);
+    run.macos_tools = Some(crate::macos_tools_media::fixture_input(
+        &temp,
+        Uuid::new_v4(),
+        b"archive",
+    ));
+    let failure = engine(&fixture)
+        .start(&run, InstallCancelToken::new())
+        .unwrap_err();
+    let images = std::fs::read_dir(&temp)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("taovm-tools-")
+        })
+        .count();
+    fixture.cleanup();
+    assert!(!failure.may_have_started);
+    assert_eq!(failure.error.code(), ErrorCode::InvalidInput);
+    assert_eq!(images, 0);
+}
+
+/// 模拟创建后无法证明是否回收；任何后续操作都不能伪造子进程状态。
+struct UnconfirmedSpawnDriver;
+
+impl MachineDriver for UnconfirmedSpawnDriver {
+    /// 返回不确定的启动错误，不创建真实进程；默认驱动契约必须按可能已启动处理。
+    fn spawn(
+        &mut self,
+        _plan: &FinalBootPlan,
+        _spec: &LaunchSpec,
+        _cancel: &InstallCancelToken,
+    ) -> Result<DriverSpawn> {
+        Err(blocked(
+            ErrorCode::ProcessFailed,
+            "synthetic uncertain spawn",
+            "reconcile",
+        ))
+    }
+    /// 启动未确认时不能继续握手。
+    fn handshake(&mut self, _cancel: &InstallCancelToken) -> Result<()> {
+        unreachable!()
+    }
+    /// 启动未确认时没有可查询的 QMP 通道。
+    fn query_status(&mut self) -> Result<QmpStatus> {
+        unreachable!()
+    }
+    /// 未持有进程句柄，不能声称已退出。
+    fn try_wait(&mut self) -> Result<Option<ExitInfo>> {
+        unreachable!()
+    }
+    /// 未持有进程句柄，不能声称已停止。
+    fn request_stop(&mut self, _cancel: &InstallCancelToken) -> Result<StopReport> {
+        unreachable!()
+    }
+    /// 未持有进程句柄，不能伪造回收结果。
+    fn terminate(&mut self) -> Result<ExitInfo> {
+        unreachable!()
+    }
+    /// 本替身没有后台资源；不改变未确认事实。
+    fn join(&mut self) {}
+    /// 未建立 QMP，因此没有事件证据。
+    fn qmp_events(&self) -> Vec<QmpEventInfo> {
+        Vec::new()
+    }
+}
+
+/// 未确认回收时须同时保留启动许可、Tools 镜像和原有 P09 引导副本。
+#[test]
+fn macos_tools_uncertain_spawn_preserves_permit_and_both_media() {
+    let fixture = ready_fixture("run-macos-tools-uncertain-spawn");
+    let recovery = fixture.machine_dir.join("recovery");
+    let temp = recovery.join("tmp");
+    let mut run = request(&fixture, 1);
+    run.macos_tools = Some(crate::macos_tools_media::fixture_input(
+        &temp,
+        fixture.machine_id,
+        b"archive",
+    ));
+    let engine = engine(&fixture).with_launch_factory(Arc::new(FnFactory(|_: &RunPreflight| {
+        Ok(RunLaunch {
+            planner: Box::new(FakeBootPlanner::new()),
+            driver: Box::new(UnconfirmedSpawnDriver),
+        })
+    })));
+    let error = engine.start(&run, InstallCancelToken::new()).unwrap_err();
+    assert!(error.may_have_started);
+    assert_eq!(
+        engine
+            .session_record(fixture.machine_id)
+            .unwrap()
+            .unwrap()
+            .phase,
+        RunSessionPhase::Launching
+    );
+    assert_eq!(
+        std::fs::read_dir(&temp)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("taovm-tools-"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_dir(&recovery)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".taovm-boot-"))
+            .count(),
+        1
+    );
+    drop(engine);
+    fixture.cleanup();
 }
 
 /// 记录终态通知的观察者。
@@ -960,6 +1213,21 @@ fn start_refuses_an_install_that_did_not_reach_ready() {
     let failure = engine
         .start(&request(&fixture, 1), InstallCancelToken::new())
         .expect_err("not installed");
+    assert_eq!(failure.error.code(), ErrorCode::RestoreIncomplete);
+    assert!(!failure.may_have_started);
+    let mut media_request = request(&fixture, 2);
+    media_request.macos_tools = Some(crate::macos_tools_media::MacosToolsInput {
+        archive: fixture.root.join("missing-archive"),
+        archive_sha256: "0".repeat(64),
+        installer: fixture.root.join("missing-installer"),
+        installer_sha256: "0".repeat(64),
+        machine_id: fixture.machine_id,
+        host_fingerprint: "ab".repeat(32),
+        tools_port: 43210,
+    });
+    let failure = engine
+        .start(&media_request, InstallCancelToken::new())
+        .expect_err("not installed with media");
     assert_eq!(failure.error.code(), ErrorCode::RestoreIncomplete);
     assert!(!failure.may_have_started);
     assert!(

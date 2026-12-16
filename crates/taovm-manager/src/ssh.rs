@@ -365,7 +365,7 @@ impl ManagerBackend {
     /// `Confirmed`（本进程持有该会话的 QMP 通道 + 端口被占用 + QEMU 自报该规则）
     /// 才能进入上下文；失去控制通道后的 `Observed` **不得**当成确认——它只在转发
     /// 区块里展示事实与缺失条件，连接状态继续停在「来源未确认」并说明原因。
-    fn ssh_context(&self, id: MachineId) -> Result<SshConnectionContext, ServiceError> {
+    pub(crate) fn ssh_context(&self, id: MachineId) -> Result<SshConnectionContext, ServiceError> {
         let machine = self.service.get_machine(id)?;
         let spec = machine.spec();
         // 只有领域已确认的运行会话代次才能作为转发归属；未验证/无会话时为 None。

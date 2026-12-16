@@ -114,6 +114,8 @@ pub mod codes {
     pub const TIMEOUT: &str = "TIMEOUT";
     /// The request was cancelled before it committed.
     pub const CANCELLED: &str = "CANCELLED";
+    /// 远程登录写请求失去结果时不能假设取消已经阻止系统设置变更。
+    pub const REMOTE_LOGIN_OUTCOME_UNKNOWN: &str = "REMOTE_LOGIN_OUTCOME_UNKNOWN";
     /// No manager is listening for this data root.
     pub const MANAGER_UNAVAILABLE: &str = "MANAGER_UNAVAILABLE";
     /// The operation name is not part of the documented catalogue.
@@ -414,12 +416,18 @@ pub enum ControlOp {
     FileUpload,
     FileDownload,
     FileMove,
+    // macOS 远程登录结构化操作（P12/P14/P16 §5.6）：经已配对 Tools 固定命令，
+    // 不要求 SSH 先开启；开启/关闭幂等，验证只使用目标 VM 已确认端点。
+    RemoteLoginStatus,
+    RemoteLoginEnable,
+    RemoteLoginVerify,
+    RemoteLoginDisable,
 }
 
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 58] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -474,6 +482,10 @@ impl ControlOp {
         Self::FileUpload,
         Self::FileDownload,
         Self::FileMove,
+        Self::RemoteLoginStatus,
+        Self::RemoteLoginEnable,
+        Self::RemoteLoginVerify,
+        Self::RemoteLoginDisable,
     ];
 
     /// Wire name. These names are also the MCP tool names and the CLI verbs.
@@ -533,6 +545,10 @@ impl ControlOp {
             Self::FileUpload => "file_upload",
             Self::FileDownload => "file_download",
             Self::FileMove => "file_move",
+            Self::RemoteLoginStatus => "remote_login_status",
+            Self::RemoteLoginEnable => "remote_login_enable",
+            Self::RemoteLoginVerify => "remote_login_verify",
+            Self::RemoteLoginDisable => "remote_login_disable",
         }
     }
 
@@ -580,6 +596,9 @@ impl ControlOp {
                 | Self::FileList
                 | Self::FileRead
                 | Self::FileDownload
+                // 远程登录状态/连接验证只读；开启与关闭会修改来宾系统，属于写动作。
+                | Self::RemoteLoginStatus
+                | Self::RemoteLoginVerify
         )
     }
 
@@ -761,6 +780,18 @@ impl ControlOp {
             }
             Self::FileMove => {
                 "在同一来宾授权根内原子移动文件；不能跨根、不跟随链接、默认不覆盖目标"
+            }
+            Self::RemoteLoginStatus => {
+                "只读查询 macOS 来宾能力与远程登录服务状态（经已配对 Tools；SSH 未开启时也可用）"
+            }
+            Self::RemoteLoginEnable => {
+                "按需开启 macOS 远程登录；区分临时与持久状态，系统确需授权时给出用户操作，不索取密码"
+            }
+            Self::RemoteLoginVerify => {
+                "验证宿主到目标虚拟机已保存且来源确认端点的 SSH 服务应答；不接受任意宿主地址"
+            }
+            Self::RemoteLoginDisable => {
+                "按需关闭 macOS 受管远程登录；回环无应答不代表其他地址上的 SSH 已关闭"
             }
         }
     }

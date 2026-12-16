@@ -5,6 +5,9 @@
 //! Use-case orchestration shared by the GPUI workbench, CLI and MCP. It depends
 //! only on the domain and on port traits; concrete storage and engines live in
 //! `taovm-infrastructure`.
+//! Remote-login orchestration submits fixed guest commands through the same
+//! authenticated Tools and control-policy boundaries as other guest operations.
+//! A loopback refusal or SSH banner alone cannot prove global shutdown or login.
 
 #![forbid(unsafe_code)]
 
@@ -25,6 +28,7 @@ pub mod install;
 pub mod management;
 pub mod metrics;
 pub mod ports;
+pub mod remote_login;
 pub mod restore;
 pub mod runtime;
 pub mod service;
@@ -74,8 +78,8 @@ pub use connection::{
     SSH_LOOPBACK_HOST, SSH_RECORD_SCHEMA, SSH_STANDARD_PORT, SshAddressSource, SshAddressView,
     SshChecklistId, SshChecklistItem, SshChecklistState, SshConfirmation, SshConnectionContext,
     SshConnectionService, SshConnectionView, SshEndpoint, SshGuideStep, SshHostKey,
-    SshProbeOutcome, SshProbeRecord, SshProbeView, SshRecord, SshReportedForward,
-    SshServicePersistence, SshStatus, SshStatusView, sanitize_peer_text,
+    SshProbeOutcome, SshProbeRecord, SshProbeView, SshRecord, SshReportedForward, SshSavedProbe,
+    SshSavedProbeOutcome, SshServicePersistence, SshStatus, SshStatusView, sanitize_peer_text,
 };
 pub use console::{
     CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP, ConsoleAiInput, ConsoleControl, ConsoleControlResult,
@@ -133,9 +137,16 @@ pub use metrics::{
 };
 pub use ports::{
     Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, KerminalLinkOpener,
-    LoadIssue, LoadedMachines, MachineOperationLock, MachineRepository, NetworkScope,
-    ObserveRequest, OperationGuard, ProbeRequest, RuntimeRegistry, SshRecordStore, SshServiceProbe,
-    StartRequest, StoreError, StoreErrorCode,
+    LoadIssue, LoadedMachines, MachineOperationLock, MachineRepository, MacosToolsEndpoint,
+    MacosToolsInput, NetworkScope, ObserveRequest, OperationGuard, ProbeRequest, RuntimeRegistry,
+    SshRecordStore, SshServiceProbe, StartRequest, StoreError, StoreErrorCode,
+};
+pub use remote_login::{
+    MacosVersionInfo, REMOTE_LOGIN_REQUIRED_PROGRAMS, RemoteLoginAdmission,
+    RemoteLoginCapabilities, RemoteLoginCommand, RemoteLoginGuidanceStep, RemoteLoginPersistence,
+    RemoteLoginSshProbe, RemoteLoginView, authorization_guidance, is_missing_program_error,
+    is_permission_denied_output, is_taken_over_error, missing_program_guidance,
+    parse_macos_version, parse_remote_login_switch, sanitize_command_detail,
 };
 pub use restore::{
     NoopRestorePrepareObserver, RestoreAcceleratorPolicy, RestoreCheck, RestoreCheckStatus,

@@ -46,7 +46,7 @@ use taovm_application::{
     CancelToken, ControlChannelState, ControlClientConfig, ControlFeedback, ControlHostSnapshot,
     PairedClientInfo, PendingPairingInfo, WorkbenchBackend,
 };
-use taovm_domain::ClientKind;
+use taovm_domain::{ClientHolder, ClientKind, MachineId};
 use tokio::{
     io::{AsyncBufRead, AsyncWrite, BufReader},
     sync::{Semaphore, watch},
@@ -1125,7 +1125,14 @@ impl HostConsole {
                     Ok(None) => {}
                     Ok(Some(command)) => {
                         let quit = command == ConsoleCommand::Quit;
-                        output(&self.execute(command));
+                        // Starting a VM and reading trusted inputs can block;
+                        // keep the async manager and its existing clients live.
+                        let console = self.clone();
+                        let result =
+                            tokio::task::spawn_blocking(move || console.execute(command)).await;
+                        output(
+                            &result.unwrap_or_else(|_| "操作线程失败；状态需重新核对".to_owned()),
+                        );
                         if quit {
                             return true;
                         }
@@ -1266,10 +1273,119 @@ impl HostConsole {
             ConsoleCommand::Enable => self.enable(),
             ConsoleCommand::Disable => self.disable(),
             ConsoleCommand::Revoke(target) => self.revoke(&target),
+            ConsoleCommand::MacosToolsPrepare(machine) => self.macos_tools_prepare(&machine),
+            ConsoleCommand::MacosToolsRelease(machine) => self.macos_tools_release(&machine),
+            ConsoleCommand::MacosToolsPair(machine) => self.macos_tools_pair(&machine),
+            ConsoleCommand::MacosToolsStart {
+                machine,
+                archive_sha256,
+                installer_sha256,
+                directory,
+            } => self.macos_tools_start(&machine, &archive_sha256, &installer_sha256, &directory),
             ConsoleCommand::Takeover => self.takeover(),
             ConsoleCommand::Resume => self.resume_control(),
             ConsoleCommand::Quit => self.request_shutdown(),
             ConsoleCommand::Help => console_help(),
+        }
+    }
+
+    /// Explicit local preparation exposes only public bootstrap facts; the
+    /// existing adapter owns the endpoint and does not open a pairing window.
+    fn macos_tools_prepare(&self, machine: &str) -> String {
+        let id = match MachineId::parse(machine) {
+            Ok(id) => id,
+            Err(_) => return "机器 UUID 无效".to_owned(),
+        };
+        match self.shared.backend.prepare_macos_tools(id) {
+            Ok(info) => format!(
+                "机器 UUID：{}\n宿主指纹：{}\nTools 固定端口：{}\n请用这些值为该机器制包；不代表来宾网络已验证。",
+                info.machine_id, info.host_fingerprint, info.tools_port
+            ),
+            Err(error) => format!("准备失败：{error}"),
+        }
+    }
+
+    /// Only an unused reservation is released; active guest connections and
+    /// unrelated virtual machines are never stopped by this command.
+    fn macos_tools_release(&self, machine: &str) -> String {
+        let id = match MachineId::parse(machine) {
+            Ok(id) => id,
+            Err(_) => return "机器 UUID 无效".to_owned(),
+        };
+        match self.shared.backend.release_macos_tools(id) {
+            Ok(()) => "已释放未接管的 Tools 端口预留".to_owned(),
+            Err(error) => format!("释放失败：{error}"),
+        }
+    }
+
+    /// The pairing code is displayed only on this locally owned user channel;
+    /// opening the window still requires the existing confirmed-run checks.
+    fn macos_tools_pair(&self, machine: &str) -> String {
+        let id = match MachineId::parse(machine) {
+            Ok(id) => id,
+            Err(_) => return "机器 UUID 无效".to_owned(),
+        };
+        match self.shared.backend.guest_begin_pairing(id) {
+            Ok(started) => format!(
+                "请在该来宾的 Tools 终端手动输入一次性配对码：\n{}\n有效期 {} 秒；不会自动授权。",
+                started.code.grouped,
+                started.code.expires_in_ms / 1000
+            ),
+            Err(error) => format!("配对窗口未开启：{error}"),
+        }
+    }
+
+    /// The host takes only the fixed two files from the selected directory;
+    /// the manager re-reads the prepared identity and normal machine revision.
+    fn macos_tools_start(
+        &self,
+        machine: &str,
+        archive_sha256: &str,
+        installer_sha256: &str,
+        directory: &str,
+    ) -> String {
+        let id = match MachineId::parse(machine) {
+            Ok(id) => id,
+            Err(_) => return "机器 UUID 无效".to_owned(),
+        };
+        let root = PathBuf::from(directory);
+        if !root.is_absolute() {
+            return "包目录必须是绝对路径".to_owned();
+        }
+        let revision = match self.shared.backend.list_machines() {
+            Ok(list) => match list.machines.into_iter().find(|machine| machine.id() == id) {
+                Some(machine) => machine.revision(),
+                None => return "找不到这台机器".to_owned(),
+            },
+            Err(error) => return format!("读取机器失败：{error}"),
+        };
+        let holder = match ClientHolder::new(ClientKind::Cli, "taovm-cli host") {
+            Ok(holder) => holder,
+            Err(error) => return format!("无法建立本地请求：{error}"),
+        };
+        let input = taovm_application::MacosToolsInput {
+            archive: root.join("taovm-tools-macos-arm64.tar.gz"),
+            archive_sha256: archive_sha256.to_owned(),
+            installer: root.join("Install.command"),
+            installer_sha256: installer_sha256.to_owned(),
+            host_fingerprint: String::new(),
+            tools_port: 0,
+        };
+        match self
+            .shared
+            .backend
+            .start_machine_with_macos_tools_cancellable(
+                id,
+                revision,
+                holder,
+                &CancelToken::new(),
+                input,
+            ) {
+            Ok(result) => format!(
+                "启动已确认（代次 {}）；来宾是否识别介质仍须验证。",
+                result.generation
+            ),
+            Err(error) => format!("介质启动未确认：{error}"),
         }
     }
 }
@@ -1288,6 +1404,10 @@ pub fn console_help() -> String {
         "  resume              恢复 AI 写入（入口仍需处于 enable）",
         "  <配对码>            批准等待中的配对请求（配对码显示在客户端窗口）",
         "  deny                拒绝等待中的配对请求",
+        "  mac-tools prepare <机器UUID>  准备该机的宿主指纹和固定端口（不配对）",
+        "  mac-tools start <机器UUID> <归档SHA256> <脚本SHA256> <包目录>  单次只读介质启动",
+        "  mac-tools pair <机器UUID>     显示该机的一次性来宾配对码",
+        "  mac-tools release <机器UUID>  释放未接管的端口预留",
         "  quit                关闭管理器",
     ]
     .join("\n")
@@ -2233,6 +2353,22 @@ enum RequestReply {
     InDoubt(ControlError),
 }
 
+/// 远程登录写请求超时或断开时可能已派发，不能返回暗示未提交的普通取消。
+fn in_doubt_error(operation: ControlOp, error: ControlError) -> ControlError {
+    if matches!(
+        operation,
+        ControlOp::RemoteLoginEnable | ControlOp::RemoteLoginDisable
+    ) {
+        ControlError::new(
+            codes::REMOTE_LOGIN_OUTCOME_UNKNOWN,
+            format!("{}：远程登录请求可能已生效，最终结果未知", error.code()),
+        )
+        .with_hint("恢复控制后先查询远程登录状态，再决定是否重试")
+    } else {
+        error
+    }
+}
+
 /// 统一外发出口：成功数据与错误文本都过一遍脱敏层。
 ///
 /// 为什么放在这里而不是逐个操作：`dispatch` 里每个字段都可能承载来自磁盘的文本
@@ -2515,7 +2651,26 @@ where
                 let _ = work.await;
                 reaper.unregister_inflight(&client_id, sequence);
             });
-            RequestReply::InDoubt(error)
+            RequestReply::InDoubt(in_doubt_error(operation, error))
         }
+    }
+}
+
+#[cfg(test)]
+mod remote_login_tests {
+    use super::*;
+
+    /// 服务端停止等待写请求时必须提示结果未知；只读操作保留原错误。
+    #[test]
+    fn remote_login_timeout_is_not_reported_as_a_safe_cancel() {
+        let original = ControlError::new(codes::TIMEOUT, "timeout");
+        let result = in_doubt_error(ControlOp::RemoteLoginDisable, original.clone());
+        assert_eq!(result.code(), codes::REMOTE_LOGIN_OUTCOME_UNKNOWN);
+        assert!(!result.is_retryable());
+        assert!(result.hint().unwrap_or_default().contains("查询"));
+        assert_eq!(
+            in_doubt_error(ControlOp::RemoteLoginStatus, original).code(),
+            codes::TIMEOUT
+        );
     }
 }

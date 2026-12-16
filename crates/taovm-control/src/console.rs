@@ -25,6 +25,17 @@ pub enum ConsoleCommand {
     Approve(String),
     Deny,
     Revoke(String),
+    /// These commands are accepted only by the manager's local user channel;
+    /// no pairing code or host file path is exposed through the client protocol.
+    MacosToolsPrepare(String),
+    MacosToolsRelease(String),
+    MacosToolsPair(String),
+    MacosToolsStart {
+        machine: String,
+        archive_sha256: String,
+        installer_sha256: String,
+        directory: String,
+    },
     Takeover,
     Resume,
     Quit,
@@ -62,6 +73,7 @@ pub fn parse(line: &str) -> Result<Option<ConsoleCommand>, String> {
             }
             ConsoleCommand::Revoke(target)
         }
+        "mac-tools" => parse_macos_tools(&trimmed[head.len()..])?,
         other => {
             let normalized = normalize_code(other);
             let looks_like_code = normalized.len() == 8
@@ -78,6 +90,53 @@ pub fn parse(line: &str) -> Result<Option<ConsoleCommand>, String> {
     Ok(Some(command))
 }
 
+/// 只解析固定的前置字段；目录作为余下的原始文本保留，避免合并路径中的空格。
+fn parse_macos_tools(input: &str) -> Result<ConsoleCommand, String> {
+    let usage = || {
+        "用法：mac-tools prepare|release|pair <机器UUID>；或 mac-tools start <机器UUID> <归档SHA256> <脚本SHA256> <包目录>".to_owned()
+    };
+    let take = |text: &str| -> Option<(String, String)> {
+        let text = text.trim_start();
+        if text.is_empty() {
+            return None;
+        }
+        let end = text.find(char::is_whitespace).unwrap_or(text.len());
+        Some((text[..end].to_owned(), text[end..].trim_start().to_owned()))
+    };
+    let (action, rest) = take(input).ok_or_else(usage)?;
+    let (machine, rest) = take(&rest).ok_or_else(usage)?;
+    match action.as_str() {
+        "prepare" if rest.is_empty() => Ok(ConsoleCommand::MacosToolsPrepare(machine)),
+        "release" if rest.is_empty() => Ok(ConsoleCommand::MacosToolsRelease(machine)),
+        "pair" if rest.is_empty() => Ok(ConsoleCommand::MacosToolsPair(machine)),
+        "start" => {
+            let (archive_sha256, rest) = take(&rest).ok_or_else(usage)?;
+            let (installer_sha256, rest) = take(&rest).ok_or_else(usage)?;
+            let path = rest.trim();
+            if path.is_empty() {
+                return Err(usage());
+            }
+            let path = if path.starts_with('"') {
+                path.strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .ok_or_else(usage)?
+            } else {
+                path
+            };
+            if path.is_empty() || path.contains('"') {
+                return Err(usage());
+            }
+            Ok(ConsoleCommand::MacosToolsStart {
+                machine,
+                archive_sha256,
+                installer_sha256,
+                directory: path.to_owned(),
+            })
+        }
+        _ => Err(usage()),
+    }
+}
+
 /// Run one parsed command and return the text the user should see.
 ///
 /// Kept free of async/IO so tests can drive approval, revocation and takeover
@@ -86,5 +145,31 @@ pub fn execute(console: &HostConsole, command: ConsoleCommand) -> String {
     match command {
         ConsoleCommand::Help => console_help(),
         other => console.execute(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The package directory is the final argument so ordinary Windows paths
+    /// with repeated spaces stay intact; malformed quoting fails before any action.
+    #[test]
+    fn mac_tools_commands_are_explicit_and_keep_paths_with_spaces() {
+        assert_eq!(
+            parse("mac-tools prepare abc").unwrap(),
+            Some(ConsoleCommand::MacosToolsPrepare("abc".to_owned()))
+        );
+        assert!(parse("mac-tools start abc a b").is_err());
+        assert!(parse("mac-tools start abc a b \"C:\\unclosed").is_err());
+        let command = parse("mac-tools start abc a b \"C:\\trusted  packages\\tools\"")
+            .unwrap()
+            .unwrap();
+        match command {
+            ConsoleCommand::MacosToolsStart { directory, .. } => {
+                assert_eq!(directory, "C:\\trusted  packages\\tools")
+            }
+            _ => panic!("wrong command"),
+        }
     }
 }

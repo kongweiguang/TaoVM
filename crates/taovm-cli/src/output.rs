@@ -92,7 +92,57 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::FileWrite => file_write_summary(data),
         ControlOp::FileUpload => file_upload_summary(data),
         ControlOp::FileMove => file_move_summary(data),
+        ControlOp::RemoteLoginStatus
+        | ControlOp::RemoteLoginEnable
+        | ControlOp::RemoteLoginVerify
+        | ControlOp::RemoteLoginDisable => remote_login_summary(op, data),
     }
+}
+
+/// 远程登录结构化操作的人工摘要：必须同时呈现请求受理、服务运行与 SSH 连接
+/// 三个独立事实，并在需要系统授权时把唯一最小步骤原样展示。
+fn remote_login_summary(op: ControlOp, data: &Value) -> String {
+    let action = match op {
+        ControlOp::RemoteLoginStatus => "远程登录状态",
+        ControlOp::RemoteLoginEnable => "开启远程登录",
+        ControlOp::RemoteLoginVerify => "验证 SSH 连接",
+        _ => "关闭远程登录",
+    };
+    let outcome = data["outcome"].as_str().unwrap_or("unknown");
+    let service = match data["service_running"].as_bool() {
+        Some(true) => "运行",
+        Some(false) => "未运行",
+        None => "未知",
+    };
+    let ssh = if data["ssh_connected"].as_bool().unwrap_or(false) {
+        "已连接"
+    } else if data["ssh_probe"]["ssh_answered"].as_bool().unwrap_or(false) {
+        "服务已应答，尚未验证登录"
+    } else {
+        "未验证连接"
+    };
+    let changed = match data["changed"].as_bool() {
+        Some(true) => "是",
+        Some(false) => "否",
+        None => "未知",
+    };
+    let mut text = format!(
+        "{action}：{outcome}（受理={}，实际变更={}，服务={service}，SSH={ssh}）",
+        data["accepted"].as_bool().unwrap_or(false),
+        changed
+    );
+    if let Some(next) = data["next"].as_str() {
+        text.push_str(&format!("\n下一步：{next}"));
+    }
+    if let Some(step) = data["guidance"].as_array().and_then(|steps| steps.first()) {
+        if let Some(title) = step["title"].as_str() {
+            text.push_str(&format!("\n需要你本人操作：{title}"));
+        }
+        if let Some(command) = step["command"].as_str() {
+            text.push_str(&format!("\n  {command}"));
+        }
+    }
+    text
 }
 
 /// 运行时列表摘要：只显示元数据，不打印任何宿主目录。
@@ -2050,6 +2100,28 @@ fn bytes_gib(bytes: u64) -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 端口应答与认证登录是不同事实，未知连接状态不能被摘要包装为已连接。
+    #[test]
+    fn remote_login_summary_does_not_claim_ssh_login_from_banner() {
+        let unanswered = summarize(
+            ControlOp::RemoteLoginVerify,
+            &json!({
+                "outcome": "unreachable", "accepted": true, "service_running": null,
+                "ssh_connected": null, "ssh_probe": null
+            }),
+        );
+        assert!(unanswered.contains("SSH=未验证连接"));
+        let answered = summarize(
+            ControlOp::RemoteLoginVerify,
+            &json!({
+                "outcome": "ssh_service_answered", "accepted": true, "service_running": true,
+                "ssh_connected": null, "ssh_probe": {"ssh_answered": true}
+            }),
+        );
+        assert!(answered.contains("SSH=服务已应答，尚未验证登录"));
+        assert!(!answered.contains("SSH=已连接"));
+    }
 
     /// The `--json` envelope is the scripting contract: one line, `ok`, and
     /// either `data` or a structured `error`. A prose-only failure would force

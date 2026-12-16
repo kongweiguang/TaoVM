@@ -941,9 +941,43 @@ impl MachineService {
         holder: ClientHolder,
         cancel: &CancelToken,
     ) -> Result<StartResult, ServiceError> {
+        self.start_machine_inner(id, expected_revision, holder, cancel, None)
+    }
+
+    /// Local explicit request: the normal lifecycle, lock, capability and
+    /// revision gates still apply, and the input is not saved for later boots.
+    pub fn start_machine_with_macos_tools(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+        input: crate::MacosToolsInput,
+    ) -> Result<StartResult, ServiceError> {
+        self.start_machine_inner(id, expected_revision, holder, cancel, Some(input))
+    }
+
+    /// Keep ordinary and media launches on the same lifecycle transaction.
+    fn start_machine_inner(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+        macos_tools: Option<crate::MacosToolsInput>,
+    ) -> Result<StartResult, ServiceError> {
         let access = self.acquire_operation(id)?;
         cancel.check()?;
         let mut machine = self.load_required(id)?;
+        if macos_tools.is_some()
+            && (machine.spec().guest.family != taovm_domain::GuestFamily::Macos
+                || machine.spec().guest.arch != taovm_domain::GuestArch::Aarch64)
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::CapabilityUnverified,
+                "Tools 介质只适用于已安装的 macOS ARM64",
+            ));
+        }
         if machine.revision() != expected_revision {
             return Err(ServiceError::stale_revision(machine.revision()));
         }
@@ -977,6 +1011,7 @@ impl MachineService {
             generation: plan.generation,
             spec: plan.spec,
             runtime: plan.runtime,
+            macos_tools,
         };
         let observation = match self.engine.start(&request) {
             Ok(observation) => observation,

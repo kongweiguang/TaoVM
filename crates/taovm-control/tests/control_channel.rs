@@ -118,9 +118,9 @@ async fn start_host_closed(root: &TempRoot) -> Hosted {
 /// Why this mode exists in the test: a production manager reports the app
 /// channel as unavailable (no macOS helper), so the “window was presented” half
 /// of the P19d contract can only be exercised with the synthetic adapter. The
-/// fixture is compiled only for test/debug builds and is never selected by a
-/// normal launch, so this test cannot make a user profile look like it has
-/// working guest apps.
+/// integration test uses the manager as a dependency, so the fixture variant
+/// requires debug assertions. The private root isolates synthetic guest state.
+#[cfg(debug_assertions)]
 async fn start_host_with_apps(root: &TempRoot) -> Hosted {
     start_host_with_mode(
         root,
@@ -4704,12 +4704,13 @@ fn blocking_handoff_helper_queues_without_a_client_identity() {
 // P19d/P19e：应用启动/复用在 MCP、CLI、工作台与宿主快捷方式之间打通。
 //
 // 下面的测试全部经真实命名管道与真实管理器装配；唯一替代是应用适配器
-// （`AppsChannelMode::Fixture`，仅测试/调试构建存在）。控制通道看到的
+// （`AppsChannelMode::Fixture`，依赖库启用调试断言时存在）。控制通道看到的
 // “已展示/已聚焦”必须来自工作台侧对同一条请求的回报，测试用
 // `WorkbenchBackend` 的同一组方法模拟那个回报，因此不需要启动 GPUI。
 // ---------------------------------------------------------------------------
 
 /// Create one machine through the real control channel and return its id.
+#[cfg(debug_assertions)]
 async fn create_machine(client: &ControlClient, name: &str) -> String {
     let created = client
         .call(ControlOp::VmCreate, create_args(name), CancelToken::new())
@@ -4723,6 +4724,7 @@ async fn create_machine(client: &ControlClient, name: &str) -> String {
 /// Polling (instead of sleeping once) keeps the test independent of scheduler
 /// timing; the call itself is one in-memory queue pop followed by the manager’s
 /// authoritative hand-off check.
+#[cfg(debug_assertions)]
 async fn next_host_request(
     backend: &Arc<dyn WorkbenchBackend>,
 ) -> taovm_application::AppWindowRequest {
@@ -4748,6 +4750,7 @@ async fn next_host_request(
 }
 
 /// Read `window_list` for one machine.
+#[cfg(debug_assertions)]
 async fn window_list(client: &ControlClient, vm_id: &str) -> Value {
     client
         .call(
@@ -4762,6 +4765,7 @@ async fn window_list(client: &ControlClient, vm_id: &str) -> Value {
 }
 
 /// Launch (or reuse) one app through the channel.
+#[cfg(debug_assertions)]
 async fn launch_app(
     client: &ControlClient,
     vm_id: &str,
@@ -4784,6 +4788,7 @@ async fn launch_app(
 }
 
 /// 一次启动只产生一个窗口；重复激活复用同一窗口；附着不会启动；代次过期被拒。
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn app_control_launches_presents_and_reuses_one_window() {
     let root = TempRoot::new("app-control");
@@ -4918,6 +4923,7 @@ async fn app_control_launches_presents_and_reuses_one_window() {
 }
 
 /// 聚焦必须在工作台确认之后：首帧前只报“已展示”，首帧后才交接输入焦点。
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn window_focus_waits_for_the_workbench_and_the_first_frame() {
     let root = TempRoot::new("app-focus");
@@ -5026,6 +5032,7 @@ async fn window_focus_waits_for_the_workbench_and_the_first_frame() {
 }
 
 /// 两个已配对客户端同时启动同一应用：只产生一个窗口、一条请求。
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn two_clients_share_one_activation_and_one_window() {
     let root = TempRoot::new("app-concurrent");
@@ -5077,6 +5084,7 @@ async fn two_clients_share_one_activation_and_one_window() {
 }
 
 /// 撤销授权必须撤回尚未被工作台消费的窗口请求。
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn revoking_a_client_withdraws_its_pending_window_request() {
     let root = TempRoot::new("app-revoke");
@@ -5138,6 +5146,7 @@ async fn revoking_a_client_withdraws_its_pending_window_request() {
 }
 
 /// 共同等待者：撤销 A 只能清掉 A 自己的等待，不能撤掉 B 正在等的请求。
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn revoking_one_client_keeps_the_other_clients_shared_request() {
     let root = TempRoot::new("app-revoke-shared");
@@ -5205,6 +5214,7 @@ async fn revoking_one_client_keeps_the_other_clients_shared_request() {
 }
 
 /// 撤销单个客户端时，它已经受理（调用方不再等待）的窗口请求也必须停止。
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn revoking_a_client_stops_its_accepted_window_request() {
     let root = TempRoot::new("app-revoke-accepted");
@@ -5246,6 +5256,7 @@ async fn revoking_a_client_stops_its_accepted_window_request() {
 }
 
 /// 用户接管停止尚未执行的窗口请求（排队中与已取走都不能再弹窗）。
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn takeover_stops_pending_window_requests() {
     let root = TempRoot::new("app-takeover");

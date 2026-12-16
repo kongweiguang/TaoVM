@@ -6890,6 +6890,7 @@ dependencies = [
  "taovm-linux-media",
  "taovm-restore",
  "taovm-stambha",
+ "taovm-transfer",
  "uuid",
  "zip",
 ]

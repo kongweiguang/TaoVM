@@ -117,7 +117,7 @@ use guest_protocol::error::{CloseReason, ProtocolError};
 use guest_protocol::host::{
     HostAuthority, HostConnection, HostRegistryFile, PairedGuestRecord, ServeOutcome, ServeReport,
 };
-use guest_protocol::identity::{Fingerprint, IdentityRole, identity_slot};
+use guest_protocol::identity::{Fingerprint, IdentityRole, identity_slot, load_or_create_identity};
 use guest_protocol::pairing::PairingToken;
 use guest_protocol::secure_store::{SecureStore, StoreError};
 use guest_protocol::session::ChannelPolicy;
@@ -1737,6 +1737,20 @@ fn load_or_create_host_uuid(store: &mut dyn SecureStore) -> Result<Uuid, GuestHo
     }
 }
 
+/// 启动前指纹必须与运行授权使用同一持久身份；损坏的目标注册表不能被忽略。
+fn bootstrap_host_fingerprint(
+    store: &mut dyn SecureStore,
+    machine: Uuid,
+) -> Result<String, GuestHostError> {
+    ensure_identity_recoverable(store, machine)?;
+    HostRegistryFile::open(store, machine)
+        .map_err(|error| GuestHostError::registry_failed(error.code()))?;
+    let host_uuid = load_or_create_host_uuid(store)?;
+    let identity = load_or_create_identity(store, IdentityRole::Host, host_uuid)
+        .map_err(|error| GuestHostError::open_failed(error.code()))?;
+    Ok(identity.fingerprint().as_str().to_owned())
+}
+
 /// 存储错误 → 适配器错误，区分"平台未适配"与"记录损坏"。
 fn store_error(error: guest_protocol::secure_store::StoreError) -> GuestHostError {
     if is_platform_unsupported(&error) {
@@ -2108,6 +2122,44 @@ impl GuestChannelService {
             },
         );
         Ok(port)
+    }
+
+    /// Reserve the same per-machine loopback port later adopted by the running
+    /// channel and return the public fingerprint of its persistent host identity.
+    /// Drop the unadopted listener if the identity cannot be read so a later
+    /// attempt can bind the persisted port again.
+    pub fn prepare_macos_bootstrap(
+        &self,
+        machine: Uuid,
+        avoided_ports: &[u16],
+    ) -> Result<(String, u16), GuestHostError> {
+        let port = self.prepare_listener(machine, avoided_ports)?;
+        // Match start's channels -> prepared lock ordering. Another operation
+        // may have adopted the reservation between the two lock acquisitions.
+        let channels = lock(&self.channels);
+        if let Some(channel) = channels.get(&machine) {
+            let status = channel.status();
+            return match (status.host_fingerprint, status.listener_port) {
+                (Some(fingerprint), Some(current)) if current == port => Ok((fingerprint, port)),
+                _ => Err(GuestHostError::not_listening()),
+            };
+        }
+        let mut prepared = lock(&self.prepared);
+        if prepared
+            .get(&machine)
+            .is_none_or(|entry| entry.addr.port() != port)
+        {
+            return Err(GuestHostError::not_listening());
+        }
+        let fingerprint = self
+            .stores
+            .open(machine)
+            .map_err(store_error)
+            .and_then(|mut store| bootstrap_host_fingerprint(&mut *store, machine))
+            .inspect_err(|_| {
+                prepared.remove(&machine);
+            })?;
+        Ok((fingerprint, port))
     }
 
     /// 释放启动前预绑定的监听；没有预留时是幂等空操作。
@@ -3781,6 +3833,52 @@ mod tests {
         FileRequest as GuestFileRequest, FileRootAccess as GuestFileRootAccess, GuestFileHost,
         GuestFileRoot, encode_poll as encode_file_poll,
     };
+
+    /// 预留与运行授权必须共用身份；已有身份也不能掩盖损坏的注册表。
+    #[test]
+    fn macos_bootstrap_identity_is_stable_and_rejects_corrupt_registry() {
+        let machine = Uuid::new_v4();
+        let mut store = MemorySecureStore::new();
+        let first = bootstrap_host_fingerprint(&mut store, machine).unwrap();
+        assert_eq!(
+            first,
+            bootstrap_host_fingerprint(&mut store, machine).unwrap()
+        );
+        let host_uuid = load_or_create_host_uuid(&mut store).unwrap();
+        let identity = load_or_create_identity(&mut store, IdentityRole::Host, host_uuid).unwrap();
+        assert_eq!(first, identity.fingerprint().as_str());
+        assert!(
+            HostRegistryFile::open(&mut store, machine)
+                .unwrap()
+                .guests()
+                .is_empty()
+        );
+        store.put("pairing.host.v1", b"invalid registry").unwrap();
+        assert!(bootstrap_host_fingerprint(&mut store, machine).is_err());
+    }
+
+    /// 指纹读取失败后释放回环监听和 owner 锁，修复注册表后沿用包内固定端口。
+    #[test]
+    fn macos_bootstrap_releases_listener_when_fingerprint_fails() {
+        let stores = Arc::new(MemoryStores::default());
+        let machine = Uuid::new_v4();
+        let handle = stores.handle(machine);
+        let fingerprint = {
+            let mut store = lock(&handle);
+            let fingerprint = bootstrap_host_fingerprint(&mut *store, machine).unwrap();
+            store.put("pairing.host.v1", b"invalid registry").unwrap();
+            fingerprint
+        };
+        let service = service_with("macos-bootstrap-release", stores);
+        assert!(service.prepare_macos_bootstrap(machine, &[]).is_err());
+        let port = read_listener_port(&mut *lock(&handle)).unwrap().unwrap();
+        assert!(!lock(&service.prepared).contains_key(&machine));
+        lock(&handle).remove("pairing.host.v1").unwrap();
+        assert_eq!(
+            service.prepare_macos_bootstrap(machine, &[]).unwrap(),
+            (fingerprint, port)
+        );
+    }
 
     /// 对端指纹文本；只用于断言配对记录与连接行指向同一身份。
     fn peer_fingerprint(peer: &PeerIdentity) -> String {
@@ -5674,7 +5772,7 @@ mod tests {
     }
 
     /// 启动前预绑定返回固定回环端口，未授权时不能监听/配对；start 接管同一
-    /// 端口与 owner 锁，失败释放后端口可被重新绑定。
+    /// 端口与 owner 锁。释放仅作用于未接管的监听，并保留固定端口供重试。
     #[test]
     fn prepared_listener_is_fixed_unauthorized_and_taken_over_by_start() {
         let service = service_with("prepared-port", Arc::new(MemoryStores::default()));
@@ -5712,7 +5810,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(status.listener_port, Some(port));
+        service.release_prepared_listener(machine);
         assert!(status.is_listening());
+        assert!(service.is_listening(machine));
         service.stop(machine).unwrap();
 
         // 启动失败/取消时的释放：端口立即回到可绑定状态，持久端口仍可复用。

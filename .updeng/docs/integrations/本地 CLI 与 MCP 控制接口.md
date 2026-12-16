@@ -2,6 +2,10 @@
 
 # 本地 CLI 与 MCP 控制接口（P15b · P16b · P21e · P19f）
 
+macOS 的 `remote_login_status`、`remote_login_enable`、`remote_login_verify` 和
+`remote_login_disable` 使用已配对 Tools，参数、状态边界与实机接入步骤见
+[macOS Tools 与远程登录对接](macos-remote-login.md)。
+
 面向外部接入方：只读本文件即可编写调用方，不需要读内部代码。文中区分**已在本次隔离副本内以合成单进程用例验证**与**未覆盖**（见第 11 节）。产品行为与授权规则见[本地控制与配对](../business/本地控制与配对.md)。
 
 ## 1. 双方职责

@@ -60,7 +60,7 @@ const EXPECTED_MEMBERS: [&str; 30] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 73] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 74] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -98,6 +98,8 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 73] = [
     ("taovm-install", "taovm-images"),
     // Linux Tools 只读介质必须复用共享校验器，不能在安装适配器复制解析器。
     ("taovm-install", "taovm-linux-media"),
+    // 临时介质按文件句柄复用受审查的安全删除，而不是按可替换路径删除。
+    ("taovm-install", "taovm-transfer"),
     // P17b：应用层消费已验证的 P17a 规则与能力报告，装配层是唯一可以选择适配器的
     // 地方；视图不直接链接这三个 crate。
     ("taovm-application", "taovm-apps"),
@@ -327,7 +329,8 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 26] = [
     // typed persisted record (`run-session.json`). Parsing it through
     // `serde_json::Value` by hand would make an identity field easy to mistype,
     // and this record is the only cross-process evidence that a QEMU child may
-    // exist. The crate still declares no UI, storage or platform dependency.
+    // exist. The transfer dependency supplies handle-based temporary-media
+    // cleanup without adding a UI dependency.
     (
         "taovm-install",
         &[
@@ -338,6 +341,7 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 26] = [
             "taovm-console",
             "taovm-images",
             "taovm-linux-media",
+            "taovm-transfer",
             "taovm-restore",
             "taovm-stambha",
             // P20c：创建 Ubuntu 系统盘前必须以卷的真实可用空间判定，

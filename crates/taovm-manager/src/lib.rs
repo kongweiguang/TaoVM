@@ -25,6 +25,7 @@ mod management;
 mod metrics;
 pub mod paths;
 pub mod preferences;
+mod remote_login;
 mod restore;
 mod runtime;
 mod shares;
@@ -65,23 +66,23 @@ use taovm_application::{
     ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus,
     ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView,
     ImageRecord, ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
-    ObservationResult, OperationGuard, OperationResult, PreservedDownload,
-    RestoreAcceleratorPolicy, RestoreInstallObserver, RestoreInstallRequest, RestoreInstallResult,
-    RestoreInstallStatus, RestoreLaunchAbandonRequest, RestorePreflightRequest,
-    RestorePreflightResult, RestorePreparationStatus, RestorePrepareObserver, RestorePrepareResult,
-    RunSecretIssuer, RunSessionAuthority, RuntimeImportRequest, RuntimeInspection,
-    RuntimeRegistration, ServiceError, ServiceErrorCode, SharedFolderApprovalView,
-    SharedFolderChange, SharedFolderService, SharedFolderView, ShortcutDispatch,
-    SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport, SnapshotCloneRequest,
-    SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport, SnapshotDeleteRequest,
-    SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin,
-    SnapshotPortableExportReadiness, SnapshotPortableExportReport, SnapshotPortableExportRequest,
-    SnapshotPortableImportReadiness, SnapshotPortableImportReport, SnapshotPortableImportRequest,
-    SnapshotPortableImportStatus, SnapshotReadiness, SnapshotRestoreReport, SnapshotRestoreRequest,
-    SnapshotRestoreStatus, SnapshotRunId, SnapshotService, SnapshotTaskStatus,
-    SnapshotVerifyReport, SnapshotWorkspace, StartResult, StoreError, UbuntuInstallStatus,
-    UbuntuStartRequest, UpdateResult, WindowsInstallRequest, WindowsPreflightResult,
-    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    ObservationResult, OperationGuard, OperationResult, PreservedDownload, RemoteLoginAdmission,
+    RemoteLoginPersistence, RemoteLoginView, RestoreAcceleratorPolicy, RestoreInstallObserver,
+    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
+    RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
+    RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
+    RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
+    SharedFolderApprovalView, SharedFolderChange, SharedFolderService, SharedFolderView,
+    ShortcutDispatch, SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport,
+    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport,
+    SnapshotDeleteRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
+    SnapshotOrigin, SnapshotPortableExportReadiness, SnapshotPortableExportReport,
+    SnapshotPortableExportRequest, SnapshotPortableImportReadiness, SnapshotPortableImportReport,
+    SnapshotPortableImportRequest, SnapshotPortableImportStatus, SnapshotReadiness,
+    SnapshotRestoreReport, SnapshotRestoreRequest, SnapshotRestoreStatus, SnapshotRunId,
+    SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace, StartResult,
+    StoreError, UbuntuInstallStatus, UbuntuStartRequest, UpdateResult, WindowsInstallRequest,
+    WindowsPreflightResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowGuard, AppsWindowInstance, AppsWindowKey, AppsWindowOwnerId,
@@ -919,6 +920,27 @@ impl SnapshotCloneObserver for TeeCloneObserver {
 }
 
 impl ManagerBackend {
+    /// Only the locally owned host exposes this one-shot request. It follows the
+    /// same snapshot/install exclusion, lifecycle transaction and guest cleanup
+    /// as ordinary starts, without adding a shared CLI/MCP control operation.
+    pub fn start_macos_tools_local(
+        &self,
+        machine: &str,
+        input: taovm_application::MacosToolsInput,
+    ) -> Result<StartResult, ServiceError> {
+        let id = MachineId::parse(machine).map_err(ServiceError::from)?;
+        let holder =
+            ClientHolder::new(ClientKind::Cli, "taovm-cli host").map_err(ServiceError::from)?;
+        let revision = self.service.get_machine(id)?.revision();
+        self.start_machine_with_macos_tools_cancellable(
+            id,
+            revision,
+            holder,
+            &Self::cancel(),
+            input,
+        )
+    }
+
     /// Desktop actions all use the desktop holder. A future second window can
     /// pass a distinct label without changing the lease rule.
     fn holder() -> Result<ClientHolder, ServiceError> {
@@ -1517,6 +1539,71 @@ impl WorkbenchBackend for ManagerBackend {
             self.reconcile_guest_generation(id);
             result
         })();
+        self.record_activity_result(
+            id,
+            ActivityKind::PowerStarted,
+            ActivityKind::PowerFailed,
+            &result,
+        );
+        result
+    }
+
+    /// The manager that will start this machine owns both the reservation and
+    /// identity; the returned values contain no pairing or run credentials.
+    fn prepare_macos_tools(
+        &self,
+        id: MachineId,
+    ) -> Result<taovm_application::MacosToolsEndpoint, ServiceError> {
+        self.ensure_no_snapshot_run(id, "准备 Tools 介质")?;
+        self.ensure_clone_complete(id, "准备 Tools 介质")?;
+        self.ensure_no_install_session(id, "准备 Tools 介质")?;
+        let (host_fingerprint, tools_port) = self.guest.prepare_macos_bootstrap(id)?;
+        Ok(taovm_application::MacosToolsEndpoint {
+            machine_id: id.as_uuid().to_string(),
+            host_fingerprint,
+            tools_port,
+        })
+    }
+
+    /// An unused reservation can be dropped without stopping a running channel.
+    fn release_macos_tools(&self, id: MachineId) -> Result<(), ServiceError> {
+        self.guest.release_prepared_listener(id)
+    }
+
+    /// Re-read the authoritative identity and port before starting. Once a run
+    /// is confirmed, reconciliation can adopt the reservation. A failed or
+    /// cancelled request releases any reservation still awaiting adoption.
+    fn start_machine_with_macos_tools_cancellable(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+        mut input: taovm_application::MacosToolsInput,
+    ) -> Result<StartResult, ServiceError> {
+        let result = (|| {
+            self.ensure_no_snapshot_run(id, "启动虚拟机")?;
+            self.ensure_clone_complete(id, "启动虚拟机")?;
+            self.ensure_no_install_session(id, "启动虚拟机")?;
+            let endpoint = self.prepare_macos_tools(id)?;
+            input.host_fingerprint = endpoint.host_fingerprint;
+            input.tools_port = endpoint.tools_port;
+            let result = self.service.start_machine_with_macos_tools(
+                id,
+                expected_revision,
+                holder,
+                cancel,
+                input,
+            );
+            self.apps.invalidate_frame_generation(id);
+            self.reconcile_guest_generation(id);
+            result
+        })();
+        if result.is_err() {
+            // macOS uses the persisted NAT endpoint. A later confirmed run
+            // can bind it again without changing the installer or run permit.
+            let _ = self.guest.release_prepared_listener(id);
+        }
         self.record_activity_result(
             id,
             ActivityKind::PowerStarted,
@@ -3635,6 +3722,54 @@ impl WorkbenchBackend for ManagerBackend {
     /// 恢复控制时清掉所有机器上的接管阻断。
     fn guest_exec_resume_all(&self) -> usize {
         self.guest.exec_resume_all()
+    }
+
+    /// 只读查询 macOS 来宾能力与远程登录服务状态（经已配对 Tools）。
+    fn remote_login_status(
+        &self,
+        id: MachineId,
+        owner: &str,
+        cancel: &CancelToken,
+        admission: &dyn RemoteLoginAdmission,
+    ) -> Result<RemoteLoginView, ServiceError> {
+        self.guest.remote_login_status(id, owner, cancel, admission)
+    }
+
+    /// 按需开启 macOS 远程登录；幂等，缺系统授权时只返回最小用户操作指引。
+    fn remote_login_enable(
+        &self,
+        id: MachineId,
+        persistence: RemoteLoginPersistence,
+        owner: &str,
+        cancel: &CancelToken,
+        admission: &dyn RemoteLoginAdmission,
+    ) -> Result<RemoteLoginView, ServiceError> {
+        self.guest
+            .remote_login_enable(id, persistence, owner, cancel, admission)
+    }
+
+    /// 验证宿主到目标虚拟机已保存且来源确认端点的 SSH 服务应答。
+    fn remote_login_verify(
+        &self,
+        id: MachineId,
+        owner: &str,
+        cancel: &CancelToken,
+        admission: &dyn RemoteLoginAdmission,
+    ) -> Result<RemoteLoginView, ServiceError> {
+        ManagerBackend::remote_login_verify(self, id, owner, cancel, admission)
+    }
+
+    /// 按需关闭 macOS 远程登录；幂等，关闭不影响已配对 Tools 通道。
+    fn remote_login_disable(
+        &self,
+        id: MachineId,
+        persistence: RemoteLoginPersistence,
+        owner: &str,
+        cancel: &CancelToken,
+        admission: &dyn RemoteLoginAdmission,
+    ) -> Result<RemoteLoginView, ServiceError> {
+        self.guest
+            .remote_login_disable(id, persistence, owner, cancel, admission)
     }
 
     /// 列出来宾显式授权根目录一层。

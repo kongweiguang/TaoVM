@@ -17,10 +17,13 @@
 //! 监听与持久化都在 `taovm-guest-host` 适配器里，application 只经端口调用，
 //! 所以它的源码里没有 `std::net` 或文件 IO（architecture 门禁同样检查）。
 
+mod remote_login;
+
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use taovm_domain::{ClipboardPolicy, GuestFamily, LifecycleState, Machine, MachineId, Timestamp};
@@ -28,6 +31,11 @@ use taovm_domain::{ClipboardPolicy, GuestFamily, LifecycleState, Machine, Machin
 use crate::cancel::CancelToken;
 use crate::error::{ServiceError, ServiceErrorCode};
 use crate::ports::MachineRepository;
+use crate::remote_login::{
+    RemoteLoginAdmission, RemoteLoginCapabilities, RemoteLoginCommand, RemoteLoginPersistence,
+    RemoteLoginView, authorization_guidance, is_missing_program_error, is_permission_denied_output,
+    is_taken_over_error, parse_macos_version, parse_remote_login_switch, sanitize_command_detail,
+};
 
 /// Ubuntu Continue + Tools 的固定来宾端点（QEMU guestfwd 的固定别名与端口）。
 ///
@@ -1449,6 +1457,19 @@ pub trait GuestChannelHost: Send + Sync {
         ))
     }
 
+    /// Explicitly prepare a host fingerprint and fixed port without issuing a
+    /// run credential or opening a pairing window; unsupported adapters refuse.
+    fn prepare_macos_bootstrap(
+        &self,
+        _id: MachineId,
+        _avoided_ports: &[u16],
+    ) -> Result<(String, u16), GuestChannelError> {
+        Err(GuestChannelError::new(
+            "bootstrap_unsupported",
+            "当前宿主不支持 macOS Tools 首次准备",
+        ))
+    }
+
     /// 释放启动前预绑定但没有被会话接管/启动失败的监听。
     fn release_prepared_listener(&self, _id: MachineId) -> Result<(), GuestChannelError> {
         Ok(())
@@ -1702,6 +1723,20 @@ pub trait GuestChannelHost: Send + Sync {
     /// 最近的执行审计（已脱敏、有界）。
     fn exec_audit(&self, _id: MachineId, _limit: usize) -> Vec<GuestExecAuditEntry> {
         Vec::new()
+    }
+
+    /// 仅供 macOS 远程登录结构化操作提交固定命令；调用方不能传入任意程序/参数。
+    ///
+    /// 默认拒绝，产品适配器在通过来宾系统家族检查后构造固定请求并复用同一
+    /// 执行面（归属、接管、撤销与审计）。它不绕过通用 `guest_exec` 的产品
+    /// 允许列表，因为通用入口仍只接受按家族收窄的只读诊断集合。
+    fn exec_fixed_submit(
+        &self,
+        _id: MachineId,
+        _command: RemoteLoginCommand,
+        _owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        Err(exec_port_unavailable())
     }
 
     /// 停止指定客户端的在跑终端（撤销授权/关闭入口/关停）：只取消终端，**不**置
@@ -2173,6 +2208,9 @@ pub struct GuestInteropService {
     machines: std::sync::Arc<dyn MachineRepository>,
     channels: std::sync::Arc<dyn GuestChannelHost>,
     credentials: std::sync::Arc<dyn GuestRunCredentials>,
+    /// 每台机器串行化远程登录的结构化查询/修改，避免并发重复调用同时提交
+    /// 多条修改命令；锁只在查询/修改期间持有，不跨进程、不持久化。
+    remote_login_locks: Mutex<BTreeMap<MachineId, Arc<Mutex<()>>>>,
 }
 
 impl GuestInteropService {
@@ -2186,6 +2224,7 @@ impl GuestInteropService {
             machines,
             channels,
             credentials,
+            remote_login_locks: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -2637,6 +2676,37 @@ impl GuestInteropService {
             .collect();
         self.channels
             .prepare_listener(id, &avoided)
+            .map_err(map_channel_error)
+    }
+
+    /// This explicit preparation only reserves host facts; it never enables
+    /// Tools, starts a VM or authorizes a guest on the user's behalf. The
+    /// generated package uses the NAT alias, so other network modes are blocked.
+    pub fn prepare_macos_bootstrap(&self, id: MachineId) -> Result<(String, u16), ServiceError> {
+        let machine = self.machine(id)?;
+        if machine.spec().guest.family != taovm_domain::GuestFamily::Macos
+            || machine.spec().guest.arch != taovm_domain::GuestArch::Aarch64
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::CapabilityUnverified,
+                "只支持 macOS ARM64",
+            ));
+        }
+        self.require_guest_tools(&machine)?;
+        let spec = machine.pending().apply_to(machine.spec())?;
+        if !spec.guest_tools || spec.network != taovm_domain::NetworkMode::Nat {
+            return Err(ServiceError::new(
+                ServiceErrorCode::GuestChannelUnavailable,
+                "待生效配置必须启用 Tools 并使用 NAT",
+            ));
+        }
+        let avoided: Vec<u16> = spec
+            .port_forwards
+            .iter()
+            .map(|forward| forward.host_port())
+            .collect();
+        self.channels
+            .prepare_macos_bootstrap(id, &avoided)
             .map_err(map_channel_error)
     }
 
@@ -3968,6 +4038,8 @@ mod tests {
         RuntimeKind, RuntimeVersion, Sha256Hex,
     };
 
+    mod remote_login_tests;
+
     /// 单机仓储：只保存一台测试机器，按需返回。
     struct OneMachine {
         machine: Mutex<Option<Machine>>,
@@ -4020,6 +4092,7 @@ mod tests {
     /// 记录调用的宿主端口；返回值由用例控制。
     #[derive(Default)]
     struct RecordingHost {
+        remote: Mutex<Option<remote_login_tests::State>>,
         calls: Mutex<Vec<&'static str>>,
         status: Mutex<GuestChannelStatus>,
         start_error: Mutex<Option<GuestChannelError>>,
@@ -4051,8 +4124,84 @@ mod tests {
     }
 
     impl GuestChannelHost for RecordingHost {
+        /// 使用纯内存脚本模拟固定命令；其他测试继续走默认拒绝。
+        fn exec_fixed_submit(
+            &self,
+            _id: MachineId,
+            command: RemoteLoginCommand,
+            _owner: &str,
+        ) -> Result<GuestExecTerminal, GuestChannelError> {
+            remote_login_tests::submit(&self.remote, command)
+        }
+
+        /// 固定命令的分块只来自内存夹具，不读取真实进程。
+        fn exec_read(
+            &self,
+            _id: MachineId,
+            terminal: &str,
+            after: u64,
+            _max: usize,
+        ) -> Result<GuestExecOutput, GuestChannelError> {
+            remote_login_tests::read(&self.remote, terminal, after)
+        }
+
+        /// 模拟 SSH 关闭后仍可使用普通受限命令。
+        fn exec_submit(
+            &self,
+            _id: MachineId,
+            _request: GuestExecRequest,
+            _owner: &str,
+        ) -> Result<GuestExecTerminal, GuestChannelError> {
+            remote_login_tests::ordinary(&self.remote)
+        }
+
+        /// 模拟已授权的来宾文件根，拒绝未授权根。
+        fn file_read(
+            &self,
+            _id: MachineId,
+            root: &str,
+            path: &str,
+            offset: u64,
+            _max: u32,
+            _timeout: Option<u64>,
+            _owner: &str,
+            _cancel: &CancelToken,
+        ) -> Result<GuestFileRead, GuestChannelError> {
+            remote_login_tests::file_read(&self.remote, root, path, offset)
+        }
+
+        /// 模拟来宾已授权根内的写入，数据只留在测试内存中。
+        fn file_write(
+            &self,
+            _id: MachineId,
+            root: &str,
+            path: &str,
+            data: &[u8],
+            _overwrite: bool,
+            _sha256: Option<&str>,
+            _owner: &str,
+            _timeout: Option<u64>,
+            _cancel: &CancelToken,
+        ) -> Result<GuestFileWriteResult, GuestChannelError> {
+            remote_login_tests::file_write(&self.remote, root, path, data)
+        }
+
         fn status(&self, _id: MachineId) -> GuestChannelStatus {
             self.status.lock().unwrap().clone()
+        }
+
+        /// 只记录预留调用与避让端口，确保测试不会建立监听或签发授权。
+        fn prepare_macos_bootstrap(
+            &self,
+            _id: MachineId,
+            avoided_ports: &[u16],
+        ) -> Result<(String, u16), GuestChannelError> {
+            self.calls.lock().unwrap().push("prepare_macos_bootstrap");
+            self.avoided_ports
+                .lock()
+                .unwrap()
+                .push(avoided_ports.to_vec());
+            Ok(("ab".repeat(32), 43210))
         }
 
         fn start(
@@ -4524,6 +4673,38 @@ mod tests {
         Preset::Available {
             generation: 1,
             secret: [4u8; 32],
+        }
+    }
+
+    /// 只有启用 Tools 且使用 NAT 的目标才能预留；准备过程不能发证或配对。
+    #[test]
+    fn macos_tools_prepare_requires_enabled_nat_and_no_pairing() {
+        let mac = MachineSpec::new(
+            MachineName::parse("mac fixture").unwrap(),
+            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64),
+        )
+        .with_memory_mib(16_384)
+        .with_guest_tools(true);
+        for (candidate, allowed) in [
+            (mac.clone(), true),
+            (mac.clone().with_guest_tools(false), false),
+            (
+                mac.with_network(taovm_domain::NetworkMode::Disconnected),
+                false,
+            ),
+        ] {
+            let machine = Machine::create(
+                MachineId::new_v4(),
+                candidate,
+                HostPlatform::WindowsX64,
+                Timestamp::from_millis(1),
+            )
+            .unwrap();
+            let id = machine.id();
+            let (interop, _, host, credentials) = service(machine, available());
+            assert_eq!(interop.prepare_macos_bootstrap(id).is_ok(), allowed);
+            assert_eq!(!host.calls.lock().unwrap().is_empty(), allowed);
+            assert_eq!(credentials.issue_calls.load(Ordering::SeqCst), 0);
         }
     }
 

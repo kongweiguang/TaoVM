@@ -681,6 +681,7 @@ impl WorkbenchEngine {
                 .map(|digest| digest.as_str().to_owned()),
             network_nat: spec.network == NetworkMode::Nat,
             whpx_ready,
+            macos_tools: None,
         })
     }
 
@@ -1028,7 +1029,8 @@ impl EngineGateway for WorkbenchEngine {
         ))
     }
 
-    /// 启动已安装到 `Ready` 的机器。
+    /// 启动已安装到 `Ready` 的机器。显式 Tools 输入只传给本次运行，仍经过相同
+    /// 宿主、资源、固件和已安装状态门禁；不改变后续启动的默认输入。
     ///
     /// WHPX 在每次启动前重新确认：静态 API 存在不等于临时分区能建立，而后者是
     /// 真实 QEMU 能否使用 WHPX 的证据。确认失败会返回 `Rejected`（明确未执行），
@@ -1054,7 +1056,7 @@ impl EngineGateway for WorkbenchEngine {
                 Some("关闭占用内存的程序或降低来宾内存后重试；没有写入或启动任何东西".to_owned()),
             ));
         }
-        let Some(run) = self.run_request(
+        let Some(mut run) = self.run_request(
             request.machine_id,
             request.generation,
             &request.spec,
@@ -1067,6 +1069,17 @@ impl EngineGateway for WorkbenchEngine {
             )
             .with_hint("恢复安装时的固件绑定，或重新准备这台机器"));
         };
+        run.macos_tools = request.macos_tools.as_ref().map(|input| {
+            taovm_install::macos_tools_media::MacosToolsInput {
+                archive: input.archive.clone(),
+                archive_sha256: input.archive_sha256.clone(),
+                installer: input.installer.clone(),
+                installer_sha256: input.installer_sha256.clone(),
+                machine_id: request.machine_id.as_uuid(),
+                host_fingerprint: input.host_fingerprint.clone(),
+                tools_port: input.tools_port,
+            }
+        });
         // 在发出真实启动请求前记录本次实际内存请求（尚未激活）；即使引擎进入
         // 超时/不确定错误路径，后续观测恢复 Running 时仍能按同一代次补齐证据。
         self.track_session_launch(

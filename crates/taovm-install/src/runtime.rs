@@ -114,6 +114,8 @@ pub struct RunRequest {
     /// 伪造行为，因此这里拒绝而不是降级。
     pub network_nat: bool,
     pub whpx_ready: bool,
+    /// One explicit launch only; ordinary starts always pass None.
+    pub macos_tools: Option<crate::macos_tools_media::MacosToolsInput>,
 }
 
 /// 预检证据摘要。只包含可复核事实，不含用户凭据或绝对路径。
@@ -169,6 +171,8 @@ pub struct RunPreflight {
     /// 为什么在预检里就确定：启动计划（argv）必须与“写进运行证据的那份规则”
     /// 来自同一份投影；否则启动后记录的规则和实际 argv 可能不同。
     network: NetworkPlan,
+    /// Never stored in the machine projection or reused by a later run.
+    macos_tools: Option<crate::macos_tools_media::MacosToolsInput>,
     /// 只有真正启动时才持有 recovery 排它锁；只读预检不占锁。
     _permission: Option<RecoveryRunLock>,
 }
@@ -863,6 +867,7 @@ impl RuntimeEngine {
         let qemu_share = qemu_share_dir_for(&trusted.root)?;
         Ok(RunPreflight {
             machine_id: request.machine_id,
+            macos_tools: request.macos_tools.clone(),
             layout,
             record,
             trusted,
@@ -2068,6 +2073,7 @@ fn run_boot_plan_command(
 
 /// 监督线程：计划 → spawn → 握手 → 控制台 → 串行控制/退出。
 /// 持有恢复锁时才可修复启动 EFI；计划返回后再核验，避免使用变化的引导文件。
+/// 单次 Tools 介质与受控进程同寿命；无法确认回收时保留介质及启动许可。
 fn supervise(
     session: Arc<RunSession>,
     launch: RunLaunch,
@@ -2085,6 +2091,8 @@ fn supervise(
     } = launch;
     let layout = preflight.layout.clone();
     let mut boot_stage: Option<crate::boot_stage::BootStage> = None;
+    let mut tools_media = None;
+    let mut tools_spawn_attempted = false;
 
     let started = (|| -> Result<(FinalBootPlan, DriverSpawn)> {
         // 启动前重新校验 boot volume 内容（系统盘已被来宾写入，不按初始哈希重算）
@@ -2116,7 +2124,7 @@ fn supervise(
         boot_stage = Some(stage);
         ensure_uefi_vars_for(&layout, &preflight.trusted)?;
         let raw = planner.plan(&command, &preflight.boot_plan_expectation, &cancel)?;
-        let plan = finalize_boot_plan_with_resources(
+        let mut plan = finalize_boot_plan_with_resources(
             &layout,
             &plan_record,
             RUN_PLAN_PHASE,
@@ -2126,13 +2134,39 @@ fn supervise(
             preflight.qemu_share.clone(),
             preflight.resources,
         )?;
+        if let Some(input) = &preflight.macos_tools {
+            if input.machine_id != preflight.machine_id {
+                return Err(blocked(
+                    ErrorCode::InvalidInput,
+                    "Tools media target does not match the running machine",
+                    "rebuild the package for this machine",
+                ));
+            }
+            let media = crate::macos_tools_media::TemporaryToolsMedia::create(
+                &layout.temp_dir(),
+                input,
+                &cancel,
+            )?;
+            plan.attach_macos_tools(&media)?;
+            tools_media = Some(media);
+        }
         ensure_uefi_vars_for(&layout, &preflight.trusted)?;
         crate::boot_efi::verify_boot_efi(&layout, &preflight.record, &preflight.trusted, &cancel)?;
         if let Some(stage) = &mut boot_stage {
             stage.verify(&cancel)?;
-            stage.retain_until_reclaimed();
         }
         let spec = run_launch_spec(&layout, &preflight, record.permit_id);
+        if tools_media.is_some() {
+            crate::macos_tools_media::check_cancel(&cancel)?;
+        }
+        if let Some(stage) = &mut boot_stage {
+            stage.retain_until_reclaimed();
+        }
+        // spawn 失败仍可能已有子进程，只有确认回收才清理其只读介质。
+        if let Some(media) = &mut tools_media {
+            media.mark_in_use();
+            tools_spawn_attempted = true;
+        }
         let spawn = driver.spawn(&plan, &spec, &cancel)?;
         Ok((plan, spawn))
     })();
@@ -2140,6 +2174,24 @@ fn supervise(
     let (plan, spawn) = match started {
         Ok(value) => value,
         Err(error) => {
+            // The driver may fail after creating a child. Preserve both the
+            // launching permit and image until an explicit reconciliation can
+            // prove that no process still holds this backing file.
+            if tools_spawn_attempted && driver.spawn_may_have_started() {
+                session.finish(RunState::Unverified);
+                session.end_console("介质启动的进程状态未确认");
+                let _ = ready.send(Err(RunStartFailure {
+                    error,
+                    may_have_started: true,
+                }));
+                return;
+            }
+            if tools_spawn_attempted && let Some(media) = &mut tools_media {
+                media.confirm_reclaimed();
+            }
+            if tools_spawn_attempted && let Some(stage) = &mut boot_stage {
+                stage.reclaimed();
+            }
             // 计划阶段失败：没有进程被创建。写回退出，让重开对账看到真实原因。
             record.phase = RunSessionPhase::Exited;
             record.exit_reason = Some(RunExitReason::LaunchFailed);
@@ -2182,6 +2234,11 @@ fn supervise(
         exit.reason = RunExitReason::LaunchFailed;
         // 写回失败时也要尝试保留进程身份；只有真正回收才写 Exited。
         let reclaimed = persist_exit(&layout, &mut record, &exit, "启动记录写入失败");
+        if exit.reclaimed
+            && let Some(media) = &mut tools_media
+        {
+            media.confirm_reclaimed();
+        }
         session.finish(if reclaimed {
             RunState::Exited(exit)
         } else {
@@ -2209,6 +2266,11 @@ fn supervise(
             &exit,
             &format!("QMP 握手失败：{error}"),
         );
+        if exit.reclaimed
+            && let Some(media) = &mut tools_media
+        {
+            media.confirm_reclaimed();
+        }
         session.finish(if reclaimed {
             RunState::Exited(exit)
         } else {
@@ -2341,6 +2403,11 @@ fn supervise(
         && let Some(stage) = &mut boot_stage
     {
         stage.reclaimed();
+    }
+    if matches!(session.current_state(), RunState::Exited(ref exit) if exit.reclaimed)
+        && let Some(media) = &mut tools_media
+    {
+        media.confirm_reclaimed();
     }
     // 线程结束时确保控制台不留下“仍连接”的假状态。
     session.end_console("运行会话结束");

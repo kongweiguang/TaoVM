@@ -75,6 +75,56 @@ fn args_any(args: &[String], needle: &str) -> bool {
     args.iter().any(|arg| arg.contains(needle))
 }
 
+/// The supplied preview.3 plan still passes the unmodified template gate;
+/// only then can an internally created image add the fixed read-only USB disk.
+#[test]
+fn macos_tools_are_added_only_after_original_plan_validation() {
+    let fixture = Fixture::new("evidence-macos-tools");
+    let (mut prepared, _) = PreparedInstall::prepare(fixture.request()).expect("prepare");
+    crate::produce_media(
+        &mut prepared,
+        &mut FakeMedia::ok(),
+        &fixture.cancel,
+        &mut NoopProgress,
+    )
+    .unwrap();
+    ensure_uefi_vars(&fixture);
+    let raw = sanitized_boot_plan(&fixture, &prepared, "preview3-boot.json");
+    let mut plan = finalize_boot_plan(
+        prepared.layout(),
+        prepared.record(),
+        LaunchPhase::SetupAssistant,
+        raw,
+        &fixture.runtime_dir,
+        true,
+        None,
+    )
+    .expect("unchanged template");
+    assert!(!args_any(plan.args(), "taovm-tools"));
+    let directory = prepared.layout().temp_dir();
+    let input = crate::macos_tools_media::fixture_input(&directory, fixture.machine_id, b"archive");
+    let media = crate::macos_tools_media::TemporaryToolsMedia::create(
+        &directory,
+        &input,
+        &crate::InstallCancelToken::new(),
+    )
+    .unwrap();
+    let original_hash = plan.args_sha256().to_owned();
+    plan.attach_macos_tools(&media).unwrap();
+    assert!(args_any(plan.args(), "qemu-xhci,id=taovm-tools-xhci"));
+    assert!(args_any(
+        plan.args(),
+        "id=taovm-tools,format=raw,readonly=on"
+    ));
+    assert!(args_any(
+        plan.args(),
+        "usb-storage,drive=taovm-tools,bus=taovm-tools-xhci.0"
+    ));
+    assert_ne!(original_hash, plan.args_sha256());
+    drop(media);
+    fixture.cleanup();
+}
+
 /// 恢复期真实形状：usb-storage/xhci/snapshot、chardev 串口、pflash vars、accel/cpu
 /// 改写后必须重建为 NVMe STELAMEDIA，且保留 -no-reboot/-display none/stdio QMP。
 #[test]

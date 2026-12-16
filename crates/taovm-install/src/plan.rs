@@ -422,6 +422,33 @@ pub struct FinalBootPlan {
 }
 
 impl FinalBootPlan {
+    /// Append only our own disposable, read-only Tools disk after the original
+    /// installed-system template has passed its unchanged strict validator.
+    /// No caller-provided argv or source path can reach the QEMU command line.
+    pub(crate) fn attach_macos_tools(
+        &mut self,
+        media: &crate::macos_tools_media::TemporaryToolsMedia,
+    ) -> Result<()> {
+        if self.phase != LaunchPhase::SetupAssistant {
+            return Err(blocked(
+                ErrorCode::InvalidInput,
+                "Tools media requires an installed-system plan",
+                "use the normal installed-system launch",
+            ));
+        }
+        let path = qemu_option_path(media.path(), "Tools image")?;
+        self.args.extend([
+            "-device".to_owned(),
+            "qemu-xhci,id=taovm-tools-xhci,p2=8,p3=0".to_owned(),
+            "-drive".to_owned(),
+            format!("if=none,id=taovm-tools,format=raw,readonly=on,file={path}"),
+            "-device".to_owned(),
+            "usb-storage,drive=taovm-tools,bus=taovm-tools-xhci.0".to_owned(),
+        ]);
+        self.args_sha256 = fingerprint_args(&self.args);
+        Ok(())
+    }
+
     /// 启动阶段；只读。
     pub const fn phase(&self) -> LaunchPhase {
         self.phase

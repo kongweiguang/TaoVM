@@ -38,6 +38,7 @@ pub mod forward;
 /// 多出第二条 `unsafe` 路径。
 #[cfg(windows)]
 mod listener_windows;
+pub mod macos_tools_media;
 pub mod media;
 pub mod plan;
 pub mod ports;

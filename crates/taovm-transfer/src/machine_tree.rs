@@ -143,6 +143,44 @@ pub const fn supports_safe_tree_removal() -> bool {
     cfg!(windows)
 }
 
+/// Delete only the exact ordinary file represented by an already-open handle.
+/// Opening a separate DELETE-capable handle pins the candidate while identity
+/// is compared; marking that handle avoids re-resolving a replaceable pathname.
+/// Other platforms fail closed until equivalent handle-based removal exists.
+pub fn remove_matching_open_file(path: &Path, expected: &fs::File) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use crate::win_file_identity::{
+            file_information, mark_handle_for_delete, open_pinned_file_for_delete,
+        };
+        let candidate = open_pinned_file_for_delete(path)?;
+        let actual = file_information(&candidate)?;
+        let original = file_information(expected)?;
+        if actual.reparse
+            || actual.directory
+            || actual.links != 1
+            || actual.volume != original.volume
+            || actual.file != original.file
+            || actual.created != original.created
+            || actual.size != original.size
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file identity changed before removal",
+            ));
+        }
+        mark_handle_for_delete(&candidate, &actual)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, expected);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "handle-based file removal is unavailable",
+        ))
+    }
+}
+
 /// 判断元数据是否指向链接/重解析点；Windows junction 不会总被 is_symlink 报告。
 fn link_like(metadata: &fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {

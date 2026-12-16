@@ -142,6 +142,7 @@ mod tests {
             generation: 1,
             spec,
             runtime: lock,
+            macos_tools: None,
         }
     }
 

@@ -47,6 +47,7 @@ use crate::install::{
     RestoreInstallObserver, RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus,
     RestoreLaunchAbandonRequest,
 };
+use crate::remote_login::{RemoteLoginAdmission, RemoteLoginPersistence, RemoteLoginView};
 use crate::restore::{
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
     RestorePrepareObserver, RestorePrepareResult,
@@ -786,6 +787,40 @@ pub trait WorkbenchBackend: Send + Sync {
         holder: ClientHolder,
         cancel: &CancelToken,
     ) -> Result<StartResult, ServiceError>;
+
+    /// User-requested preparation creates no run secret or pairing grant.
+    fn prepare_macos_tools(
+        &self,
+        _id: MachineId,
+    ) -> Result<crate::MacosToolsEndpoint, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::CapabilityUnverified,
+            "当前后端不支持 macOS Tools 准备",
+        ))
+    }
+
+    /// Release only an unused reservation; never stop an active channel.
+    fn release_macos_tools(&self, _id: MachineId) -> Result<(), ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::CapabilityUnverified,
+            "当前后端不支持释放预留",
+        ))
+    }
+
+    /// One-shot source files still go through the normal lifecycle transaction.
+    fn start_machine_with_macos_tools_cancellable(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+        _holder: ClientHolder,
+        _cancel: &CancelToken,
+        _input: crate::MacosToolsInput,
+    ) -> Result<StartResult, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::CapabilityUnverified,
+            "当前后端不支持 macOS Tools 介质启动",
+        ))
+    }
 
     /// Stop a running/paused machine; only an engine-confirmed observation can
     /// move it to stopped.
@@ -2575,6 +2610,55 @@ pub trait WorkbenchBackend: Send + Sync {
         0
     }
 
+    /// 只读查询 macOS 来宾能力与远程登录服务状态（经已配对 Tools）。
+    ///
+    /// 默认明确拒绝，避免未接入的替身后端伪造“已查询/已开启”。实现必须
+    /// 复用已配对 Tools 与用户接管/撤销边界，不索取密码、不探测任意宿主地址。
+    fn remote_login_status(
+        &self,
+        _id: MachineId,
+        _owner: &str,
+        _cancel: &CancelToken,
+        _admission: &dyn RemoteLoginAdmission,
+    ) -> Result<RemoteLoginView, ServiceError> {
+        Err(remote_login_backend_unavailable())
+    }
+
+    /// 按需开启 macOS 远程登录；幂等，重复调用不重复修改。
+    fn remote_login_enable(
+        &self,
+        _id: MachineId,
+        _persistence: RemoteLoginPersistence,
+        _owner: &str,
+        _cancel: &CancelToken,
+        _admission: &dyn RemoteLoginAdmission,
+    ) -> Result<RemoteLoginView, ServiceError> {
+        Err(remote_login_backend_unavailable())
+    }
+
+    /// 验证宿主到目标虚拟机的 SSH 连接；只使用已保存且来源确认的端点。
+    fn remote_login_verify(
+        &self,
+        _id: MachineId,
+        _owner: &str,
+        _cancel: &CancelToken,
+        _admission: &dyn RemoteLoginAdmission,
+    ) -> Result<RemoteLoginView, ServiceError> {
+        Err(remote_login_backend_unavailable())
+    }
+
+    /// 按需关闭 macOS 远程登录；幂等，不关闭 Tools 通道。
+    fn remote_login_disable(
+        &self,
+        _id: MachineId,
+        _persistence: RemoteLoginPersistence,
+        _owner: &str,
+        _cancel: &CancelToken,
+        _admission: &dyn RemoteLoginAdmission,
+    ) -> Result<RemoteLoginView, ServiceError> {
+        Err(remote_login_backend_unavailable())
+    }
+
     /// 列出来宾显式授权根内目录一层（只读）。
     #[allow(clippy::too_many_arguments)]
     fn guest_file_list(
@@ -2811,6 +2895,15 @@ fn file_backend_unavailable() -> ServiceError {
         "当前后端没有启用来宾文件接口（file_not_enabled）",
     )
     .with_hint("来宾文件只访问来宾显式授权的根，需要 TaoVM Tools 已配对并建立已认证会话")
+}
+
+/// 后端没有实现远程登录结构化接口时的统一拒绝。
+fn remote_login_backend_unavailable() -> ServiceError {
+    ServiceError::new(
+        ServiceErrorCode::GuestChannelUnavailable,
+        "当前后端没有接入远程登录结构化操作",
+    )
+    .with_hint("远程登录查询/开启/关闭/验证需要已配对 Tools 和真实 macOS 管理器后端")
 }
 #[cfg(test)]
 mod tests {

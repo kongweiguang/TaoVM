@@ -243,6 +243,28 @@ pub struct SshProbeRecord {
     pub outcome: SshProbeOutcome,
 }
 
+/// 对已保存连接配置做验证而不改写配置时的结果分类。
+///
+/// 这里把“没有配置/来源未确认”与“确实探测过”分开：验证操作不接受界面临时
+/// 地址或调用方自定义地址，只复用当前机器已保存且来源已确认的端点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshSavedProbeOutcome {
+    Disabled,
+    EndpointMissing,
+    EndpointInvalid,
+    NetworkUnsupported,
+    UsernameMissing,
+    AddressUnverified,
+    Probed(SshProbeOutcome),
+}
+
+/// 已保存端点验证的结果与目标（目标仅在地址语法合法时返回）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshSavedProbe {
+    pub outcome: SshSavedProbeOutcome,
+    pub endpoint: Option<SshEndpoint>,
+}
+
 /// 固定的主机指纹。只有用户明确确认后才写入，变化必须再次分别确认。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshHostKey {
@@ -1085,11 +1107,84 @@ impl SshConnectionService {
         let Some(endpoint) = probe_target else {
             return Ok(self.view(machine_id, context, &record));
         };
+        self.run_probe(machine_id, &digest, &endpoint, cancel)?;
+        Ok(self.view(machine_id, context, &record))
+    }
+
+    /// 只对已保存且来源已确认的连接端点做一次探测，不保存、不改写配置。
+    ///
+    /// 为什么单独提供：MCP 的远程登录验证不能接受调用方传入的任意宿主地址；
+    /// 它只能复用连接区域里已经通过来源确认（NAT 受控转发或用户确认的来宾地址）
+    /// 的端点。验证只记录本次会话内的探测事实，仍受进程会话摘要失效规则约束。
+    pub fn probe_saved(
+        &self,
+        machine_id: MachineId,
+        context: &SshConnectionContext,
+        cancel: &CancelToken,
+    ) -> Result<SshSavedProbe, ServiceError> {
+        let record = self.load_record(machine_id)?;
+        if !record.enabled {
+            return Ok(SshSavedProbe {
+                outcome: SshSavedProbeOutcome::Disabled,
+                endpoint: None,
+            });
+        }
+        let Some(endpoint) = record.endpoint.clone() else {
+            return Ok(SshSavedProbe {
+                outcome: SshSavedProbeOutcome::EndpointMissing,
+                endpoint: None,
+            });
+        };
+        if !stored_endpoint_valid(Some(&endpoint)) {
+            return Ok(SshSavedProbe {
+                outcome: SshSavedProbeOutcome::EndpointInvalid,
+                endpoint: None,
+            });
+        }
+        if source_supported(endpoint.source, &context.network).is_err() {
+            return Ok(SshSavedProbe {
+                outcome: SshSavedProbeOutcome::NetworkUnsupported,
+                endpoint: Some(endpoint),
+            });
+        }
+        if parse_username(&record.username).is_err() {
+            return Ok(SshSavedProbe {
+                outcome: SshSavedProbeOutcome::UsernameMissing,
+                endpoint: Some(endpoint),
+            });
+        }
+        let digest = record_digest(&record, context, self.session);
+        self.sync_digest(machine_id, &digest);
+        let facts = self.facts_for(machine_id, &digest);
+        if !address_verified(machine_id, &endpoint, context, &facts) {
+            return Ok(SshSavedProbe {
+                outcome: SshSavedProbeOutcome::AddressUnverified,
+                endpoint: Some(endpoint),
+            });
+        }
+        let outcome = self.run_probe(machine_id, &digest, &endpoint, cancel)?;
+        Ok(SshSavedProbe {
+            outcome: SshSavedProbeOutcome::Probed(outcome),
+            endpoint: Some(endpoint),
+        })
+    }
+
+    /// 执行一次有界单点探测并把结果写入当前会话事实；取消时返回错误且不写事实。
+    ///
+    /// `probe` 与 `probe_saved` 共用这一实现，保证两条入口在取消、超时与摘要
+    /// 变化处理上完全一致。
+    fn run_probe(
+        &self,
+        machine_id: MachineId,
+        digest: &str,
+        endpoint: &SshEndpoint,
+        cancel: &CancelToken,
+    ) -> Result<SshProbeOutcome, ServiceError> {
         if cancel.is_cancelled() {
             return Err(probe_cancelled());
         }
         let started = self.clock.now();
-        let outcome = self.probe.probe(&endpoint, cancel);
+        let outcome = self.probe.probe(endpoint, cancel);
         if matches!(outcome, SshProbeOutcome::Cancelled) || cancel.is_cancelled() {
             return Err(probe_cancelled());
         }
@@ -1102,13 +1197,18 @@ impl SshConnectionService {
         let probe_record = SshProbeRecord {
             at: self.clock.now(),
             elapsed_ms,
-            outcome,
+            outcome: outcome.clone(),
         };
-        // 并发保存可能改变配置摘要；此时结果属于旧目标，直接丢弃。
-        let _ = self.apply_fact(machine_id, &digest, |facts| {
-            facts.probe = Some(probe_record)
-        });
-        Ok(self.view(machine_id, context, &record))
+        // 摘要变化时不仅不能保存，也不能把旧端点的应答返回成当前结果。
+        if !self.apply_fact(machine_id, digest, |facts| facts.probe = Some(probe_record)) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "ssh_target_changed_during_probe",
+            )
+            .with_hint("连接配置在检测期间发生变化；请确认新的目标后重新检测")
+            .retryable(true));
+        }
+        Ok(outcome)
     }
 
     /// 记录或清除用户确认。地址、指纹匹配与登录分别确认：
@@ -1980,6 +2080,7 @@ mod tests {
         outcomes: Mutex<Vec<SshProbeOutcome>>,
         seen: Mutex<Vec<SshEndpoint>>,
         calls: AtomicUsize,
+        on_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FakeProbe {
@@ -1988,6 +2089,7 @@ mod tests {
                 outcomes: Mutex::new(outcomes),
                 seen: Mutex::new(Vec::new()),
                 calls: AtomicUsize::new(0),
+                on_probe: Mutex::new(None),
             }
         }
     }
@@ -1996,6 +2098,10 @@ mod tests {
         fn probe(&self, endpoint: &SshEndpoint, cancel: &CancelToken) -> SshProbeOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.seen.lock().unwrap().push(endpoint.clone());
+            let hook = self.on_probe.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             if cancel.is_cancelled() {
                 return SshProbeOutcome::Cancelled;
             }
@@ -2136,6 +2242,88 @@ mod tests {
             replace_host_key: false,
             persistence: SshServicePersistence::Persistent,
         }
+    }
+
+    /// 探测期间保存了其他端点时，旧结果不能作为新配置的验证应答返回。
+    #[test]
+    fn saved_probe_rejects_concurrent_target_change() {
+        let machine = MachineId::new_v4();
+        let context = nat_report_context(machine, LAUNCH, 2222);
+        let store = Arc::new(MemoryStore::default());
+        let probe = Arc::new(FakeProbe::with(vec![SshProbeOutcome::SshService {
+            banner: "SSH-2.0-test".into(),
+        }]));
+        let service = Arc::new(SshConnectionService::new(
+            store,
+            probe.clone(),
+            Arc::new(StepClock(Mutex::new(0))),
+        ));
+        service.save(machine, &context, &ready_draft()).unwrap();
+        let weak = Arc::downgrade(&service);
+        let context_for_hook = context.clone();
+        *probe.on_probe.lock().unwrap() = Some(Box::new(move || {
+            let mut changed = ready_draft();
+            changed.port = "2223".to_owned();
+            weak.upgrade()
+                .unwrap()
+                .save(machine, &context_for_hook, &changed)
+                .unwrap();
+        }));
+        let error = service
+            .probe_saved(machine, &context, &CancelToken::new())
+            .unwrap_err();
+        assert_eq!(error.message(), "ssh_target_changed_during_probe");
+        assert!(error.is_retryable());
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// MCP 只能复用来源确认的保存端点；所有探测均由内存替身记录，不访问网络。
+    #[test]
+    fn saved_probe_requires_confirmed_machine_address() {
+        let unchecked = Fixture::nat_without_report();
+        unchecked.save(&ready_draft()).unwrap();
+        assert_eq!(
+            unchecked
+                .service
+                .probe_saved(unchecked.machine, &unchecked.context, &CancelToken::new())
+                .unwrap()
+                .outcome,
+            SshSavedProbeOutcome::AddressUnverified
+        );
+        assert_eq!(unchecked.probe.calls.load(Ordering::SeqCst), 0);
+
+        let nat = Fixture::nat_with_report(2222);
+        nat.save(&ready_draft()).unwrap();
+        assert_eq!(
+            nat.service
+                .probe_saved(nat.machine, &nat.context, &CancelToken::new())
+                .unwrap()
+                .outcome,
+            SshSavedProbeOutcome::Probed(SshProbeOutcome::Refused)
+        );
+        assert_eq!(nat.probe.calls.load(Ordering::SeqCst), 1);
+
+        let bridge = Fixture::bridged();
+        let draft = guest_draft("192.0.2.1", "22");
+        bridge.save(&draft).unwrap();
+        assert_eq!(
+            bridge
+                .service
+                .probe_saved(bridge.machine, &bridge.context, &CancelToken::new())
+                .unwrap()
+                .outcome,
+            SshSavedProbeOutcome::AddressUnverified
+        );
+        bridge.confirm(&draft, SshConfirmation::Address).unwrap();
+        assert!(matches!(
+            bridge
+                .service
+                .probe_saved(bridge.machine, &bridge.context, &CancelToken::new())
+                .unwrap()
+                .outcome,
+            SshSavedProbeOutcome::Probed(_)
+        ));
+        assert_eq!(bridge.probe.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

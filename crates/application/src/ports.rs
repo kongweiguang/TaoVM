@@ -309,15 +309,40 @@ impl NetworkScope {
     }
 }
 
-/// What the engine needs to launch one session. The spec already includes
-/// pending changes; the runtime lock is passed by value so the adapter cannot
-/// silently consult a newer runtime.
+/// Explicit one-run input. The source paths and trusted digests are carried to
+/// the engine rather than saved as a machine preference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacosToolsInput {
+    pub archive: std::path::PathBuf,
+    pub archive_sha256: String,
+    pub installer: std::path::PathBuf,
+    pub installer_sha256: String,
+    /// Filled by the owning manager from its secure identity and port, not the caller.
+    #[serde(default)]
+    pub host_fingerprint: String,
+    #[serde(default)]
+    pub tools_port: u16,
+}
+
+/// Public, non-secret bootstrap facts from the manager that owns this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacosToolsEndpoint {
+    pub machine_id: String,
+    pub host_fingerprint: String,
+    pub tools_port: u16,
+}
+
+/// The spec already includes pending changes and the runtime lock is passed by
+/// value so the engine cannot silently consult a newer configuration. Optional
+/// media remains a transient input rather than a saved setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartRequest {
     pub machine_id: MachineId,
     pub generation: u64,
     pub spec: MachineSpec,
     pub runtime: RuntimeLock,
+    #[serde(default)]
+    pub macos_tools: Option<MacosToolsInput>,
 }
 
 /// Pause/resume/stop are generation-bound.

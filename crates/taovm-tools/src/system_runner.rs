@@ -28,7 +28,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
 
 use taovm_guest_exec::request::OutputStream;
-use taovm_guest_exec::{ExecPlan, GuestProcess, ProcessRunner, RunnerError};
+use taovm_guest_exec::{ExecMode, ExecPlan, GuestProcess, ProcessRunner, RunnerError};
 
 /// 每个读取线程单次搬运的字节数。
 ///
@@ -177,6 +177,7 @@ impl ProcessRunner for SystemRunner {
             });
         }
         let platform = ProgramPlatform::current();
+        validate_macos_remote_login_invocation(platform, plan)?;
         let trusted_dirs = platform.trusted_dirs();
         let program = resolve_trusted_program(&plan.program, &trusted_dirs)?;
         let mut command = Command::new(program);
@@ -230,6 +231,55 @@ impl ProcessRunner for SystemRunner {
             exit: None,
         }))
     }
+}
+
+/// macOS 的三个系统工具只用于封闭的远程登录操作，不能因为写入程序允许列表
+/// 就允许配对宿主拼接任意网络目标、launchctl 子命令或 systemsetup 参数。
+/// 单次模式与空环境/工作目录也防止借同一程序获得交互输入或额外上下文。
+fn validate_macos_remote_login_invocation(
+    platform: ProgramPlatform,
+    plan: &ExecPlan,
+) -> Result<(), RunnerError> {
+    if platform != ProgramPlatform::MacOs {
+        return Ok(());
+    }
+    let name = plan.program.rsplit(['/', '\\']).next().unwrap_or("");
+    let allowed: &[&[&str]] = match name {
+        "nc" => &[&["-v", "-w", "1", "127.0.0.1", "22"]],
+        "systemsetup" => &[
+            &["-getremotelogin"],
+            &["-setremotelogin", "on"],
+            &["-f", "-setremotelogin", "off"],
+        ],
+        "launchctl" => &[
+            &[
+                "bootstrap",
+                "system",
+                "/System/Library/LaunchDaemons/ssh.plist",
+            ],
+            &[
+                "bootout",
+                "system",
+                "/System/Library/LaunchDaemons/ssh.plist",
+            ],
+        ],
+        _ => return Ok(()),
+    };
+    if plan.mode != ExecMode::OneShot
+        || plan.cwd.is_some()
+        || !plan.env.is_empty()
+        || !allowed.iter().any(|args| {
+            plan.args
+                .iter()
+                .map(String::as_str)
+                .eq(args.iter().copied())
+        })
+    {
+        return Err(RunnerError::NotAllowed {
+            reason: "macOS remote login invocation is restricted",
+        });
+    }
+    Ok(())
 }
 
 /// 解析受信系统可执行文件：裸名只查 `trusted_dirs`，绝对路径必须位于其中。
@@ -799,6 +849,60 @@ mod tests {
             mode: ExecMode::OneShot,
             label: None,
         }
+    }
+
+    /// 固定命令允许正常的远程登录操作，拒绝任意地址、子命令、交互输入与环境。
+    #[test]
+    fn remote_login_macos_commands_are_constrained_before_spawn() {
+        for (program, args) in [
+            ("nc", vec!["-v", "-w", "1", "127.0.0.1", "22"]),
+            ("systemsetup", vec!["-getremotelogin"]),
+            ("systemsetup", vec!["-setremotelogin", "on"]),
+            ("systemsetup", vec!["-f", "-setremotelogin", "off"]),
+            (
+                "launchctl",
+                vec![
+                    "bootstrap",
+                    "system",
+                    "/System/Library/LaunchDaemons/ssh.plist",
+                ],
+            ),
+            (
+                "launchctl",
+                vec![
+                    "bootout",
+                    "system",
+                    "/System/Library/LaunchDaemons/ssh.plist",
+                ],
+            ),
+        ] {
+            let mut request = plan(program);
+            request.args = args.iter().map(|arg| (*arg).to_owned()).collect();
+            assert!(
+                validate_macos_remote_login_invocation(ProgramPlatform::MacOs, &request).is_ok()
+            );
+            request.args.push("unexpected".to_owned());
+            assert!(
+                validate_macos_remote_login_invocation(ProgramPlatform::MacOs, &request).is_err()
+            );
+            request.args.pop();
+            request.mode = ExecMode::Terminal;
+            assert!(
+                validate_macos_remote_login_invocation(ProgramPlatform::MacOs, &request).is_err()
+            );
+            request.mode = ExecMode::OneShot;
+            request.env.push("USER".to_owned());
+            assert!(
+                validate_macos_remote_login_invocation(ProgramPlatform::MacOs, &request).is_err()
+            );
+        }
+        let mut request = plan("nc");
+        request.args = ["-v", "-w", "1", "192.0.2.1", "22"]
+            .iter()
+            .map(|v| (*v).to_owned())
+            .collect();
+        assert!(validate_macos_remote_login_invocation(ProgramPlatform::MacOs, &request).is_err());
+        assert!(validate_macos_remote_login_invocation(ProgramPlatform::Linux, &request).is_ok());
     }
 
     /// 测试构建内执行器必须拒绝派生：`cargo test` 不能碰宿主上的真实程序。

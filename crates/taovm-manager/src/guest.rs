@@ -28,8 +28,8 @@ use taovm_application::{
     GuestFileUploadResult, GuestFileWaitResource, GuestFileWriteResult, GuestImageStatus,
     GuestPairedIdentity, GuestPairingCode, GuestPairingWindow, GuestRefreshRequest,
     GuestRevokeOutcome, GuestRunCredential, GuestRunCredentialState, GuestRunCredentials,
-    GuestTextStatus, MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError,
-    ServiceErrorCode, guest_drop_message,
+    GuestTextStatus, MachineRepository, REMOTE_LOGIN_REQUIRED_PROGRAMS, RemoteLoginCommand,
+    RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode, guest_drop_message,
 };
 use taovm_domain::{
     ClipboardPolicy as DomainClipboardPolicy, GuestFamily, LifecycleState, MachineId, Timestamp,
@@ -552,6 +552,18 @@ impl GuestChannelHost for ManagerGuestHost {
             .map_err(channel_error)
     }
 
+    /// Reuse the host adapter's locked reservation and persistent identity;
+    /// this step does not issue a run secret or a pairing code.
+    fn prepare_macos_bootstrap(
+        &self,
+        id: MachineId,
+        avoided_ports: &[u16],
+    ) -> Result<(String, u16), GuestChannelError> {
+        self.service
+            .prepare_macos_bootstrap(id.as_uuid(), avoided_ports)
+            .map_err(channel_error)
+    }
+
     /// 释放未接管的预绑定监听；已启动会话的通道不受影响。
     fn release_prepared_listener(&self, id: MachineId) -> Result<(), GuestChannelError> {
         self.service.release_prepared_listener(id.as_uuid());
@@ -737,6 +749,41 @@ impl GuestChannelHost for ManagerGuestHost {
     ) -> Result<GuestExecTerminal, GuestChannelError> {
         let request = guest_exec_request(request)?;
         self.validate_product_exec(id, &request)?;
+        self.service
+            .exec_submit(id.as_uuid(), request, owner)
+            .map(guest_exec_terminal)
+            .map_err(channel_error)
+    }
+
+    /// 提交 macOS 远程登录固定命令：只接受宿主内部构造的 [`RemoteLoginCommand`]，
+    /// 再次确认目标机器确实是 macOS 后才交给共享执行面。
+    ///
+    /// 这里刻意不复用通用 `guest_exec` 的产品允许列表：那套列表只允许只读诊断，
+    /// 不能因为内部结构化能力而放宽给 AI 任意调用。固定参数枚举 + 通道策略并集 +
+    /// Tools 端 `allowed_programs` 三道边界共同约束实际可执行的程序。
+    fn exec_fixed_submit(
+        &self,
+        id: MachineId,
+        command: RemoteLoginCommand,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        {
+            let machines = self.machines.as_ref().ok_or_else(|| {
+                channel_error(GuestHostError::exec_rejected("exec_invalid_state"))
+            })?;
+            let machine = machines
+                .load(id)
+                .map_err(|_| channel_error(GuestHostError::exec_rejected("exec_invalid_state")))?;
+            let Some(machine) = machine else {
+                return Err(channel_error(GuestHostError::exec_not_connected()));
+            };
+            if machine.spec().guest.family != GuestFamily::Macos {
+                return Err(channel_error(GuestHostError::exec_rejected(
+                    "exec_invalid_request",
+                )));
+            }
+        }
+        let request = guest_exec_request(command.request())?;
         self.service
             .exec_submit(id.as_uuid(), request, owner)
             .map(guest_exec_terminal)
@@ -1449,8 +1496,8 @@ pub(crate) fn product_exec_policy(family: GuestFamily) -> ExecPolicy {
 ///
 /// 为什么需要并集：`GuestChannelService` 的通道设置在进程级共享，无法在创建时
 /// 知道每台机器的来宾家族；`ManagerGuestHost::validate_product_exec` 会在提交时
-/// 按机器家族再次校验。这里只合并各家族已有的只读诊断裸名，不加入 shell、提权
-/// 或其它程序，也不改变限额。
+/// 按机器家族再次校验。这里只合并各家族已有的只读诊断裸名和固定远程登录
+/// 结构化操作使用的程序名，不加入 shell、提权或任意参数入口，也不改变限额。
 pub(crate) fn product_exec_channel_policy() -> ExecPolicy {
     let mut programs: Vec<&'static str> = Vec::new();
     for family in [GuestFamily::Linux, GuestFamily::Macos, GuestFamily::Windows] {
@@ -1458,6 +1505,11 @@ pub(crate) fn product_exec_channel_policy() -> ExecPolicy {
             if !programs.iter().any(|existing| existing == program) {
                 programs.push(*program);
             }
+        }
+    }
+    for program in REMOTE_LOGIN_REQUIRED_PROGRAMS {
+        if !programs.contains(&program) {
+            programs.push(program);
         }
     }
     ExecPolicy::restricted(&programs)

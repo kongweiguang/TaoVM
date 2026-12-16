@@ -29,6 +29,7 @@ use crate::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use taovm_application::{
@@ -36,7 +37,8 @@ use taovm_application::{
     GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
     GuestFileStatus, GuestImageStatus, GuestTextStatus, MAX_CONCURRENT_SNAPSHOT_TASKS,
     MAX_SNAPSHOTS_PER_MACHINE, METRICS_BACKGROUND_INTERVAL_MS, METRICS_FOREGROUND_INTERVAL_MS,
-    MachineList, MachineMetrics, MetricsReading, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode,
+    MachineList, MachineMetrics, MetricsReading, RemoteLoginAdmission, RemoteLoginPersistence,
+    RemoteLoginView, SNAPSHOT_LABEL_MAX_CHARS, ServiceError, ServiceErrorCode,
     SnapshotCloneRequest, SnapshotCreateRequest, SnapshotEntry, SnapshotOrigin, SnapshotRunOutcome,
     SnapshotTaskStatus, WorkbenchBackend,
     app_control::{self, AppControlOutcome, AppWindowRecord, AppWindowRequestView},
@@ -774,6 +776,10 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
         ControlOp::FileUpload => file_upload(ctx, args),
         ControlOp::FileDownload => file_read(ctx, args, true),
         ControlOp::FileMove => file_move(ctx, args),
+        ControlOp::RemoteLoginStatus => remote_login_status(ctx, args),
+        ControlOp::RemoteLoginEnable => remote_login_change(ctx, args, true),
+        ControlOp::RemoteLoginVerify => remote_login_verify(ctx, args),
+        ControlOp::RemoteLoginDisable => remote_login_change(ctx, args, false),
     }
 }
 
@@ -1097,6 +1103,149 @@ fn file_move(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> 
         "to": moved.to,
         "overwritten": moved.overwritten,
     }))
+}
+
+/// 固定命令逐条经过活策略闸门；来宾执行等待不持有全局锁。
+struct RemoteLoginControlAdmission<'a> {
+    context: &'a DispatchContext,
+    refusal: RefCell<Option<ControlError>>,
+}
+
+impl RemoteLoginAdmission for RemoteLoginControlAdmission<'_> {
+    /// 每条命令，包括只读探测，都要与禁用、撤销和接管的停止扫描线性化。
+    fn submit(
+        &self,
+        action: &mut dyn FnMut() -> Result<GuestExecTerminal, ServiceError>,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        let mut submitted = None;
+        let result = self.context.admit_exec_write(ControlOp::GuestExec, || {
+            submitted = Some(action());
+            Ok(())
+        });
+        match result {
+            Ok(()) => submitted.unwrap_or_else(|| {
+                Err(ServiceError::new(
+                    ServiceErrorCode::Internal,
+                    "固定命令未提交",
+                ))
+            }),
+            Err(error) => {
+                self.refusal.replace(Some(error));
+                Err(ServiceError::new(
+                    ServiceErrorCode::InvalidState,
+                    "控制策略拒绝固定命令",
+                ))
+            }
+        }
+    }
+}
+
+/// 保留控制层原始拒绝码，同时让应用层只依赖提交准入接口而不依赖控制协议。
+fn with_remote_login_admission(
+    ctx: &DispatchContext,
+    action: impl FnOnce(&dyn RemoteLoginAdmission) -> Result<RemoteLoginView, ServiceError>,
+) -> Result<RemoteLoginView, ControlError> {
+    let admission = RemoteLoginControlAdmission {
+        context: ctx,
+        refusal: RefCell::new(None),
+    };
+    let result = action(&admission);
+    finish_remote_login_admission(result, admission.refusal.into_inner())
+}
+
+/// 已提交修改的未知结果优先于后续拒绝；尚未提交时保留原始授权错误。
+fn finish_remote_login_admission(
+    result: Result<RemoteLoginView, ServiceError>,
+    refusal: Option<ControlError>,
+) -> Result<RemoteLoginView, ControlError> {
+    if let Some(error) = refusal {
+        // 已提交修改后再次准入失败时，必须保留“可能已生效”，不能覆盖为
+        // 看似从未受理的普通撤销错误；未提交时继续返回原始控制错误。
+        if let Ok(mut view) = result
+            && view.outcome == "outcome_unknown"
+        {
+            view.detail = Some(format!("{}：修改已提交，最终结果未知", error.code()));
+            return Ok(view);
+        }
+        return Err(error);
+    }
+    result.map_err(ControlError::from)
+}
+
+/// 远程登录状态查询：只读调用后端，结果保留独立的 `service_running` 与
+/// `ssh_connected` 字段；状态查询本身不声称宿主已连接 SSH。
+fn remote_login_status(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> {
+    let request: args::VmRefArgs = args::decode(args)?;
+    let id = parse_machine_id(&request.vm_id)?;
+    let view = with_remote_login_admission(ctx, |admission| {
+        ctx.backend
+            .remote_login_status(id, &ctx.caller.client_id, &ctx.cancel, admission)
+    })?;
+    remote_login_json(id, &view)
+}
+
+/// 远程登录开启/关闭：写操作经策略闸门校验入口、配对授权与用户接管；
+/// 缺系统授权时返回结构化 needs_authorization 与最小操作，不伪造成功。
+fn remote_login_change(
+    ctx: &DispatchContext,
+    args: Value,
+    enable: bool,
+) -> Result<Value, ControlError> {
+    let request: args::RemoteLoginArgs = args::decode(args)?;
+    let id = parse_machine_id(&request.vm_id)?;
+    let persistence = match request.persistence.as_deref() {
+        Some(raw) => RemoteLoginPersistence::parse(raw).ok_or_else(|| {
+            ControlError::invalid(format!("未知的 persistence `{raw}`")).with_hint(
+                "persistence 只能是 persistent（默认，重启后仍生效）或 temporary（仅本次启动）",
+            )
+        })?,
+        None => RemoteLoginPersistence::Persistent,
+    };
+    let view = with_remote_login_admission(ctx, |admission| {
+        if enable {
+            ctx.backend.remote_login_enable(
+                id,
+                persistence,
+                &ctx.caller.client_id,
+                &ctx.cancel,
+                admission,
+            )
+        } else {
+            ctx.backend.remote_login_disable(
+                id,
+                persistence,
+                &ctx.caller.client_id,
+                &ctx.cancel,
+                admission,
+            )
+        }
+    })?;
+    remote_login_json(id, &view)
+}
+
+/// 远程登录连接验证：只读，只使用后端保存且来源确认的目标虚拟机端点；
+/// 不接受调用方 host/port 参数，也不把端口应答说成 SSH 成功。
+fn remote_login_verify(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> {
+    let request: args::VmRefArgs = args::decode(args)?;
+    let id = parse_machine_id(&request.vm_id)?;
+    let view = with_remote_login_admission(ctx, |admission| {
+        ctx.backend
+            .remote_login_verify(id, &ctx.caller.client_id, &ctx.cancel, admission)
+    })?;
+    remote_login_json(id, &view)
+}
+
+/// 序列化远程登录统一应答并附上目标机器标识；字段语义由应用层 DTO 保持。
+fn remote_login_json(
+    id: MachineId,
+    view: &taovm_application::RemoteLoginView,
+) -> Result<Value, ControlError> {
+    let mut value = serde_json::to_value(view)
+        .map_err(|error| ControlError::new(codes::INTERNAL, error.to_string()))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("vm_id".to_owned(), json!(id.canonical()));
+    }
+    Ok(value)
 }
 
 /// `guest_exec` 默认等待执行结果的上限（毫秒）。
@@ -3057,6 +3206,7 @@ struct DiscoveryFacts {
     engine_available: bool,
     exec_connected: bool,
     exec_writable: bool,
+    macos_exec_writable: bool,
     file_connected: bool,
 }
 
@@ -3093,6 +3243,12 @@ fn discovery_facts(ctx: &DispatchContext) -> DiscoveryFacts {
                 facts.exec_connected = true;
                 if !status.exec.taken_over {
                     facts.exec_writable = true;
+                    if machine.spec().guest.family == GuestFamily::Macos
+                        && (running || paused)
+                        && verified
+                    {
+                        facts.macos_exec_writable = true;
+                    }
                 }
             }
             if status.files.enabled && status.files.connected {
@@ -3104,6 +3260,7 @@ fn discovery_facts(ctx: &DispatchContext) -> DiscoveryFacts {
             && facts.has_verified_active
             && facts.exec_connected
             && facts.exec_writable
+            && facts.macos_exec_writable
             && facts.file_connected
         {
             break;
@@ -3139,6 +3296,12 @@ fn op_available_now(op: ControlOp, paused: bool, facts: &DiscoveryFacts) -> bool
         ControlOp::FileWrite | ControlOp::FileUpload | ControlOp::FileMove => {
             !paused && facts.file_connected
         }
+        // 协商 guest_exec 不证明 Tools 允许全部固定程序。缺少程序级证据时，
+        // 发现保持不可确认；客户端仍可调用具体操作取得明确的缺失原因。
+        ControlOp::RemoteLoginStatus
+        | ControlOp::RemoteLoginEnable
+        | ControlOp::RemoteLoginVerify
+        | ControlOp::RemoteLoginDisable => false,
         // 电源与重启：必须有真实机器与会话证明，不能只看入口开关。
         ControlOp::VmStart => !paused && facts.engine_available && facts.has_machine,
         ControlOp::VmStop => !paused && facts.has_verified_active,
@@ -3200,13 +3363,28 @@ fn capability_json(ctx: &DispatchContext) -> Value {
             .map(|op| {
                 let gate_available = enabled && (!paused || op.allowed_while_paused());
                 let available_now = gate_available && op_available_now(*op, paused, &facts);
-                json!({
+                let mut value = json!({
                     "op": op.wire(),
                     "summary": op.summary(),
                     "read_only": op.is_read_only(),
                     "needs_user_confirmation": op.needs_user_confirmation(),
                     "available_now": available_now,
-                })
+                });
+                if matches!(
+                    op,
+                    ControlOp::RemoteLoginStatus
+                        | ControlOp::RemoteLoginEnable
+                        | ControlOp::RemoteLoginVerify
+                        | ControlOp::RemoteLoginDisable
+                ) {
+                    value["reason_code"] =
+                        json!(if !enabled || paused || !facts.macos_exec_writable {
+                            "guest_exec_not_ready"
+                        } else {
+                            "remote_login_programs_unverified"
+                        });
+                }
+                value
             })
             .collect(),
     )
@@ -3478,6 +3656,59 @@ fn app_control_now_millis() -> u64 {
 mod tests {
     use super::*;
     use taovm_application::{AppWindowRecordStatus, AppWindowRequestKind};
+
+    /// 撤销发生在已提交修改之后时，不让外层错误映射丢失在途结果不确定性。
+    #[test]
+    fn remote_login_revocation_preserves_submitted_unknown_outcome() {
+        let caps = taovm_application::RemoteLoginCapabilities::from_family(
+            GuestFamily::Macos,
+            true,
+            false,
+        );
+        let view = RemoteLoginView::outcome_unknown(caps.clone(), "test");
+        let refusal = ControlError::new(codes::AUTHORIZATION_REVOKED, "revoked");
+        let result = finish_remote_login_admission(Ok(view), Some(refusal.clone())).unwrap();
+        assert!(result.accepted);
+        assert_eq!(result.changed, None);
+        assert_eq!(result.outcome, "outcome_unknown");
+        assert!(
+            result
+                .detail
+                .unwrap()
+                .contains(codes::AUTHORIZATION_REVOKED)
+        );
+        let unsubmitted = RemoteLoginView::capability_missing(caps);
+        assert_eq!(
+            finish_remote_login_admission(Ok(unsubmitted), Some(refusal))
+                .unwrap_err()
+                .code(),
+            codes::AUTHORIZATION_REVOKED
+        );
+    }
+
+    /// 能力发现不能把其他来宾的连接或用户接管期间的执行面标为 macOS 可用。
+    #[test]
+    fn remote_login_discovery_requires_writable_macos_session() {
+        let mut facts = DiscoveryFacts {
+            has_machine: true,
+            exec_connected: true,
+            exec_writable: true,
+            ..DiscoveryFacts::default()
+        };
+        for op in [
+            ControlOp::RemoteLoginStatus,
+            ControlOp::RemoteLoginEnable,
+            ControlOp::RemoteLoginVerify,
+            ControlOp::RemoteLoginDisable,
+        ] {
+            assert!(!op_available_now(op, false, &facts));
+            facts.macos_exec_writable = true;
+            assert!(!op_available_now(op, true, &facts));
+            // 连接只证明执行面存在，不能证明固定程序在 Tools 端获准。
+            assert!(!op_available_now(op, false, &facts));
+            facts.macos_exec_writable = false;
+        }
+    }
 
     /// 展示记录只能匹配同一台机器、同一引擎代次与同一助手会话；旧代次的终态
     /// 不能贴到复用窗口键的新窗口上。

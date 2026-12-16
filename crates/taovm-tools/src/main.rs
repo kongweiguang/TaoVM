@@ -548,10 +548,10 @@ impl fmt::Debug for CommandConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub(crate) struct AgentConfig {
-    /// 单次断线内最多尝试建立会话的次数（含首次）；达到上限就带着稳定原因退出。
+    /// 连续故障的快速重试次数；达到上限转入低频等待，不删除凭据。
     #[serde(default = "default_agent_attempts")]
     max_attempts: u32,
-    /// 首次失败后的总重试窗口毫秒；两个上界谁先到就停。
+    /// 首次失败后的快速重试窗口毫秒；两个上界谁先到就转入慢等待。
     ///
     /// 仅靠次数无法覆盖“握手超时 5 秒”的网络黑洞：12 次可能在窗口内
     /// 只跑了几次；反过来，纯时间窗口又会在瞬时故障上刷太多次。
@@ -591,8 +591,7 @@ fn default_agent_attempts() -> u32 {
     12
 }
 
-/// 默认重试窗口 30 秒：足够熬过一次通道重启或端口重新绑定，又不会让
-/// 后台进程在无人监督时无限重连。
+/// 默认快速重试窗口 30 秒；耗尽后转为低频等待，避免忙轮询。
 fn default_agent_retry_window_ms() -> u64 {
     30_000
 }

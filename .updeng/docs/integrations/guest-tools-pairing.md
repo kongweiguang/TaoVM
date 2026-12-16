@@ -609,6 +609,7 @@ GuestRunCredentials::issue_for_pairing(machine)          // 用户配对或确�
 | 平台无安全存储 | 配对前失败（工具事件码 `secure_store_unavailable`，退出码 2） | `secure_store_unavailable` | 使用受支持平台/启用来宾 keyring；不提供明文回退 |
 | Linux keyring 重启后消失 | 图标缺失，需终端重新输入一次性配对码 | 读取不到槽位即按缺失处理 | 同一次开机内完成配对与使用；不承诺跨重启持久化 |
 | 后台入口重试预算耗尽 | 已改为慢等待（`agent_waiting_for_host`），不再以 `agent_retry_exhausted` 永久退出 | — | 参数错时保留旧行为：确认通道与地址后重启代理；凭据已保留 |
+| 反复会话中断或宿主暂时关闭 | 快速预算耗尽后低频等待，健康会话后重置连续预算 | 重新监听后仍验证原配对与代次 | 撤销、拒绝续接与新会话取代仍是终局，不自动恢复授权 |
 | 后台入口缺少文本面/方向关闭/含一次性计划 | `invalid_config`（`agent_*_required`） | — | 补齐 `transfer.text_sync` 与方向；`plan` 只用于交互式验收 |
 | 没有控制终端（LaunchAgent） | `--agent` 不读配对码；无凭据时 `agent_pairing_required` | — | 在终端完成配对 |
 | 命令行携带参数 | `arguments_not_accepted` | — | 只从 stdin 读配置 |

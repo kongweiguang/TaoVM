@@ -52,12 +52,6 @@ use crate::{
 /// 与"进程已经卡死"无法区分。5 秒足够覆盖本地端口重新绑定。
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-/// 单次进程生命周期内允许的最大重连次数。
-///
-/// 重试预算是"连续无法建立可用会话"的预算，会在会话真正跑起来后归零；
-/// 这个绝对上限是防御"宿主反复接受又立刻断开"的病态循环，避免进程永远不退出。
-const MAX_LIFETIME_RECONNECTS: u32 = 32;
-
 /// 后台代理的结束结果：总是带稳定码、用户可执行动作与退出码。
 ///
 /// 单独建模而不复用 `ToolError`：`pairing_required` 并不是错误（用户本来
@@ -332,7 +326,7 @@ impl AgentPlane {
 
 /// 一次会话的结束方式；决定是重试、要求重新配对，还是正常退出。
 enum SessionEnd {
-    /// 宿主正在退出或被新会话取代：正常结束，不再重连。
+    /// 会话被取代或达到显式验收上限：正常结束，不再争抢重连。
     HostGone { reason: &'static str },
     /// 明确需要用户重新配对（撤销、换代、身份不符、旧快照）。
     PairingRequired {
@@ -678,7 +672,6 @@ fn run_loop(
     mut initial_reason: Option<&'static str>,
 ) -> Result<AgentStop, ToolError> {
     let mut attempts = 0u32;
-    let mut reconnects = 0u32;
     let mut window_start: Option<Instant> = None;
     let window = Duration::from_millis(config.retry_window_ms);
     let mut approval_request: Option<Uuid> = None;
@@ -707,9 +700,7 @@ fn run_loop(
             Ok(session) => {
                 refresh_pending = false;
                 approval_request = None;
-                slow_waiting = false;
-                attempts = 0;
-                window_start = None;
+                // 仅建立连接不代表会话健康；立即断开不能重置连续故障预算。
                 emit(session_opened_event(&session));
                 session
             }
@@ -873,33 +864,20 @@ fn run_loop(
                 return Ok(cancelled());
             }
             SessionEnd::Interrupted { healthy } => {
-                reconnects = reconnects.saturating_add(1);
-                attempts = if healthy {
-                    window_start = None;
-                    0
-                } else {
-                    attempts.saturating_add(1)
-                };
-                begin_window(&mut window_start);
-                if reconnects >= MAX_LIFETIME_RECONNECTS {
-                    return Ok(AgentStop::stopped(
-                        "agent_reconnect_limit",
-                        format!("本次运行已重连 {reconnects} 次，停止以避免无界重连"),
-                        "检查来宾网络与宿主通道后重启后台代理",
-                        5,
-                    ));
+                let delay =
+                    interruption_delay(&mut attempts, &mut window_start, window, config, healthy);
+                if healthy {
+                    slow_waiting = false;
                 }
                 if retry_exhausted(attempts, window_start, window, config) {
-                    return Ok(AgentStop::stopped(
-                        "agent_retry_exhausted",
-                        format!(
-                            "连续 {} 次会话中断（重试窗口 {} 秒），停止重试",
-                            attempts,
-                            config.retry_window_ms / 1000
-                        ),
-                        "确认虚拟机与宿主可达后重启后台代理；凭据已保留，不会因断线被删除",
-                        5,
-                    ));
+                    if !slow_waiting {
+                        slow_waiting = true;
+                        emit(
+                            serde_json::json!({ "event": "agent_waiting_for_host", "retry_ms": config.slow_retry_ms, "code": "session_interrupted" }),
+                        );
+                    }
+                    thread::sleep(delay);
+                    continue;
                 }
                 emit(serde_json::json!({
                     "event": "agent_retrying",
@@ -908,9 +886,31 @@ fn run_loop(
                     "retry_window_ms": config.retry_window_ms,
                     "code": "session_interrupted",
                 }));
-                thread::sleep(backoff(config.backoff_ms, attempts.max(1)));
+                thread::sleep(delay);
             }
         }
+    }
+}
+
+/// 健康会话后的中断重置连续预算；反复秒断则进入有界频率的慢等待。
+fn interruption_delay(
+    attempts: &mut u32,
+    window_start: &mut Option<Instant>,
+    window: Duration,
+    config: &AgentConfig,
+    healthy: bool,
+) -> Duration {
+    if healthy {
+        *attempts = 0;
+        *window_start = None;
+    } else {
+        *attempts = attempts.saturating_add(1);
+    }
+    begin_window(window_start);
+    if retry_exhausted(*attempts, *window_start, window, config) {
+        Duration::from_millis(config.slow_retry_ms)
+    } else {
+        backoff(config.backoff_ms, (*attempts).max(1))
     }
 }
 
@@ -1461,10 +1461,8 @@ fn session_end_from_protocol(error: &ProtocolError, healthy: bool) -> SessionEnd
         action,
     };
     match error {
-        // 宿主主动退出或新会话接管：正常结束，继续重连只会互相踢下线。
-        ProtocolError::Closed(CloseReason::ServerShutdown) => SessionEnd::HostGone {
-            reason: "server_shutdown",
-        },
+        // 宿主暂时关闭可低频等待；新会话取代则必须停止，避免互相踢下线。
+        ProtocolError::Closed(CloseReason::ServerShutdown) => SessionEnd::Interrupted { healthy },
         ProtocolError::Closed(CloseReason::Superseded) => SessionEnd::HostGone {
             reason: "superseded",
         },
@@ -1562,7 +1560,6 @@ fn session_opened_event(session: &GuestSession) -> serde_json::Value {
 /// 宿主离开的用户说明。
 fn host_gone_message(reason: &'static str) -> String {
     match reason {
-        "server_shutdown" => "宿主正在退出（虚拟机可能已关机或暂停），后台代理正常结束".to_owned(),
         "superseded" => "同一台来宾已建立更新的会话，后台代理让出通道".to_owned(),
         "tick_limit" => "已达到本次验收的轮询上限，后台代理正常结束".to_owned(),
         _ => "会话已由对端正常结束".to_owned(),
@@ -1957,6 +1954,43 @@ mod tests {
         assert!(retry_exhausted(1, Some(past), window, &config));
         // 尚未开始计时（首次失败前）不按窗口判定。
         assert!(!retry_exhausted(1, None, window, &config));
+    }
+
+    /// 多次健康断线不触发生命期退出；连续秒断转为慢等待，撤销和接管分类不变。
+    #[test]
+    fn remote_login_agent_interruption_keeps_bounded_recovery() {
+        let config = AgentConfig::default();
+        let window = Duration::from_millis(config.retry_window_ms);
+        let mut attempts = 0;
+        let mut start = None;
+        for _ in 0..40 {
+            let delay = interruption_delay(&mut attempts, &mut start, window, &config, true);
+            assert_eq!(attempts, 0);
+            assert!(delay <= MAX_BACKOFF);
+        }
+        for _ in 0..(config.max_attempts + 3) {
+            let _ = interruption_delay(&mut attempts, &mut start, window, &config, false);
+        }
+        assert_eq!(
+            interruption_delay(&mut attempts, &mut start, window, &config, false),
+            Duration::from_millis(config.slow_retry_ms)
+        );
+        assert!(matches!(
+            session_end_from_protocol(&ProtocolError::Closed(CloseReason::ServerShutdown), false),
+            SessionEnd::Interrupted { .. }
+        ));
+        assert!(matches!(
+            session_end_from_protocol(&ProtocolError::Closed(CloseReason::Superseded), false),
+            SessionEnd::HostGone { .. }
+        ));
+        assert!(matches!(
+            session_end_from_protocol(&ProtocolError::Closed(CloseReason::Revoked), false),
+            SessionEnd::PairingRequired { .. }
+        ));
+        assert!(matches!(
+            session_end_from_protocol(&ProtocolError::Denied(DenialReason::RefreshRejected), false),
+            SessionEnd::ApprovalRejected
+        ));
     }
 
     /// 心跳超时与超时属于可重试中断；协议违规属于不可重试终止。

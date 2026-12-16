@@ -88,6 +88,10 @@ pub trait MachineDriver: Send {
         spec: &LaunchSpec,
         cancel: &InstallCancelToken,
     ) -> Result<DriverSpawn>;
+    /// 启动错误本身不能证明子进程不存在；未知实现默认保守保留启动许可和介质。
+    fn spawn_may_have_started(&self) -> bool {
+        true
+    }
     /// 生产驱动保留启动时间以防 PID 复用；合成驱动可覆盖此入口，避免测试
     /// 查询宿主真实进程。缺失时间仍按现有身份不可证明规则处理。
     fn process_start_time(&self, pid: u32) -> Option<u64> {
@@ -214,6 +218,7 @@ pub(crate) struct RealMachineDriver {
     expected_engine_sha256: String,
     expected_firmware_code_sha256: String,
     trusted_manifest: taovm_stambha::manifest::Manifest,
+    spawn_started: bool,
     child: Option<SupervisedChild>,
     qmp: Option<QmpConsoleChannel>,
     events: Vec<QmpEventInfo>,
@@ -258,6 +263,7 @@ impl RealMachineDriver {
             expected_engine_sha256,
             expected_firmware_code_sha256,
             trusted_manifest,
+            spawn_started: false,
             child: None,
             qmp: None,
             events: Vec::new(),
@@ -292,6 +298,7 @@ impl RealMachineDriver {
 
 impl MachineDriver for RealMachineDriver {
     /// 启动前保持运行时与固件校验，并仅按已验证的阶段策略选择 GPU 环境。
+    /// 子进程创建后只有确认回收才允许清理单次 Tools 介质。
     fn spawn(
         &mut self,
         plan: &FinalBootPlan,
@@ -305,6 +312,7 @@ impl MachineDriver for RealMachineDriver {
                 "stop and reconcile the existing process before spawning another",
             ));
         }
+        self.spawn_started = false;
         if plan.phase() != spec.phase {
             return Err(blocked(
                 ErrorCode::InvalidInput,
@@ -430,9 +438,12 @@ impl MachineDriver for RealMachineDriver {
             plan.uses_hosted_reims(),
         )?;
         let mut child = SupervisedChild::spawn(&command)?;
+        self.spawn_started = true;
         let pid = child.pid();
         let (Some(stdout), Some(stdin)) = (child.take_stdout(), child.take_stdin()) else {
-            let _ = child.terminate();
+            if child.terminate().is_ok() {
+                self.spawn_started = false;
+            }
             return Err(blocked(
                 ErrorCode::ProcessFailed,
                 "QEMU stdio pipes are not available",
@@ -455,6 +466,12 @@ impl MachineDriver for RealMachineDriver {
             args_sha256: plan.args_sha256().to_owned(),
             qmp_socket: self.qmp_socket.clone(),
         })
+    }
+
+    /// The bit changes only after the OS returned a child handle; a failed
+    /// post-spawn cleanup remains uncertain unless the child was reaped.
+    fn spawn_may_have_started(&self) -> bool {
+        self.spawn_started
     }
 
     fn handshake(&mut self, _cancel: &InstallCancelToken) -> Result<()> {

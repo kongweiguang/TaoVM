@@ -366,6 +366,8 @@ fn tool_catalog() -> Vec<Tool> {
                     | ControlOp::FileList
                     | ControlOp::FileRead
                     | ControlOp::FileDownload
+                    | ControlOp::RemoteLoginStatus
+                    | ControlOp::RemoteLoginVerify
             ))
             .open_world(false);
         let tool = Tool::new(op.wire(), tool_description(op), tool_schema(op))
@@ -565,7 +567,16 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
         ControlOp::NetworkGet
         | ControlOp::ToolsStatus
         | ControlOp::VmLogs
-        | ControlOp::VmDiagnose => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
+        | ControlOp::VmDiagnose
+        | ControlOp::RemoteLoginStatus
+        | ControlOp::RemoteLoginVerify => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
+        ControlOp::RemoteLoginEnable | ControlOp::RemoteLoginDisable => object(
+            json!({
+                "vm_id": vm_id,
+                "persistence": {"type": "string", "enum": ["persistent", "temporary"]},
+            }),
+            json!(["vm_id"]),
+        ),
         ControlOp::VmCreate => object(
             json!({
                 "name": {"type": "string", "description": "名称，1 至 64 个字符，重名会被拒绝"},
@@ -1135,7 +1146,14 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
         ControlOp::NetworkGet
         | ControlOp::ToolsStatus
         | ControlOp::VmLogs
-        | ControlOp::VmDiagnose => args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ()),
+        | ControlOp::VmDiagnose
+        | ControlOp::RemoteLoginStatus
+        | ControlOp::RemoteLoginVerify => {
+            args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::RemoteLoginEnable | ControlOp::RemoteLoginDisable => {
+            args::decode::<args::RemoteLoginArgs>(arguments.clone()).map(|_| ())
+        }
         ControlOp::VmCreate => args::decode::<args::CreateVmArgs>(arguments.clone()).map(|_| ()),
         ControlOp::VmUpdate => args::decode::<args::UpdateVmArgs>(arguments.clone()).map(|_| ()),
         ControlOp::VmStart => args::decode::<args::StartVmArgs>(arguments.clone()).map(|_| ()),
@@ -1373,6 +1391,32 @@ mod tests {
             .is_err(),
             "share changes are not expressible"
         );
+    }
+
+    /// 远程登录入口不接受调用方地址、命令或密码，且开启和关闭才是写操作。
+    #[test]
+    fn remote_login_schema_rejects_custom_targets_and_commands() {
+        for op in [
+            ControlOp::RemoteLoginStatus,
+            ControlOp::RemoteLoginVerify,
+            ControlOp::RemoteLoginEnable,
+            ControlOp::RemoteLoginDisable,
+        ] {
+            assert!(validate_arguments(op, &json!({"vm_id": "x"})).is_ok());
+            for field in ["host", "port", "command", "password"] {
+                let mut args = json!({"vm_id": "x"});
+                args[field] = json!("unexpected");
+                assert!(
+                    validate_arguments(op, &args).is_err(),
+                    "{} {field}",
+                    op.wire()
+                );
+            }
+        }
+        assert!(ControlOp::RemoteLoginStatus.is_read_only());
+        assert!(ControlOp::RemoteLoginVerify.is_read_only());
+        assert!(!ControlOp::RemoteLoginEnable.is_read_only());
+        assert!(!ControlOp::RemoteLoginDisable.is_read_only());
     }
 
     /// Tool results carry the same envelope in text and structured content, and a

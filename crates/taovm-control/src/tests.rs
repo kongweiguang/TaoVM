@@ -75,12 +75,13 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    // 54 = P15b 的 16 项 + P16b 的 11 项屏幕/输入（含 screen_region）+ P21 的 4 项快照/克隆
+    // 58 = P15b 的 16 项 + P16b 的 11 项屏幕/输入（含 screen_region）+ P21 的 4 项快照/克隆
     // + P19d 的 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端 + 6 项来宾文件
-    // + P15/P16 补全：vm_restart、runtime_list、network_get、tools_status、vm_logs、vm_diagnose。
+    // + P15/P16 补全：vm_restart、runtime_list、network_get、tools_status、vm_logs、vm_diagnose
+    // + §5.6 远程登录结构化操作 4 项。
     // 清单长度是刻意断言的：新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能
     // 让“顺手多暴露一个”静默通过。
-    assert_eq!(ControlOp::ALL.len(), 54);
+    assert_eq!(ControlOp::ALL.len(), 58);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -135,6 +136,10 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "tools_status",
         "vm_logs",
         "vm_diagnose",
+        "remote_login_status",
+        "remote_login_enable",
+        "remote_login_verify",
+        "remote_login_disable",
     ] {
         assert!(
             ControlOp::parse(exposed).is_some(),
@@ -247,6 +252,9 @@ fn read_only_set_matches_the_takeover_rule() {
                         | ControlOp::FileList
                         | ControlOp::FileRead
                         | ControlOp::FileDownload
+                        // §5.6：远程登录状态查询与目标 VM 连接验证只读。
+                        | ControlOp::RemoteLoginStatus
+                        | ControlOp::RemoteLoginVerify
                 ),
                 "{op:?} unexpectedly read-only"
             );
@@ -256,10 +264,10 @@ fn read_only_set_matches_the_takeover_rule() {
             assert!(!op.is_read_only(), "{op:?} 不能是只读操作");
         }
     }
-    // 25 = P15b 的 9 项 + P16b 的 3 项屏幕观察（状态/整帧/局部）+ P21c 的快照列举 +
+    // 27 = P15b 的 9 项 + P16b 的 3 项屏幕观察（状态/整帧/局部）+ P21c 的快照列举 +
     // P19d 的应用目录与窗口列表 + P11 的资源查询 + P16 的终端只读 + 3 项文件只读
-    // + P15/P16 的 5 项只读诊断。
-    assert_eq!(read_only, 25);
+    // + P15/P16 的 5 项只读诊断 + §5.6 的远程登录状态与验证 2 项。
+    assert_eq!(read_only, 27);
     // 接管期间允许的写类操作只有两类“减少控制面自己造成的影响”的动作：交回写入权与
     // 停止自己受理的快照；不能让接管把释放/停止路径也锁死。
     for op in ControlOp::ALL {

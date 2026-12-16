@@ -1408,11 +1408,11 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    // 54 = P15b 的 16 项 + P16b 的 11 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
+    // 58 = P15b 的 16 项 + P16b 的 11 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
     // 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端 + 6 项来宾文件
-    // + P15/P16 的 vm_restart 与 5 项只读诊断。
+    // + P15/P16 的 vm_restart 与 5 项只读诊断 + 4 项远程登录操作。
     // 这个数字是外部客户端实际看到的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
-    assert_eq!(names.len(), 54, "{names:?}");
+    assert_eq!(names.len(), 58, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1476,6 +1476,10 @@ fn external_cli_and_mcp_flow() {
         "file_upload",
         "file_download",
         "file_move",
+        "remote_login_status",
+        "remote_login_enable",
+        "remote_login_verify",
+        "remote_login_disable",
     ] {
         assert!(
             names.contains(&expected),
@@ -1755,7 +1759,7 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .filter_map(|entry| entry["op"].as_str())
         .collect();
-    assert_eq!(ops.len(), 54, "{ops:?}");
+    assert_eq!(ops.len(), 58, "{ops:?}");
     assert!(
         matrix_json["data"]["withheld"]
             .as_array()
@@ -2108,6 +2112,7 @@ fn external_cli_and_mcp_flow() {
 /// The text block and `structuredContent` carry the same envelope; parsing the
 /// text keeps this harness independent of the rmcp field spelling while still
 /// asserting the exact JSON an AI client reads.
+#[cfg(debug_assertions)]
 fn mcp_envelope(answer: &Value) -> Value {
     let text = answer["result"]["content"][0]["text"]
         .as_str()
@@ -2123,8 +2128,9 @@ fn mcp_envelope(answer: &Value) -> Value {
 /// Why a separate host function: the production manager reports the app channel
 /// as unavailable (no macOS helper). P19d's cross-process half — a real MCP stdio
 /// process calling the app tools through the real named pipe — can only be
-/// exercised with the fixture adapter, which is compiled for test/debug builds
-/// and refuses to start without an explicit `--data-root`.
+/// exercised with the fixture adapter. The CLI example requires debug
+/// assertions and an explicit `--data-root` to start in this mode.
+#[cfg(debug_assertions)]
 fn start_host_with_apps(root: &VerifyRoot) -> Session {
     let exe = cli_exe();
     let mut host = Session::spawn(
@@ -2146,6 +2152,7 @@ fn start_host_with_apps(root: &VerifyRoot) -> Session {
 /// 没有工作台在运行时，`app_launch` 必须停在 `accepted`，`window_list` 必须继续
 /// 显示 `queued`。如果这里看到 `presented`，说明管理器伪造了窗口事实，而不是
 /// 等工作台主线程回报。应用操作也不得接触宿主路径或执行宿主命令。
+#[cfg(debug_assertions)]
 #[test]
 fn mcp_app_control_reports_accepted_without_a_workbench() {
     let root = VerifyRoot::new();

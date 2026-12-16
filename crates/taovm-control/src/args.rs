@@ -426,6 +426,20 @@ pub struct GuestExecArgs {
     pub wait_ms: Option<u64>,
 }
 
+/// 开启/关闭 macOS 远程登录的参数。
+///
+/// 只接受目标虚拟机与期望持久性；没有 host/port/command/password 字段，
+/// 因此不能把这组工具扩成任意宿主地址探测或任意命令执行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteLoginArgs {
+    /// 目标虚拟机。
+    pub vm_id: String,
+    /// `persistent`（默认，重启后仍生效）或 `temporary`（仅本次启动）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<String>,
+}
+
 /// 向自己创建的终端写入 stdin。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

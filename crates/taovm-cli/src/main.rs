@@ -60,10 +60,11 @@ struct Cli {
 enum Command {
     /// 启动无界面管理器并承载本地控制通道（同一数据目录只允许一个）
     Host {
-        /// 仅限测试/调试构建：用隔离夹具代替 macOS 应用助手；必须与 --data-root 同用，
-        /// 默认关闭，发布构建没有这个能力。
+        /// 调试构建可用隔离夹具代替 macOS 应用助手，须显式指定 --data-root。
         #[arg(long)]
         apps_fixture: bool,
+        #[command(flatten)]
+        macos_tools: MacosToolsArgs,
     },
     /// 请求一次性配对：配对码显示在本窗口，由用户在 TaoVM 设置或 host 窗口批准
     Pair {
@@ -128,6 +129,45 @@ enum Command {
         #[command(subcommand)]
         command: WindowCommand,
     },
+}
+
+/// These options are available only on the locally owned host. The complete
+/// set is required so no saved selection or guessed digest can authorize media.
+#[derive(Debug, clap::Args)]
+struct MacosToolsArgs {
+    /// 实验性单次启动：目标 macOS ARM64 机器 UUID；来宾可见性尚未实机验证
+    #[arg(long, requires_all = ["tools_archive", "tools_archive_sha256", "tools_installer", "tools_installer_sha256"])]
+    experimental_macos_tools_vm: Option<String>,
+    /// 可信来源的 Tools tar.gz（绝对路径）
+    #[arg(long, requires = "experimental_macos_tools_vm")]
+    tools_archive: Option<std::path::PathBuf>,
+    /// 上述 tar.gz 的可信 SHA-256
+    #[arg(long, requires = "experimental_macos_tools_vm")]
+    tools_archive_sha256: Option<String>,
+    /// 可信来源的 Install.command（绝对路径）
+    #[arg(long, requires = "experimental_macos_tools_vm")]
+    tools_installer: Option<std::path::PathBuf>,
+    /// 上述 Install.command 的可信 SHA-256
+    #[arg(long, requires = "experimental_macos_tools_vm")]
+    tools_installer_sha256: Option<String>,
+}
+
+impl MacosToolsArgs {
+    /// Clap requires all fields together; retaining Option makes the default
+    /// host invocation explicitly free of any media request.
+    fn request(&self) -> Option<(String, taovm_application::MacosToolsInput)> {
+        Some((
+            self.experimental_macos_tools_vm.clone()?,
+            taovm_application::MacosToolsInput {
+                archive: self.tools_archive.clone()?,
+                archive_sha256: self.tools_archive_sha256.clone()?,
+                installer: self.tools_installer.clone()?,
+                installer_sha256: self.tools_installer_sha256.clone()?,
+                host_fingerprint: String::new(),
+                tools_port: 0,
+            },
+        ))
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -614,7 +654,10 @@ fn run_main_entry() -> ExitCode {
 /// stable result even when the manager is missing or the request is refused.
 async fn run(cli: Cli) -> ExitCode {
     match &cli.command {
-        Command::Host { apps_fixture } => run_host(&cli, *apps_fixture).await,
+        Command::Host {
+            apps_fixture,
+            macos_tools,
+        } => run_host(&cli, *apps_fixture, macos_tools).await,
         Command::Pair { kind, client_label } => run_pair(&cli, kind, client_label.as_deref()).await,
         Command::Status => {
             run_client(&cli, ControlOp::ControlStatus, serde_json::Value::Null).await
@@ -661,10 +704,8 @@ async fn run(cli: Cli) -> ExitCode {
 /// rejected by release builds, and never turns into a fallback when the normal
 /// manager fails to open.
 ///
-/// Why a separate function: the debug build constructs the isolated fixture while
-/// the release build refuses the flag. Keeping `cfg` inside one function that
-/// returns a `Result` avoids a type error that would only appear in a release
-/// build (one branch returning `()` and the other a `Result`).
+/// Cargo applies `cfg(test)` only to the CLI test target. The manager dependency
+/// exposes its fixture variant to callers with debug assertions enabled.
 fn open_host_manager(
     data_root: std::path::PathBuf,
     apps_fixture: bool,
@@ -679,14 +720,13 @@ fn open_host_manager(
             "--apps-fixture 只能与 --data-root 一起使用",
         ));
     }
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(debug_assertions)]
     {
         Manager::open_with_apps(data_root, taovm_manager::apps::AppsChannelMode::Fixture)
             .map_err(taovm_control::ControlError::from)
     }
-    #[cfg(not(any(test, debug_assertions)))]
+    #[cfg(not(debug_assertions))]
     {
-        let _ = data_root;
         Err(taovm_control::ControlError::new(
             codes::INVALID_REQUEST,
             "--apps-fixture 仅在测试构建中可用；发布构建没有合成应用数据",
@@ -698,8 +738,9 @@ fn open_host_manager(
 ///
 /// The `Manager` value is held for the whole call: it owns the data-root instance
 /// lock, which is what stops a second manager from serving the same root. The
-/// lock is released last, after the channel has closed.
-async fn run_host(cli: &Cli, apps_fixture: bool) -> ExitCode {
+/// lock is released last, after the channel has closed. An optional explicit
+/// Tools request uses this same owner and does not add a shared control command.
+async fn run_host(cli: &Cli, apps_fixture: bool, macos_tools: &MacosToolsArgs) -> ExitCode {
     let data_root = match resolve_data_root(cli) {
         Ok(path) => path,
         Err(error) => return report_error(cli, &error),
@@ -718,6 +759,27 @@ async fn run_host(cli: &Cli, apps_fixture: bool) -> ExitCode {
         Err(error) => return report_error(cli, &error),
     };
     host.announce();
+    let mut media_start_failed = false;
+    if let Some((machine, input)) = macos_tools.request() {
+        println!("实验性 Tools 介质启动：来宾能否看到介质尚未实机验证；关机后普通启动不附带。");
+        let backend = manager.backend_handle();
+        match tokio::task::spawn_blocking(move || backend.start_macos_tools_local(&machine, input))
+            .await
+        {
+            Ok(Ok(result)) => println!(
+                "虚拟机启动请求已确认，运行代次 {}；这不代表来宾已识别介质。",
+                result.generation
+            ),
+            Ok(Err(error)) => {
+                eprintln!("Tools 介质启动未确认：{error}");
+                media_start_failed = true;
+            }
+            Err(error) => {
+                eprintln!("Tools 介质启动工作线程未确认：{error}");
+                media_start_failed = true;
+            }
+        }
+    }
     let console = host.console();
     // Stdin is the user channel. If it ends, the host stops: approvals, revocation
     // and takeover would otherwise be unreachable while already-paired clients
@@ -734,6 +796,7 @@ async fn run_host(cli: &Cli, apps_fixture: bool) -> ExitCode {
     let result = host.run().await;
     drop(manager);
     match result {
+        Ok(()) if media_start_failed => ExitCode::from(1),
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => report_error(cli, &error),
     }
@@ -2263,6 +2326,53 @@ fn report_error(cli: &Cli, error: &taovm_control::ControlError) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An explicit data root still requires a debug build for fixture startup.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_host_rejects_apps_fixture_with_explicit_root() {
+        let error = open_host_manager(std::path::PathBuf::new(), true, true)
+            .err()
+            .expect("release host must refuse the fixture");
+        assert_eq!(error.code(), codes::INVALID_REQUEST);
+        assert!(error.message().contains("发布构建没有合成应用数据"));
+    }
+
+    /// A local media boot needs all four trusted inputs and is absent from
+    /// ordinary host runs; partial flags must never silently become None.
+    #[test]
+    fn macos_tools_host_requires_every_explicit_input() {
+        let default = Cli::try_parse_from(["taovm", "host"]).unwrap();
+        match default.command {
+            Command::Host { macos_tools, .. } => assert!(macos_tools.request().is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from(["taovm", "host", "--experimental-macos-tools-vm", "123"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["taovm", "host", "--tools-archive", "C:\\fixture.tgz"]).is_err()
+        );
+        let full = Cli::try_parse_from([
+            "taovm",
+            "host",
+            "--experimental-macos-tools-vm",
+            "123",
+            "--tools-archive",
+            "C:\\fixture.tgz",
+            "--tools-archive-sha256",
+            "archive-hash",
+            "--tools-installer",
+            "C:\\fixture.command",
+            "--tools-installer-sha256",
+            "installer-hash",
+        ])
+        .unwrap();
+        match full.command {
+            Command::Host { macos_tools, .. } => assert!(macos_tools.request().is_some()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 
     /// 组合键拆分必须把最后一个 `+` 当作分隔符，这样 `ctrl++`（Shift 加号）
     /// 也能表达；缺修饰键或缺目标键一律拒绝，不猜用户意图。

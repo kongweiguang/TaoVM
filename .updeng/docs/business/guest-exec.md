@@ -1,5 +1,8 @@
 <!-- @author kongweiguang -->
 
+macOS 的远程登录固定命令复用本执行面；受信客户端、来宾授权、状态与实机
+限制见 [macOS Tools 与远程登录对接](../integrations/macos-remote-login.md)。
+
 # 来宾命令与终端：当前已实现行为（P16）
 
 本文只记录本仓库中**已实现且有测试依据**的行为；线格式与控制面/MCP/CLI 契约见
