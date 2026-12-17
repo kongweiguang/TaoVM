@@ -4,7 +4,7 @@
 //! image library and task center. They only render snapshots and limitations.
 
 use super::super::activity::{self, ActivityFilter};
-use super::super::interop::refresh_exec_disclosure;
+use super::super::interop::{PairingCodeState, pairing_countdown, refresh_exec_disclosure};
 use super::super::snapshots;
 use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench, now};
 use crate::{components, model};
@@ -1060,21 +1060,14 @@ impl Workbench {
         .into_any_element()
     }
 
-    /// Host interop page. Every fact comes from the application snapshot: real VM
-    /// state, real listener, per-connection negotiated capabilities and the last
-    /// error. Nothing here pretends a VM is running or that a listener exists
-    /// before the user started one.
-    ///
-    /// 普通显示以“用户现在能做什么”为中心：关机时只给一句先启动/先安装；
-    /// 运行中才出现配对、连接与文本状态。原始原因码与代次/身份等诊断字段不进
-    /// 默认视图——需要核对时（配对窗口、连接详情）才展示具体值。
+    /// 按实际快照显示互通状态。配对进行时将首次配对放在状态卡下方，便于看到时限。
     pub(super) fn render_interop(&self, cx: &mut Context<Self>) -> AnyElement {
         use super::super::interop::{
-            InteropAccessInfoState, InteropConfirm, PairingCodeState, capability_label,
-            channel_state_label, close_reason_label, not_connected_hint, not_running_hint,
-            pairing_countdown, recoverable_port_error_code, refresh_countdown, short_fingerprint,
-            show_bootstrap_card, show_boundary_notes, show_maintenance_actions,
-            show_paired_guests_card, text_blocker_label, text_direction_label, text_error_label,
+            InteropAccessInfoState, InteropConfirm, capability_label, channel_state_label,
+            close_reason_label, not_connected_hint, not_running_hint, recoverable_port_error_code,
+            refresh_countdown, short_fingerprint, show_bootstrap_card, show_boundary_notes,
+            show_maintenance_actions, show_paired_guests_card, text_blocker_label,
+            text_direction_label, text_error_label,
         };
         use taovm_application::GuestStepState;
 
@@ -1378,6 +1371,17 @@ impl Workbench {
                 );
             }
             page = page.child(components::card(cx).child(status_card));
+
+            let mut pairing_card = Some(Self::render_first_pairing(
+                cx,
+                channel,
+                &code_state,
+                can_begin,
+                busy,
+            ));
+            if window_open || matches!(code_state, PairingCodeState::Active { .. }) {
+                page = page.children(pairing_card.take());
+            }
 
             // 2.5) 待批准的续接请求：用户必须看清设备身份与单次会话确认信息后显式决定。
             let pending_poll_paused = self.interop_pending_poll_exhausted();
@@ -1745,119 +1749,7 @@ impl Workbench {
                 );
             }
 
-            // 首次配对：未开启时只给一句下一步；完整指纹只在配对窗口打开时
-            // 展示，供用户与来宾 Tools 里的同名值核对。
-            let mut pairing = v_flex()
-                .p_4()
-                .gap_2()
-                .child(components::card_header(cx, "首次配对"));
-            if channel.pairing.is_some()
-                && let Some(fingerprint) = &channel.host_fingerprint
-            {
-                pairing = pairing
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("宿主指纹（在来宾 Tools 里预先固定同名值，可防看错机器）"),
-                    )
-                    .child(
-                        div()
-                            .id("interop-host-fingerprint")
-                            .w_full()
-                            .p_2()
-                            .rounded(px(6.))
-                            .bg(cx.theme().muted)
-                            .font_family("Cascadia Mono")
-                            .text_size(px(11.))
-                            .text_color(cx.theme().foreground)
-                            .aria_label(fingerprint.clone())
-                            .child(fingerprint.clone()),
-                    );
-            }
-            match (&code_state, &channel.pairing) {
-                (PairingCodeState::Active { code, seconds_left }, _) => {
-                    pairing = pairing
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child("把配对码输入来宾中的 TaoVM Tools；只显示这一次。"),
-                        )
-                        .child(
-                            div()
-                                .id("interop-pairing-code")
-                                .w_full()
-                                .p_3()
-                                .rounded(px(8.))
-                                .bg(cx.theme().muted)
-                                .font_family("Cascadia Mono")
-                                .text_size(px(13.))
-                                .text_color(cx.theme().foreground)
-                                .aria_label(code.grouped.clone())
-                                .child(code.grouped.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "剩余 {seconds_left} 秒 · 还可失败 {} 次",
-                                    code.attempts_left
-                                )),
-                        );
-                }
-                (PairingCodeState::Expired, _) => {
-                    pairing = pairing.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().warning)
-                            .child("配对码已过期，请重新生成。"),
-                    );
-                }
-                (PairingCodeState::None, Some(window)) => {
-                    pairing = pairing
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child("配对窗口已开启；配对码只显示一次，离开页面后请重新生成。"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(pairing_countdown(window)),
-                        );
-                }
-                (PairingCodeState::None, None) => {
-                    pairing = pairing.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if can_begin {
-                                "尚未开启配对。点击右上角「开始首次配对」生成一次性配对码。"
-                            } else {
-                                "还不能开始配对：先处理上面的原因。"
-                            }),
-                    );
-                }
-            }
-            if channel.pairing.is_some() {
-                pairing = pairing.child(
-                    h_flex().gap_2().child(
-                        Button::new("interop-cancel-pairing")
-                            .secondary()
-                            .small()
-                            .label("取消配对窗口")
-                            .disabled(busy)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.interop_cancel_pairing(cx)),
-                            ),
-                    ),
-                );
-            }
-            page = page.child(components::card(cx).child(pairing));
+            page = page.children(pairing_card);
 
             // 连接：未连接 / 当前连接 / 最近一条；能力按真实协商展示，原始
             // 关闭原因码与心跳计数不进入普通视图。
@@ -2249,6 +2141,127 @@ impl Workbench {
         }
 
         page.into_any_element()
+    }
+
+    /// 渲染首次配对卡，供常规位置和状态卡下方共用同一份配对信息。
+    fn render_first_pairing(
+        cx: &mut Context<Self>,
+        channel: &taovm_application::GuestChannelStatus,
+        code_state: &PairingCodeState<'_>,
+        can_begin: bool,
+        busy: bool,
+    ) -> AnyElement {
+        // 首次配对：未开启时只给一句下一步；完整指纹只在配对窗口打开时
+        // 展示，供用户与来宾 Tools 里的同名值核对。
+        let mut pairing = v_flex()
+            .p_4()
+            .gap_2()
+            .child(components::card_header(cx, "首次配对"));
+        if channel.pairing.is_some()
+            && let Some(fingerprint) = &channel.host_fingerprint
+        {
+            pairing = pairing
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("宿主指纹（在来宾 Tools 里预先固定同名值，可防看错机器）"),
+                )
+                .child(
+                    div()
+                        .id("interop-host-fingerprint")
+                        .w_full()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(cx.theme().muted)
+                        .font_family("Cascadia Mono")
+                        .text_size(px(11.))
+                        .text_color(cx.theme().foreground)
+                        .aria_label(fingerprint.clone())
+                        .child(fingerprint.clone()),
+                );
+        }
+        match (code_state, &channel.pairing) {
+            (PairingCodeState::Active { code, seconds_left }, _) => {
+                pairing = pairing
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("把配对码输入来宾中的 TaoVM Tools；只显示这一次。"),
+                    )
+                    .child(
+                        div()
+                            .id("interop-pairing-code")
+                            .w_full()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(cx.theme().muted)
+                            .font_family("Cascadia Mono")
+                            .text_size(px(13.))
+                            .text_color(cx.theme().foreground)
+                            .aria_label(code.grouped.clone())
+                            .child(code.grouped.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "剩余 {seconds_left} 秒 · 还可失败 {} 次",
+                                code.attempts_left
+                            )),
+                    );
+            }
+            (PairingCodeState::Expired, _) => {
+                pairing = pairing.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().warning)
+                        .child("配对码已过期，请重新生成。"),
+                );
+            }
+            (PairingCodeState::None, Some(window)) => {
+                pairing = pairing
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("配对窗口已开启；配对码只显示一次，离开页面后请重新生成。"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(pairing_countdown(window)),
+                    );
+            }
+            (PairingCodeState::None, None) => {
+                pairing = pairing.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if can_begin {
+                            "尚未开启配对。点击右上角「开始首次配对」生成一次性配对码。"
+                        } else {
+                            "还不能开始配对：先处理上面的原因。"
+                        }),
+                );
+            }
+        }
+        if channel.pairing.is_some() {
+            pairing = pairing.child(
+                h_flex().gap_2().child(
+                    Button::new("interop-cancel-pairing")
+                        .secondary()
+                        .small()
+                        .label("取消配对窗口")
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.interop_cancel_pairing(cx))),
+                ),
+            );
+        }
+        components::card(cx).child(pairing).into_any_element()
     }
 
     /// One blocker row: the user-facing reason and the next step.

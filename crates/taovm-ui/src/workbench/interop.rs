@@ -48,6 +48,8 @@ pub(super) struct InteropPanel {
     machine: Option<MachineId>,
     snapshot: Option<GuestInteropSnapshot>,
     code: Option<GuestPairingCode>,
+    /// 配对码所属的运行代次。焦点刷新丢弃快照时仍须保留这份绑定。
+    code_run_generation: Option<u64>,
     /// 当前配对码的到期时刻；界面用它判断是否已过期，而不是永远显示
     /// 申请时的倒计时。
     code_expires_at: Option<Timestamp>,
@@ -82,8 +84,7 @@ impl InteropPanel {
         }
         self.machine = Some(id);
         self.snapshot = None;
-        self.code = None;
-        self.code_expires_at = None;
+        self.clear_code();
         self.error = None;
         self.confirm = None;
         self.loading = false;
@@ -124,7 +125,7 @@ impl InteropPanel {
             || self.exec_risk_ack.as_deref() == Some(request.request_id.as_str())
     }
 
-    /// 应用一次动作结果。
+    /// 按请求代数接收结果，并用快照复核配对码的运行绑定、授权和窗口状态。
     fn apply(
         &mut self,
         generation: u64,
@@ -139,21 +140,11 @@ impl InteropPanel {
             Ok(snapshot) => {
                 let window_open = snapshot.channel.pairing.is_some();
                 let authorized = snapshot.can_begin_pairing;
-                // 旧配对码只属于它申请时的那一代运行。刷新时如果通道已经换成
-                // 新一代（g1 → g2），即使新一代的窗口也开着，也不能继续显示旧码：
-                // 它绑定的是旧运行秘密。这里比较的是两个快照的运行代次；本次调用
-                // 新返回的 `Some(code)` 会在下面重新填入，因此“新码可显示”不受影响。
-                let previous_generation = self
-                    .snapshot
-                    .as_ref()
-                    .and_then(|previous| previous.channel.run_generation);
-                if previous_generation != snapshot.channel.run_generation {
-                    self.clear_code();
-                }
-                // 快照说“现在不能开始配对”时，任何仍在显示的旧配对码立即失效。
-                // 这覆盖运行秘密被收回、Tools 被关闭、监听失败等：即使适配器还
-                // 挂着窗口，界面也不能把一个不可用的码当成仍然有效的授权。
-                if !authorized {
+                let run_generation = snapshot.channel.run_generation;
+                let code_run_changed = self
+                    .code_run_generation
+                    .is_some_and(|bound_run| Some(bound_run) != run_generation);
+                if code_run_changed || !authorized || !window_open {
                     self.clear_code();
                 }
                 self.snapshot = Some(snapshot);
@@ -181,22 +172,15 @@ impl InteropPanel {
                 } else if self.pending_poll_started.take().is_some() {
                     self.pending_poll_epoch = self.pending_poll_epoch.wrapping_add(1);
                 }
-                match code {
-                    // 后端同时返回了码与“不可配对”时，不可配对优先：绝不展示
-                    // 一个应用层已经判定用不了的授权。
-                    Some(code) if authorized => {
-                        self.code_expires_at =
-                            Some(now().saturating_add_millis(code.expires_in_ms as i64));
-                        self.code = Some(code);
-                    }
-                    Some(_) => {}
-                    // 刷新后窗口已经不在了，旧配对码必须一起丢弃：继续显示它
-                    // 等于宣称一个已经失效的授权。
-                    None if !window_open => {
-                        self.code = None;
-                        self.code_expires_at = None;
-                    }
-                    None => {}
+                // 新码随本次快照绑定。普通刷新保留原到期时刻。
+                if authorized
+                    && window_open
+                    && let Some(code) = code
+                {
+                    self.code_expires_at =
+                        Some(now().saturating_add_millis(code.expires_in_ms as i64));
+                    self.code_run_generation = run_generation;
+                    self.code = Some(code);
                 }
                 true
             }
@@ -207,9 +191,10 @@ impl InteropPanel {
         }
     }
 
-    /// 丢弃配对码（取消窗口、停止通道、切换机器时使用）。
+    /// 丢弃一次性配对码时同时清除代次绑定和到期时刻。
     fn clear_code(&mut self) {
         self.code = None;
+        self.code_run_generation = None;
         self.code_expires_at = None;
     }
 
@@ -273,8 +258,7 @@ impl InteropPanel {
         true
     }
 
-    /// 焦点/窗口状态改变后丢弃旧快照，但保留配对码；下一次渲染会重新读取
-    /// 真实的 text 状态。不能清配对码，否则切换焦点会误报授权失效。
+    /// 焦点变化只刷新剪贴板状态，保留配对码及所属代次供下一份快照复核。
     pub(super) fn mark_snapshot_stale(&mut self) {
         self.snapshot = None;
     }
@@ -896,7 +880,7 @@ impl Workbench {
         .detach();
     }
 
-    /// 用户主动开始首次配对：唯一的配对码来源。
+    /// 用户主动开启配对窗口。收到有效配对码后提示，并按其到期时刻重绘。
     pub(super) fn interop_begin_pairing(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -924,12 +908,12 @@ impl Workbench {
                             Some(started.code),
                         );
                         if accepted {
-                            this.show_toast("配对窗口已开启", ToastKind::Info, cx);
-                            // 通道可能刚刚建立；重新声明当前窗口焦点，让文本
-                            // 协调器绑定到这次运行。
+                            // 通道可能刚建立，重新声明焦点以绑定本次运行。
                             this.reset_text_focus(cx);
-                            // 到期时重绘一次，页面会把“剩余 N 秒”切成“已过期”，
-                            // 而不是把申请时的倒计时一直停在那里。
+                        }
+                        if accepted && this.interop.code.is_some() {
+                            this.show_toast("配对窗口已开启", ToastKind::Info, cx);
+                            // 到期时重绘一次，让页面显示过期状态。
                             let wait = Duration::from_millis(wait_ms.saturating_add(250));
                             cx.spawn(async move |this, cx| {
                                 cx.background_executor().timer(wait).await;
@@ -1812,7 +1796,7 @@ mod tests {
             expires_in_ms: 30_000,
             attempts_left: 5,
         };
-        assert!(panel.apply(generation, Ok(snapshot_for(id)), Some(code)));
+        assert!(panel.apply(generation, Ok(pairing_snapshot_for(id, 2)), Some(code)));
         let remaining = panel.code_expires_at.unwrap().millis() - now().millis();
         assert!(remaining > 29_000, "expiry was not recomputed: {remaining}");
     }
@@ -1873,6 +1857,65 @@ mod tests {
         assert_eq!(panel.code_state(), PairingCodeState::None);
     }
 
+    /// 焦点刷新丢弃快照时，配对码仍须绑定原运行代次和原到期时刻。
+    #[test]
+    fn focus_refresh_keeps_pairing_code_only_for_its_run() {
+        let mut panel = InteropPanel::default();
+        let id = MachineId::new_v4();
+        panel.select_machine(id);
+        let snapshot = pairing_snapshot_for(id, 2);
+        let code = GuestPairingCode {
+            hex: "ab".repeat(32),
+            grouped: "abab".to_owned(),
+            expires_in_ms: 60_000,
+            attempts_left: 5,
+        };
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(snapshot.clone()), Some(code.clone())));
+        assert_eq!(panel.code_run_generation, Some(2));
+        let original_expiry = panel.code_expires_at;
+
+        panel.mark_snapshot_stale();
+        assert!(panel.snapshot.is_none());
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(snapshot), None));
+        assert!(matches!(
+            panel.code_state(),
+            PairingCodeState::Active { code: active, .. } if *active == code
+        ));
+        assert_eq!(panel.code_expires_at, original_expiry);
+
+        panel.mark_snapshot_stale();
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(pairing_snapshot_for(id, 3)), None));
+        assert_eq!(panel.code_state(), PairingCodeState::None);
+        assert!(panel.code_run_generation.is_none());
+        assert!(panel.code_expires_at.is_none());
+    }
+
+    /// 动作回包时配对窗口若已关闭，不显示这次返回的码。
+    #[test]
+    fn fresh_pairing_code_requires_an_open_window() {
+        let mut panel = InteropPanel::default();
+        let id = MachineId::new_v4();
+        panel.select_machine(id);
+        let mut snapshot = pairing_snapshot_for(id, 2);
+        snapshot.channel.pairing = None;
+        let generation = panel.begin();
+        assert!(panel.apply(
+            generation,
+            Ok(snapshot),
+            Some(GuestPairingCode {
+                hex: "cd".repeat(32),
+                grouped: "cdcd".to_owned(),
+                expires_in_ms: 60_000,
+                attempts_left: 5,
+            }),
+        ));
+        assert_eq!(panel.code_state(), PairingCodeState::None);
+        assert!(panel.code_expires_at.is_none());
+    }
+
     /// 换代之后新返回的有效码仍然显示（不是一律清空）。
     #[test]
     fn new_code_after_a_generation_change_is_still_displayed() {
@@ -1916,6 +1959,17 @@ mod tests {
         );
         let remaining = panel.code_expires_at.unwrap().millis() - now().millis();
         assert!(remaining > 29_000, "expiry was not recomputed: {remaining}");
+    }
+
+    /// 模拟已绑定运行且已开启首次配对窗口的快照。
+    fn pairing_snapshot_for(id: MachineId, run_generation: u64) -> GuestInteropSnapshot {
+        let mut snapshot = snapshot_for(id);
+        snapshot.channel.run_generation = Some(run_generation);
+        snapshot.channel.pairing = Some(GuestPairingWindow {
+            expires_in_ms: 60_000,
+            attempts_left: 5,
+        });
+        snapshot
     }
 
     /// 构造一个最小快照，供代数测试。

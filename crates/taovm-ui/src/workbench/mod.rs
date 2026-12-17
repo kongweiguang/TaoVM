@@ -199,6 +199,13 @@ impl WorkspacePage {
             Self::Tasks => "任务中心",
         }
     }
+
+    /// 选机后进入机器页，分别返回是否重复选中及页面是否变化，供焦点与重绘处理。
+    fn enter_machine_page(&mut self, selected: Option<MachineId>, id: MachineId) -> (bool, bool) {
+        let page_changed = *self != Self::Machines;
+        *self = Self::Machines;
+        (selected == Some(id), page_changed)
+    }
 }
 
 /// Detail tabs for one selected machine.
@@ -1519,8 +1526,7 @@ impl Workbench {
             .count()
     }
 
-    /// Select a machine and persist the choice. Selection is view state, but it
-    /// is restored on restart only when the record still exists.
+    /// 通过选机校验后回到机器页。重复选中保留详情与草稿，切换机器才持久化选择。
     pub(super) fn select_machine(
         &mut self,
         id: MachineId,
@@ -1539,12 +1545,16 @@ impl Workbench {
             self.show_toast("请先保存或放弃配置更改", ToastKind::Info, cx);
             return false;
         }
-        if self.selected == Some(id) {
+        let (same_machine, page_changed) = self.page.enter_machine_page(self.selected, id);
+        if same_machine {
             // 只把焦点交给真实渲染中的列表：侧栏收起成图标栏或窄窗抽屉关闭时，
             // 列表不在渲染树里，聚焦一个渲染树外的句柄会让窗口失去焦点，
             // 之后 Esc 无处可去（右键图标栏最常用的是已选中那台）。
             if self.list_focus.is_rendered(window) {
                 window.focus(&self.list_focus, cx);
+            }
+            if page_changed {
+                cx.notify();
             }
             return true;
         }
@@ -2916,8 +2926,8 @@ fn shortcut_row(cx: &App, label: &'static str, keys: &'static str) -> impl IntoE
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallChain, Workbench, about_scroll_height, dialog_width, install_navigation_label,
-        installation_chain_for, macos_installation_only, next_focus_step,
+        InstallChain, Workbench, WorkspacePage, about_scroll_height, dialog_width,
+        install_navigation_label, installation_chain_for, macos_installation_only, next_focus_step,
     };
     use crate::shortcuts;
     use gpui_kit::component::input::{Escape, Search};
@@ -2997,6 +3007,32 @@ mod tests {
         assert_eq!(next_focus_step(None, Some(a)), Some((None, Some(a))));
         // 旧请求完成前又切到 B：worker 必须继续处理 B。
         assert_eq!(next_focus_step(Some(b), Some(a)), Some((Some(b), Some(a))));
+    }
+
+    /// 任务中心和镜像库都能通过侧栏进入机器页，重复选中也触发页面重绘。
+    #[test]
+    fn selecting_a_machine_returns_from_tasks_or_images() {
+        let selected = MachineId::new_v4();
+        let other = MachineId::new_v4();
+        for source in [WorkspacePage::Tasks, WorkspacePage::Images] {
+            let mut page = source;
+            assert_eq!(
+                page.enter_machine_page(Some(selected), selected),
+                (true, true)
+            );
+            assert_eq!(page, WorkspacePage::Machines);
+            assert_eq!(
+                page.enter_machine_page(Some(selected), selected),
+                (true, false)
+            );
+
+            let mut page = source;
+            assert_eq!(
+                page.enter_machine_page(Some(selected), other),
+                (false, true)
+            );
+            assert_eq!(page, WorkspacePage::Machines);
+        }
     }
 
     /// 790×600 是验收最小窗口：侧栏走图标轨 + 236px 抽屉；抽屉不能窄到
