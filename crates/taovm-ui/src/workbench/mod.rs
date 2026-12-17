@@ -63,19 +63,53 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use taovm_application::{
     CancelToken, ControlChannelState, ControlHostSnapshot, HostShortcut, LoadIssue,
-    LocalControlHost, RestoreInstallStatus, ServiceError, ServiceErrorCode, StartResult,
-    WindowGeometry, WorkbenchBackend, WorkbenchPreferences, suggested_file_name,
+    LocalControlHost, MachineList, RestoreInstallStatus, ServiceError, ServiceErrorCode,
+    StartResult, WindowGeometry, WorkbenchBackend, WorkbenchPreferences, suggested_file_name,
 };
-use taovm_domain::{GuestFamily, HostPlatform, Machine, MachineId};
+use taovm_domain::{GuestFamily, HostPlatform, LifecycleState, Machine, MachineId};
 
 use config::ConfigEditor;
 use images::{ImageLibraryState, image_task_running};
+
+/// 工作台识别列表变化所需的最小机器事实。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MachineFingerprint {
+    id: MachineId,
+    state: LifecycleState,
+    revision: u64,
+    generation: u64,
+}
+
+impl From<&Machine> for MachineFingerprint {
+    /// 使用聚合的启动代次，已结束会话仍可与上一轮区分。
+    fn from(machine: &Machine) -> Self {
+        Self {
+            id: machine.id(),
+            state: machine.state(),
+            revision: machine.revision(),
+            generation: machine.generation(),
+        }
+    }
+}
+
+/// 按唯一机器 ID 对比事实。列表顺序由侧栏处理，单纯重排无需发布。
+fn machine_list_changed(
+    current: impl ExactSizeIterator<Item = MachineFingerprint>,
+    mut latest: impl ExactSizeIterator<Item = MachineFingerprint>,
+) -> bool {
+    if current.len() != latest.len() {
+        return true;
+    }
+    let current: HashSet<_> = current.collect();
+    latest.any(|machine| !current.contains(&machine))
+}
+
 /// 页头和菜单共用只导航的入口。忽略未知状态，并根据原盘证据区分安装、恢复和设置。
 fn install_navigation_label(
     status: Option<&RestoreInstallStatus>,
@@ -411,9 +445,12 @@ pub struct Workbench {
     /// attempt may have rolled back an intent, so the list is re-read; the user
     /// still needs to see why the action failed.
     pending_error_after_reload: Option<ShownError>,
-    /// Error value when the current list read started. A newer save/observe
-    /// error changes this value and must survive the stale list response.
+    /// 显式重读在途时记录原有错误，供结果复核并为后台同步让路。
     reload_error_before: Option<Option<ShownError>>,
+    /// 互通页请求在下一次控制轮询时同步列表，可合并多份快照的请求。
+    machine_sync_requested: bool,
+    /// 被动列表查询单飞，控制通道状态按自己的节奏更新。
+    machine_sync_in_flight: bool,
     busy: Option<BusyKind>,
     started: bool,
     initial_focus_applied: bool,
@@ -811,6 +848,8 @@ impl Workbench {
             error: None,
             pending_error_after_reload: None,
             reload_error_before: None,
+            machine_sync_requested: false,
+            machine_sync_in_flight: false,
             busy: None,
             started: false,
             initial_focus_applied: false,
@@ -1399,24 +1438,20 @@ impl Workbench {
         .detach();
     }
 
-    /// Keep the status bar in step with the control channel.
-    ///
-    /// The settings window owns enable/pair/revoke; the status bar must show the
-    /// result without a manual refresh. The loop only reads a few locked fields
-    /// (it never opens the pipe, writes a file or awaits a client) and notifies
-    /// solely on a real change, so an idle workbench does not re-render every tick.
+    /// 每两秒同步控制通道状态，并合并外部操作和互通快照触发的列表读取。
     fn start_control_poll(&mut self, cx: &mut Context<Self>) {
         let control = self.control.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                // Two seconds is below the time a person needs to read the status
-                // bar after changing it, and far above any measurable cost.
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let snapshot = control.snapshot();
                 let alive = this.update(cx, |this, cx| {
                     if this.control_snapshot != snapshot {
                         this.control_snapshot = snapshot;
                         cx.notify();
+                    }
+                    if this.control_snapshot.enabled || this.machine_sync_requested {
+                        this.poll_machine_list(cx);
                     }
                 });
                 if alive.is_err() {
@@ -1425,6 +1460,78 @@ impl Workbench {
             }
         })
         .detach();
+    }
+
+    /// 本地操作和显式重读优先，后台同步只在机器缓存可更新时读写。
+    fn can_sync_machine_list(&self) -> bool {
+        !self.loading && self.busy.is_none() && self.reload_error_before.is_none()
+    }
+
+    /// 后台取一次完整列表。请求代次确保晚到的结果不会覆盖本地操作的回执。
+    fn poll_machine_list(&mut self, cx: &mut Context<Self>) {
+        if self.machine_sync_in_flight || !self.can_sync_machine_list() {
+            return;
+        }
+        self.machine_sync_in_flight = true;
+        let requested = std::mem::take(&mut self.machine_sync_requested);
+        let generation = self.request_generation;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.list_machines_and_removed() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.machine_sync_in_flight = false;
+                if this.request_generation != generation || !this.can_sync_machine_list() {
+                    this.machine_sync_requested |= requested;
+                    return;
+                }
+                if let Ok((list, removed)) = result {
+                    this.apply_polled_machine_list(list, removed, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 发布有变化的机器事实。现有选中项和随机器绑定的草稿沿用普通列表更新规则。
+    fn apply_polled_machine_list(
+        &mut self,
+        list: MachineList,
+        removed: Vec<Machine>,
+        cx: &mut Context<Self>,
+    ) {
+        let active_changed = machine_list_changed(
+            self.machines.iter().map(MachineFingerprint::from),
+            list.machines.iter().map(MachineFingerprint::from),
+        );
+        let removed_changed = machine_list_changed(
+            self.removed_machines.iter().map(MachineFingerprint::from),
+            removed.iter().map(MachineFingerprint::from),
+        );
+        let issues_changed = self.load_issues != list.issues;
+        if active_changed {
+            if let Some(id) = self.activity.machine {
+                let fingerprint = |machines: &[Machine]| {
+                    machines
+                        .iter()
+                        .find(|m| m.id() == id)
+                        .map(MachineFingerprint::from)
+                };
+                if fingerprint(&self.machines) != fingerprint(&list.machines) {
+                    self.activity.mark_stale();
+                }
+            }
+            self.apply_machine_list(list, None, cx);
+        } else if issues_changed {
+            self.load_issues = list.issues;
+        }
+        if removed_changed {
+            self.removed_machines = removed;
+        }
+        if active_changed || removed_changed || issues_changed {
+            cx.notify();
+        }
     }
 
     /// Status-bar label for the control channel. "未启动", "已关闭", "已启用" and
@@ -1626,8 +1733,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Reload the machine list. `preferred` is used after create/rename so the
-    /// new record becomes selected even when the filtered list is empty.
+    /// 显式重读列表并结算操作反馈。创建和重命名可指定优先选中的机器。
     fn reload_machines(&mut self, cx: &mut Context<Self>, preferred: Option<MachineId>) {
         self.request_generation = self.request_generation.wrapping_add(1);
         let generation = self.request_generation;
@@ -1643,10 +1749,17 @@ impl Workbench {
                     return;
                 }
                 this.loading = false;
+                let error_before = this.reload_error_before.take();
                 match result {
                     Ok((list, removed)) => {
                         this.removed_machines = removed;
-                        this.apply_machine_list(list, preferred, cx)
+                        this.apply_machine_list(list, preferred, cx);
+                        this.activity.mark_stale();
+                        if let Some(pending) = this.pending_error_after_reload.take() {
+                            this.error = Some(pending);
+                        } else if error_before.is_some_and(|before| before == this.error) {
+                            this.error = None;
+                        }
                     }
                     Err(error) => {
                         this.error = Some(ShownError::with_retry(
@@ -1661,25 +1774,22 @@ impl Workbench {
         .detach();
     }
 
-    /// Invalidate any in-flight list read before applying a newer mutation
-    /// snapshot. The generation check otherwise only protects list-vs-list.
+    /// 应用本地操作回执前让在途列表作废，释放显式重读占用的同步入口。
     fn invalidate_list_requests(&mut self) {
         self.request_generation = self.request_generation.wrapping_add(1);
+        self.reload_error_before = None;
     }
 
-    /// Apply a loaded list, preserving a valid selection and restoring the
-    /// persisted one only when the record still exists.
+    /// 两种列表读取共用选中项恢复规则，保留仍绑定到当前机器的草稿。
     fn apply_machine_list(
         &mut self,
-        list: taovm_application::MachineList,
+        list: MachineList,
         preferred: Option<MachineId>,
         cx: &mut Context<Self>,
     ) {
         let previous_selection = self.selected;
         self.machines = list.machines;
         self.load_issues = list.issues;
-        // 机器列表刷新通常跟在一个真实动作之后；活动页若正在显示，应在下一帧重读。
-        self.activity.mark_stale();
         let selected = preferred
             .filter(|id| self.machines.iter().any(|machine| machine.id() == *id))
             .or_else(|| restored_selection(&self.machines, self.selected))
@@ -1693,14 +1803,6 @@ impl Workbench {
         if !self.initial_focus_applied && self.selected.is_some() {
             self.initial_focus_applied = true;
             self.focus_list_pending = true;
-        }
-        let error_before = self.reload_error_before.take();
-        if let Some(pending) = self.pending_error_after_reload.take() {
-            self.error = Some(pending);
-        } else if error_before.is_some_and(|before| before == self.error) {
-            // Only a list error that was present when this read started may be
-            // cleared by its success. A save/observe error raised meanwhile stays.
-            self.error = None;
         }
         if self.machines.is_empty()
             || self
@@ -2926,14 +3028,70 @@ fn shortcut_row(cx: &App, label: &'static str, keys: &'static str) -> impl IntoE
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallChain, Workbench, WorkspacePage, about_scroll_height, dialog_width,
-        install_navigation_label, installation_chain_for, macos_installation_only, next_focus_step,
+        InstallChain, MachineFingerprint, Workbench, WorkspacePage, about_scroll_height,
+        dialog_width, install_navigation_label, installation_chain_for, machine_list_changed,
+        macos_installation_only, next_focus_step,
     };
     use crate::shortcuts;
     use gpui_kit::component::input::{Escape, Search};
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke, px};
     use taovm_application::RestoreInstallStatus;
-    use taovm_domain::{GuestFamily, MachineId};
+    use taovm_domain::{GuestFamily, LifecycleState, MachineId};
+
+    /// 后台同步只在成员或机器事实变化时发布，顺序变化不触发重绘。
+    #[test]
+    fn external_machine_list_fingerprints_detect_every_change() {
+        let first = MachineFingerprint {
+            id: MachineId::new_v4(),
+            state: LifecycleState::Crashed,
+            revision: 4,
+            generation: 1,
+        };
+        let second = MachineFingerprint {
+            id: MachineId::new_v4(),
+            ..first
+        };
+        let before = [first, second];
+        assert!(!machine_list_changed(
+            before.into_iter(),
+            before.into_iter()
+        ));
+        assert!(!machine_list_changed(
+            before.into_iter(),
+            [second, first].into_iter()
+        ));
+        for changed in [
+            MachineFingerprint {
+                state: LifecycleState::Running,
+                ..first
+            },
+            MachineFingerprint {
+                revision: 5,
+                ..first
+            },
+            MachineFingerprint {
+                generation: 2,
+                ..first
+            },
+            MachineFingerprint {
+                id: MachineId::new_v4(),
+                ..first
+            },
+        ] {
+            assert!(machine_list_changed(
+                before.into_iter(),
+                [changed, second].into_iter()
+            ));
+        }
+        assert!(machine_list_changed(
+            before.into_iter(),
+            [first].into_iter()
+        ));
+        assert!(machine_list_changed(
+            [first].into_iter(),
+            before.into_iter()
+        ));
+    }
 
     /// 恢复完成后，失败和重试也使用启动/设置入口。未知和 Ready 交给正常启动门禁。
     #[test]

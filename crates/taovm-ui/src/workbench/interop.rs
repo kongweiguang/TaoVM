@@ -21,7 +21,7 @@ use taovm_application::{
 use taovm_domain::{LifecycleState, Machine, MachineId, Timestamp};
 
 use super::overview::now;
-use super::{BusyKind, ToastKind, Workbench};
+use super::{BusyKind, MachineFingerprint, ToastKind, Workbench};
 use crate::error::UiError;
 
 /// 需要用户确认的破坏性动作。
@@ -47,6 +47,8 @@ pub(super) enum InteropConfirm {
 pub(super) struct InteropPanel {
     machine: Option<MachineId>,
     snapshot: Option<GuestInteropSnapshot>,
+    /// 此快照与读取时的列表记录有差异，保留到该记录追上后端。
+    snapshot_waiting_on_list: Option<MachineFingerprint>,
     code: Option<GuestPairingCode>,
     /// 配对码所属的运行代次。焦点刷新丢弃快照时仍须保留这份绑定。
     code_run_generation: Option<u64>,
@@ -83,8 +85,7 @@ impl InteropPanel {
             return;
         }
         self.machine = Some(id);
-        self.snapshot = None;
-        self.clear_code();
+        self.invalidate_stale();
         self.error = None;
         self.confirm = None;
         self.loading = false;
@@ -148,6 +149,7 @@ impl InteropPanel {
                     self.clear_code();
                 }
                 self.snapshot = Some(snapshot);
+                self.snapshot_waiting_on_list = None;
                 // 命令能力确认只绑定当前待批请求：请求消失/替换时清除；同一请求
                 // 周期重读保持已勾选状态，否则界面每 2 秒轮询会把用户勾选抹掉。
                 let current_pending_id = self
@@ -191,6 +193,39 @@ impl InteropPanel {
         }
     }
 
+    /// 接收权威快照。列表记录在读取期间保持不变时，差异应交给列表同步处理。
+    fn apply_snapshot_read(
+        &mut self,
+        generation: u64,
+        result: Result<GuestInteropSnapshot, UiError>,
+        cache_at_request: Option<MachineFingerprint>,
+        machine: Option<&Machine>,
+    ) -> bool {
+        if !self.apply(generation, result, None) {
+            return false;
+        }
+        let Some((machine, snapshot)) = machine.zip(self.snapshot.as_ref()) else {
+            return false;
+        };
+        let fingerprint = MachineFingerprint::from(machine);
+        if cache_at_request != Some(fingerprint) || snapshot.machine_id != machine.id() {
+            return false;
+        }
+        let run_generation = current_generation(machine);
+        let differs = snapshot_is_stale(
+            snapshot,
+            machine.state(),
+            machine.spec().guest_tools,
+            run_generation,
+        ) || (snapshot.observation_confirmed
+            && snapshot.channel.run_generation.is_some()
+            && run_generation.is_none());
+        if differs {
+            self.snapshot_waiting_on_list = Some(fingerprint);
+        }
+        differs
+    }
+
     /// 丢弃一次性配对码时同时清除代次绑定和到期时刻。
     fn clear_code(&mut self) {
         self.code = None;
@@ -198,22 +233,22 @@ impl InteropPanel {
         self.code_expires_at = None;
     }
 
-    /// 面板里的事实是否已经不对应当前机器，需要重新读取。
-    ///
-    /// 三条规则分别覆盖：生命周期变化（停止/重启）、Tools 开关切换，以及
-    /// `stop → start` 后生命周期同为 Running 但运行代次已经换掉。只看
-    /// lifecycle 会漏掉后两种，旧会话与旧配对码就会继续显示。
-    /// 这里只判断、不发起请求，避免渲染路径产生副作用。
+    /// 列表记录推进后重新校验生命周期、Tools 和代次。快照已经核对过的
+    /// 旧列表记录只等列表同步，待批请求到期仍走独立的刷新判断。
     pub(super) fn needs_refresh(&self, machine: &Machine) -> bool {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return false;
         };
-        if snapshot_is_stale(
-            snapshot,
-            machine.state(),
-            machine.spec().guest_tools,
-            current_generation(machine),
-        ) {
+        let waiting_on_list =
+            self.snapshot_waiting_on_list == Some(MachineFingerprint::from(machine));
+        if !waiting_on_list
+            && snapshot_is_stale(
+                snapshot,
+                machine.state(),
+                machine.spec().guest_tools,
+                current_generation(machine),
+            )
+        {
             return true;
         }
         // 待批/已批准请求到期后必须重读：界面不能继续显示一个已失效的
@@ -236,7 +271,7 @@ impl InteropPanel {
     /// 配对；只清快照会让旧码继续以“仍有效”的倒计时显示。页面回到
     /// “正在读取”状态，配对码必须与它所属的运行绑定一起失效。
     pub(super) fn invalidate_stale(&mut self) {
-        self.snapshot = None;
+        self.mark_snapshot_stale();
         self.clear_code();
     }
 
@@ -261,6 +296,7 @@ impl InteropPanel {
     /// 焦点变化只刷新剪贴板状态，保留配对码及所属代次供下一份快照复核。
     pub(super) fn mark_snapshot_stale(&mut self) {
         self.snapshot = None;
+        self.snapshot_waiting_on_list = None;
     }
 
     /// 当前配对码状态：未生成 / 仍有效（剩余秒数）/ 已过期。
@@ -778,17 +814,30 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 读取快照；结果按代数丢弃过期响应。
+    /// 读取互通事实并记录读取时的机器缓存。差异由下一次控制轮询同步列表。
     fn request_interop_snapshot(&mut self, id: MachineId, cx: &mut Context<Self>) {
         let generation = self.interop.begin();
+        let cache_at_request = self
+            .machines
+            .iter()
+            .find(|machine| machine.id() == id)
+            .map(MachineFingerprint::from);
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move { backend.guest_interop(id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.interop
-                    .apply(generation, result.map_err(UiError::from), None);
+                let machine = this.machines.iter().find(|machine| machine.id() == id);
+                if this.interop.apply_snapshot_read(
+                    generation,
+                    result.map_err(UiError::from),
+                    cache_at_request,
+                    machine,
+                ) && this.selected == Some(id)
+                {
+                    this.machine_sync_requested = true;
+                }
                 this.schedule_delayed_refresh(id, cx);
                 this.schedule_pending_ticker_if_needed(id, cx);
                 cx.notify();
@@ -2156,6 +2205,46 @@ mod tests {
         assert!(pairing_authorized(LifecycleState::Paused, true));
         assert!(!pairing_authorized(LifecycleState::Stopped, true));
         assert!(!pairing_authorized(LifecycleState::Running, false));
+    }
+
+    /// 互通读取结果可能领先于列表。连续渲染保留快照，列表推进后恢复核对。
+    #[test]
+    fn authoritative_interop_read_survives_an_unchanged_stale_cache() {
+        let mut cached = stopped_machine();
+        let id = cached.id();
+        let mut panel = InteropPanel::default();
+        panel.select_machine(id);
+        let old_stamp = Some(MachineFingerprint::from(&cached));
+        let mut running = snapshot_for(id);
+        running.channel.run_generation = Some(2);
+        let generation = panel.begin();
+        assert!(panel.apply_snapshot_read(
+            generation,
+            Ok(running.clone()),
+            old_stamp,
+            Some(&cached)
+        ));
+        for _ in 0..3 {
+            assert!(!panel.needs_refresh(&cached));
+            assert_eq!(
+                panel.snapshot.as_ref().map(|s| s.lifecycle),
+                Some(LifecycleState::Running)
+            );
+        }
+
+        // 同一台机器的列表记录变了，旧标记不能屏蔽后续刷新。
+        cached
+            .apply_changes(
+                vec![taovm_domain::ConfigChange::description("新的列表修订")],
+                Timestamp::from_millis(2),
+            )
+            .unwrap();
+        assert!(panel.needs_refresh(&cached));
+
+        // 读取跨越列表更新时，回包也不能用原记录抑制新记录的复核。
+        let generation = panel.begin();
+        assert!(!panel.apply_snapshot_read(generation, Ok(running), old_stamp, Some(&cached)));
+        assert!(panel.needs_refresh(&cached));
     }
 
     /// 虚拟机生命周期变了，旧快照必须被标记为需要重新读取。
