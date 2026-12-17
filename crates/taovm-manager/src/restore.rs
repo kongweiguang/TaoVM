@@ -405,9 +405,9 @@ impl ManagerBackend {
 
     /// Read back an existing recovery preparation for the overview.
     ///
-    /// This is display-only: `read_prepared_state` opens no lock, writes nothing
-    /// and classifies a name/revision change instead of rejecting the card. It
-    /// never authorizes execution; the strict reader remains in the launch path.
+    /// The reader checks the directory and machine identity. Preparation
+    /// differences apply until Ready. Installation execution uses the strict
+    /// reader under the recovery lock.
     /// A missing recovery is a normal "absent" value, not an error.
     pub(crate) fn restore_preparation(
         &self,

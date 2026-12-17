@@ -72,39 +72,41 @@ fn diskless_status_label(panel: &InstallationPanel) -> &'static str {
     }
 }
 
-/// One sentence telling the user what to do next. It never claims an install.
-fn next_step(panel: &InstallationPanel, status: &MachineRuntimeStatus) -> String {
+/// Use the latest successful recovery read to choose the prompt. The installed
+/// status row is sufficient once the machine reaches Ready.
+fn next_step(panel: &InstallationPanel, status: &MachineRuntimeStatus) -> Option<&'static str> {
     if !status.bound {
-        return "下一步：选择并绑定运行环境。".to_owned();
+        return Some("下一步：选择并绑定运行环境。");
     }
     if !status.ready {
-        return "下一步：处理运行环境问题。".to_owned();
+        return Some("下一步：处理运行环境问题。");
     }
-    if let Some(status) = panel
+    let status = panel
         .current_status()
-        .and_then(|task| task.value.as_ref())
-        .filter(|status| status.recovery_exists)
-    {
-        return match status.preparation_state {
+        .filter(|task| task.status == TaskStatus::Ready)
+        .and_then(|task| task.value.as_ref())?;
+    if status.recovery_exists {
+        if status.stage.as_deref() == Some("ready") {
+            return None;
+        }
+        return Some(match status.preparation_state {
             RestorePreparationState::Current if status.active => {
-                "后台安装任务正在运行；查看下方进度或请求取消。".to_owned()
+                "后台安装任务正在运行；查看下方进度或请求取消。"
             }
             RestorePreparationState::Current if status.retry.is_some() => {
-                "恢复需要显式重试确认；查看下方风险说明。".to_owned()
+                "恢复需要显式重试确认；查看下方风险说明。"
             }
             RestorePreparationState::Current if status.start_allowed() => {
-                "下一步：在下方逐项确认介质条款后继续。".to_owned()
+                "下一步：在下方逐项确认介质条款后继续。"
             }
-            RestorePreparationState::Current => {
-                "查看下方恢复状态；先处理进程对账或未满足项。".to_owned()
-            }
+            RestorePreparationState::Current => "查看下方恢复状态；先处理进程对账或未满足项。",
             RestorePreparationState::Changed => {
-                "恢复目录已准备，但机器记录已变更；查看下方变更说明。".to_owned()
+                "恢复目录已准备，但机器记录已变更；查看下方变更说明。"
             }
             RestorePreparationState::Blocked => {
-                "已有恢复准备与当前机器不一致；执行保持禁止，先处理变更。".to_owned()
+                "已有恢复准备与当前机器不一致；执行保持禁止，先处理变更。"
             }
-        };
+        });
     }
     if panel
         .current_prepare()
@@ -112,14 +114,14 @@ fn next_step(panel: &InstallationPanel, status: &MachineRuntimeStatus) -> String
         .unwrap_or(TaskStatus::Idle)
         == TaskStatus::Running
     {
-        return "正在准备恢复目录…".to_owned();
+        return Some("正在准备恢复目录…");
     }
     if panel
         .current_prepare()
         .and_then(|task| task.value.as_ref())
         .is_some()
     {
-        return "恢复准备完成；系统尚未安装。".to_owned();
+        return Some("恢复准备完成；系统尚未安装。");
     }
     if panel
         .current_preflight()
@@ -127,21 +129,21 @@ fn next_step(panel: &InstallationPanel, status: &MachineRuntimeStatus) -> String
         .unwrap_or(TaskStatus::Idle)
         == TaskStatus::Running
     {
-        return "正在恢复预检…".to_owned();
+        return Some("正在恢复预检…");
     }
     if panel.current_mode().is_none() {
-        return "下一步：选择恢复模式并预检。".to_owned();
+        return Some("下一步：选择恢复模式并预检。");
     }
     let Some(preflight) = panel
         .current_preflight()
         .and_then(|task| task.value.as_ref())
     else {
-        return "下一步：进行恢复预检。".to_owned();
+        return Some("下一步：进行恢复预检。");
     };
     if !preflight.prepare_allowed {
-        return "下一步：处理预检未满足项。".to_owned();
+        return Some("下一步：处理预检未满足项。");
     }
-    "下一步：准备恢复目录。".to_owned()
+    Some("下一步：准备恢复目录。")
 }
 
 /// Compact view of the launch gate. Grouping the facts keeps the display helper
@@ -661,14 +663,14 @@ impl Workbench {
         };
 
         if !post_install || !status.ready || panel.show_details {
-            if !post_install {
+            if !post_install && let Some(step) = next_step(panel, status) {
                 body = body.child(
                     div()
                         .w_full()
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .text_color(cx.theme().foreground)
-                        .child(next_step(panel, status)),
+                        .child(step),
                 );
             }
             body = body.child(self.render_runtime_binding(machine, status, cx));
@@ -924,7 +926,10 @@ impl Workbench {
         let current_progress = panel
             .current_view()
             .and_then(|view| view.progress_snapshot());
-        let installation_label = if post_install && status.post_install_phase.is_none() {
+        let installation_label = if post_install
+            && status.post_install_phase.is_none()
+            && status.stage.as_deref() != Some("ready")
+        {
             "系统已恢复".to_owned()
         } else {
             status.installation_label.clone()
@@ -2417,8 +2422,8 @@ mod tests {
         assert!(media_blocker_labels(true, true, true, true, true, true).is_empty());
     }
 
-    /// A ready runtime with a selected mode and no preflight must point at the
-    /// actual restore step, not at the optional diskless diagnostic.
+    /// With no recovery directory, a ready runtime leads to preflight as soon
+    /// as a mode is selected. The optional diskless diagnostic stays separate.
     #[test]
     fn next_step_does_not_require_the_diskless_check() {
         let status = MachineRuntimeStatus {
@@ -2439,12 +2444,18 @@ mod tests {
         let mut selected = InstallationPanel::default();
         let id = taovm_domain::MachineId::new_v4();
         selected.selected = Some(id);
-        selected.ensure_view(id).mode = Some(RestoreMode::Standard);
-        assert_eq!(next_step(&selected, &status), "下一步：进行恢复预检。");
-        let unselected = InstallationPanel::default();
+        let view = selected.ensure_view(id);
+        view.status.status = TaskStatus::Ready;
+        view.status.value = Some(taovm_application::RestoreInstallStatus::absent(id));
+        view.mode = Some(RestoreMode::Standard);
         assert_eq!(
-            next_step(&unselected, &status),
-            "下一步：选择恢复模式并预检。"
+            next_step(&selected, &status),
+            Some("下一步：进行恢复预检。")
+        );
+        selected.ensure_view(id).mode = None;
+        assert_eq!(
+            next_step(&selected, &status),
+            Some("下一步：选择恢复模式并预检。")
         );
     }
 
@@ -2517,9 +2528,9 @@ mod tests {
         assert_eq!(stop_reason_label(None), "无停止原因");
     }
 
-    /// 重试提议必须让下一步文案指向显式确认，而不是直接开始。
+    /// 只有确认缺少恢复目录时才提示选模式。Ready 使用状态行，有重试提议时提示确认。
     #[test]
-    fn next_step_points_to_retry_confirmation() {
+    fn next_step_only_prompts_for_applicable_recovery_action() {
         let status = MachineRuntimeStatus {
             bound: true,
             runtime_id: None,
@@ -2537,17 +2548,34 @@ mod tests {
         };
         let mut install_status =
             taovm_application::RestoreInstallStatus::absent(taovm_domain::MachineId::new_v4());
+        let mut panel = InstallationPanel::default();
+        let id = install_status.machine_id;
+        panel.selected = Some(id);
+        panel.ensure_view(id).status.status = TaskStatus::Running;
+        assert_eq!(next_step(&panel, &status), None);
+        panel.ensure_view(id).status.status = TaskStatus::Ready;
+        panel.ensure_view(id).status.value = Some(install_status.clone());
+        assert_eq!(
+            next_step(&panel, &status),
+            Some("下一步：选择恢复模式并预检。")
+        );
+        panel.ensure_view(id).status.status = TaskStatus::Failed;
+        assert_eq!(next_step(&panel, &status), None);
+
         install_status.recovery_exists = true;
+        install_status.stage = Some("ready".to_owned());
+        panel.ensure_view(id).status.status = TaskStatus::Ready;
+        panel.ensure_view(id).status.value = Some(install_status.clone());
+        assert_eq!(next_step(&panel, &status), None);
+
+        install_status.stage = Some("restoring".to_owned());
         install_status.retry = Some(RestoreRetryOffer {
             phase: taovm_application::RestoreInstallPhase::Restore,
             next_attempt: 2,
             preparation_revision: 3,
         });
-        let mut panel = InstallationPanel::default();
-        let id = install_status.machine_id;
-        panel.selected = Some(id);
         panel.ensure_view(id).status.value = Some(install_status);
-        assert!(next_step(&panel, &status).contains("重试"));
+        assert!(next_step(&panel, &status).unwrap().contains("重试"));
     }
 
     /// 重试必须同时满足共享三项授权与具体尝试号确认；按钮禁用原因明示缺项。

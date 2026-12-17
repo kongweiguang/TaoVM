@@ -54,9 +54,18 @@ impl Orchestrator {
         })
     }
 
-    /// 打开已有机器；状态损坏/机器繁忙时拒绝，不自动修复。
+    /// 打开安装状态并严格核对准备时的 P04 快照。
     pub fn open(machine_dir: &Path) -> Result<Self> {
-        let store = StateStore::open(machine_dir)?;
+        Self::from_existing_store(StateStore::open(machine_dir)?)
+    }
+
+    /// 用于进程对账。未到 Ready 时仍须通过完整的安装快照校验。
+    pub fn open_for_reconciliation(machine_dir: &Path) -> Result<Self> {
+        Self::from_existing_store(StateStore::open_for_reconciliation(machine_dir)?)
+    }
+
+    /// 从已持锁的存储加载状态，确保后续结算与打开时使用相同的校验。
+    fn from_existing_store(store: StateStore) -> Result<Self> {
         let record = store.load()?;
         Ok(Self {
             store,

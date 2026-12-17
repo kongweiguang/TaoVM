@@ -259,6 +259,14 @@ impl PrepareLock {
 pub struct StateStore {
     layout: RecoveryLayout,
     lock_file: File,
+    access: StoreAccess,
+}
+
+/// 安装执行始终核对准备快照。对账在 Ready 后使用持久化的机器身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreAccess {
+    Install,
+    Reconcile,
 }
 
 impl StateStore {
@@ -425,7 +433,11 @@ impl StateStore {
                 )
             })?;
             Ok(PreparedMachine {
-                store: Self { layout, lock_file },
+                store: Self {
+                    layout,
+                    lock_file,
+                    access: StoreAccess::Install,
+                },
                 record,
             })
         })();
@@ -474,6 +486,16 @@ impl StateStore {
     /// 打开已有 recovery。先核对 P04 目录/标记/投影，再取得 OS 锁、读状态、修复
     /// P08 锁投影；任一身份不符或链接都拒绝，不自动重建。
     pub fn open(machine_dir: &Path) -> Result<Self> {
+        Self::open_with_access(machine_dir, StoreAccess::Install)
+    }
+
+    /// 对账使用同一把排它锁。在 Ready 之后，合法配置修订不影响退出事实的回读与结算。
+    pub(crate) fn open_for_reconciliation(machine_dir: &Path) -> Result<Self> {
+        Self::open_with_access(machine_dir, StoreAccess::Reconcile)
+    }
+
+    /// 核对路径、锁和状态后读取或修复已存在的 P08 锁投影。
+    fn open_with_access(machine_dir: &Path, access: StoreAccess) -> Result<Self> {
         let layout = RecoveryLayout::open(machine_dir)?;
         layout.require_existing()?;
         let lock_path = layout.os_lock_path();
@@ -508,13 +530,17 @@ impl StateStore {
                 format!("machine recovery is locked by another process: {e}"),
             )
         })?;
-        let store = Self { layout, lock_file };
+        let store = Self {
+            layout,
+            lock_file,
+            access,
+        };
         let record = store.load()?;
         store.ensure_restore_lock(&record)?;
         Ok(store)
     }
 
-    /// 只读读取状态并核对 P04 身份；不取得写锁。
+    /// 按打开时的用途核对状态与 P04 身份。读取本身不写盘。
     pub fn load(&self) -> Result<InstallRecord> {
         let record: InstallRecord = read_json(&self.layout.state_path(), 8 * 1024 * 1024)?;
         self.verify_identity(&record)?;
@@ -522,8 +548,8 @@ impl StateStore {
         Ok(record)
     }
 
-    /// 提交状态：先原子写 `restore-state.json`，再更新 P08 兼容锁。状态是权威；
-    /// 若锁写入失败，下次 open 会从状态修复，不能把已提交状态回退。
+    /// 提交前复核状态修订与机器绑定。Ready 对账留在终态。
+    /// 先原子写状态，再更新 P08 兼容锁，后续打开可从权威状态修复锁文件。
     pub fn commit(
         &mut self,
         next: &InstallRecord,
@@ -551,6 +577,15 @@ impl StateStore {
             return Err(Error::new(
                 ErrorCode::StateConflict,
                 "P04 identity snapshot must not change during P09 commit",
+            ));
+        }
+        if self.access == StoreAccess::Reconcile
+            && current.stage == Stage::Ready
+            && next.stage != Stage::Ready
+        {
+            return Err(Error::new(
+                ErrorCode::StageTransitionInvalid,
+                "process reconciliation cannot leave the Ready stage",
             ));
         }
         let mut published = next.clone();
@@ -583,8 +618,11 @@ impl StateStore {
         &self.layout
     }
 
-    /// 核对状态 machine id 与 P04 当前/持久化快照一致。
+    /// 安装执行核对完整快照。对账回读 Ready 时需保留状态所属的机器和目录身份。
     fn verify_identity(&self, record: &InstallRecord) -> Result<()> {
+        if self.access == StoreAccess::Reconcile && record.stage == Stage::Ready {
+            return verify_ready_identity(&self.layout, record);
+        }
         if record.machine_id != self.layout.machine_id() {
             return Err(Error::new(
                 ErrorCode::StateIdentityMismatch,
@@ -756,7 +794,7 @@ pub fn read_restore_lock(machine_dir: &Path) -> Result<RestoreLockDocument> {
     read_json(&layout.restore_lock_path(), 64 * 1024)
 }
 
-/// 只读读取状态，不取得锁；供 status/plan/verify/replay。
+/// 严格读取状态与准备时的 P04 投影，用于需要核对历史快照的调用方。
 pub fn read_record(machine_dir: &Path) -> Result<InstallRecord> {
     let layout = RecoveryLayout::open(machine_dir)?;
     layout.require_existing()?;
@@ -823,13 +861,8 @@ pub fn read_prepared_record(machine_dir: &Path) -> Result<Option<InstallRecord>>
     }
 }
 
-/// One launch-relevant difference between the persisted P09 snapshot and the
-/// current P04 projection.
-///
-/// Display-only changes (name, revision, projection bytes) are deliberately not
-/// listed here: they can be shown while execution stays blocked by the strict
-/// reader. A resource, image, task, marker or machine-identity change means the
-/// old preparation no longer describes the machine that would launch.
+/// One launch-relevant difference between an unfinished installation snapshot
+/// and the current P04 projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreparedChange {
     MachineId,
@@ -862,7 +895,8 @@ impl PreparedChange {
 /// Display-only classification of a persisted preparation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreparedProjection {
-    /// The snapshot still matches the current P04 projection representation.
+    /// The unfinished snapshot still matches, or the installed record passed
+    /// the Ready identity check and no longer depends on preparation revisions.
     Current,
     /// Only the display name/revision/projection bytes changed. The launch
     /// fields are equal, so the old preparation can still be shown, but the
@@ -884,6 +918,25 @@ pub struct PreparedStateRead {
     pub projection: PreparedProjection,
 }
 
+/// Ready 状态归属由目录、当前 P04 绑定和历史标记确认。后续保存的端口等配置
+/// 可以推进当前投影，历史安装证据仍绑定同一台机器。
+fn verify_ready_identity(layout: &RecoveryLayout, record: &InstallRecord) -> Result<()> {
+    let current = &layout.p04().record;
+    if record.machine_id != current.machine_id || record.p04.machine_id != current.machine_id {
+        return Err(Error::new(
+            ErrorCode::P04MachineMismatch,
+            "Ready state or its P04 snapshot belongs to another machine",
+        ));
+    }
+    if !sha256_eq(&record.p04.marker_sha256, &current.marker_sha256) {
+        return Err(Error::new(
+            ErrorCode::P04MarkerInvalid,
+            "P04 machine marker no longer matches the installed state",
+        ));
+    }
+    Ok(())
+}
+
 /// Read an existing recovery for *display only*, classifying projection changes
 /// instead of rejecting the whole card.
 ///
@@ -897,9 +950,9 @@ pub struct PreparedStateRead {
 /// * resource, guest, image, marker, machine-id or task changes are reported as
 ///   [`PreparedProjection::Blocked`] with every affected item.
 ///
-/// It never calls `verify_unchanged` and never writes. The execution paths
-/// (`StateStore::open`, `Orchestrator::open`, `begin_launch`) keep using the
-/// strict check and therefore cannot bypass it through this function.
+/// Ready records retain their completed status when the current P04 configuration
+/// changes. The recovery path and machine identity still have to match. This reader
+/// is read-only. Installation execution opens the store with strict validation.
 pub fn read_prepared_state(machine_dir: &Path) -> Result<Option<PreparedStateRead>> {
     let layout = RecoveryLayout::open(machine_dir)?;
     match std::fs::symlink_metadata(layout.recovery_dir()) {
@@ -924,6 +977,14 @@ pub fn read_prepared_state(machine_dir: &Path) -> Result<Option<PreparedStateRea
     }
     layout.require_existing()?;
     let record: InstallRecord = read_json(&layout.state_path(), 8 * 1024 * 1024)?;
+    if record.stage == Stage::Ready {
+        verify_ready_identity(&layout, &record)?;
+        record.validate()?;
+        return Ok(Some(PreparedStateRead {
+            record,
+            projection: PreparedProjection::Current,
+        }));
+    }
     if record.machine_id != layout.machine_id() {
         return Err(Error::new(
             ErrorCode::StateIdentityMismatch,

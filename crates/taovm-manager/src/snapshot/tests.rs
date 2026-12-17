@@ -514,6 +514,41 @@ fn write_recovery(
     system
 }
 
+/// 用已安装的合成机器走真实配置保存与概览读回，确保独立的 P04 修订可以推进。
+#[test]
+fn restore_status_stays_installed_after_fixed_port_save() {
+    let fixture = Fixture::new("restore-ready-revision");
+    let backend = &fixture.backend;
+    let id = fixture.machine.id();
+    let revision = current_revision(&fixture);
+    let state_path = taovm_restore::store::state_path(&fixture.machine_dir);
+    let before = std::fs::read(&state_path).unwrap();
+    backend
+        .update_config(
+            id,
+            revision,
+            vec![ConfigChange::port_forwards(vec![
+                taovm_domain::PortForward::new(42222, 22).unwrap(),
+            ])],
+        )
+        .unwrap();
+    assert!(current_revision(&fixture) > revision);
+
+    let status = backend.restore_install_status(id).unwrap();
+    assert_eq!(status.stage.as_deref(), Some("ready"));
+    assert_eq!(status.installation_label, "已安装就绪");
+    assert_eq!(
+        status.preparation_state,
+        taovm_application::RestorePreparationState::Current
+    );
+    assert!(status.changes.is_empty());
+    assert!(!status.reconciliation.blocks_launch());
+    assert!(!status.may_launch);
+    assert!(!status.start_allowed());
+    assert!(!status.retry_allowed());
+    assert_eq!(std::fs::read(state_path).unwrap(), before);
+}
+
 /// 复制必须产出与源独立、内容一致的副本，并保留稀疏洞（写入量小于逻辑大小）。
 #[test]
 fn copy_is_independent_and_preserves_holes() {

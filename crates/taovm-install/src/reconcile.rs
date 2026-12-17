@@ -18,7 +18,6 @@
 use crate::error::{Result, blocked};
 use std::path::Path;
 use taovm_restore::fsx::absolutize;
-use taovm_restore::layout::RecoveryLayout;
 use taovm_restore::serial::SerialProgress;
 use taovm_restore::state::{ExitDecision, InstallRecord, NextAction, ProcessState, Stage};
 use taovm_restore::time::Timestamp;
@@ -137,22 +136,14 @@ pub fn reconcile(machine_dir: &Path) -> Result<Reconciliation> {
     reconcile_with_probe(machine_dir, &taovm_stambha::process::probe_process)
 }
 
-/// 进程事实由调用方提供，生产使用系统探测，测试注入合成事实，避免查询真实进程。
+/// 用对账入口加载状态并核对进程身份。Ready 的正常配置修订不影响安装终态。
 pub(crate) fn reconcile_with_probe(
     machine_dir: &Path,
     probe: &dyn Fn(u32) -> taovm_stambha::process::ProcessProbe,
 ) -> Result<Reconciliation> {
     let machine_dir = absolutize(machine_dir)?;
-    let mut orchestrator = Orchestrator::open(&machine_dir)?;
-    let layout = RecoveryLayout::open(&machine_dir)?;
+    let mut orchestrator = Orchestrator::open_for_reconciliation(&machine_dir)?;
     let record = orchestrator.record().clone();
-    if record.machine_id != layout.machine_id() {
-        return Err(blocked(
-            ErrorCode::StateIdentityMismatch,
-            "install record machine id does not match the P04 directory",
-            "reopen the original machine; never copy recovery files between machines",
-        ));
-    }
     let phase_process = active_process(&record);
     let Some((phase, process)) = phase_process else {
         let next_action = orchestrator.next_action()?;
@@ -435,8 +426,7 @@ pub fn abandon_unreconciled_launch(
 }
 
 /// 注入式实现：生产入口传入真实进程表扫描，隔离测试传入明确的合成候选。
-/// 许可、归属与 fail-closed 逻辑与生产完全相同，测试不依赖本机是否恰好运行
-/// 同名 QEMU，也不会因并行夹具造成间歇失败。
+/// 用与状态回读相同的对账入口读取许可。测试注入进程扫描结果。
 pub(crate) fn abandon_unreconciled_launch_with_scan(
     machine_dir: &Path,
     expected_permit: &str,
@@ -453,7 +443,7 @@ pub(crate) fn abandon_unreconciled_launch_with_scan(
         )
     })?;
     let machine_dir = absolutize(machine_dir)?;
-    let mut orchestrator = Orchestrator::open(&machine_dir)?;
+    let mut orchestrator = Orchestrator::open_for_reconciliation(&machine_dir)?;
     let record = orchestrator.record().clone();
     let Some((_phase, process)) = active_process(&record) else {
         return Err(blocked(

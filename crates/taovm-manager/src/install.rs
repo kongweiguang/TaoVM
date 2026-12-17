@@ -396,9 +396,7 @@ impl ManagerBackend {
     }
 
     /// 读取单一恢复状态：持久化准备 + 介质回执 + 进程对账。
-    ///
-    /// 先读显示状态（不加锁、不写盘），再对账进程。对账可能把“进程已退出”
-    /// 写回 P09，这是诚实的观测修正，不会生成 permit、不会启动进程或删除介质。
+    /// 对账可结算已退出的安装进程。Ready 保留安装终态，安装执行入口关闭。
     pub(crate) fn restore_install_status(
         &self,
         machine_id: MachineId,
@@ -498,6 +496,9 @@ impl ManagerBackend {
                     ServiceErrorCode::RestoreInstallFailed,
                 ));
             }
+        }
+        if status.stage.as_deref() == Some(Stage::Ready.as_str()) {
+            status.may_launch = false;
         }
         Ok(status)
     }
@@ -1436,10 +1437,10 @@ pub(crate) fn restore_install_activity(
     }
 }
 
-/// 准备、恢复执行和结果使用同一份显示事实，恢复完成后保留原盘阶段提示。
+/// 准备、执行结果与概览共用系统状态文案。只有 Ready 显示安装就绪。
 pub(crate) fn installation_label(record: &InstallRecord) -> String {
     if record.stage.is_terminal_success() {
-        "系统已就绪".to_owned()
+        "已安装就绪".to_owned()
     } else if record.restored_post_install_phase().is_some() {
         "系统已恢复，待完成首次设置".to_owned()
     } else if record.media.is_some() {
@@ -1768,9 +1769,9 @@ mod tests {
     fn media_ready_is_not_installed() {
         let mut record = example_install_record();
         record.stage = Stage::MediaReady;
-        assert_ne!(installation_label(&record), "系统已就绪");
+        assert_ne!(installation_label(&record), "已安装就绪");
         record.stage = Stage::Ready;
-        assert_eq!(installation_label(&record), "系统已就绪");
+        assert_eq!(installation_label(&record), "已安装就绪");
     }
 
     /// 使用无介质授权的安装后请求绝不能进入恢复或校验后误制作新介质。

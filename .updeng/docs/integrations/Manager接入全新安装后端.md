@@ -66,13 +66,13 @@ let result: RestoreInstallResult =
 | `mode` / `mode_label` | 持久化恢复模式 | 未记录时显示“未记录”，不默认推荐 |
 | `stage` / `stage_label` | P09 状态机阶段 | 只显示一次，不另建摘要卡 |
 | `next_action` | 状态机下一步文案 | 不要从阶段自行推断更激进的动作 |
-| `installation_label` | 系统状态 | 区分介质已制作、系统已恢复待设置、系统已就绪 |
+| `installation_label` | 系统状态 | 区分介质已制作、系统已恢复待设置和“已安装就绪” |
 | `start_phase` | 状态机提供的普通启动阶段 | 终态和待对账状态没有普通启动动作 |
 | `post_install_phase` / `post_install_interrupted` | 原盘恢复证据及已结算的中断 | 控制“继续首次启动 / 继续设置”提示 |
 | `media_ready` / `media_label` | 介质回执是否存在 | 介质已制作不等于可跳过恢复门禁 |
 | `media_receipt_sha256` | 回执摘要 | 只显示短哈希或详情 |
 | `digest_verified` / `image_sha256` | 准备时实际流式核对 | 重开不重新扫描 25 GiB |
-| `preparation_state` / `changes` | 当前机器与准备快照的一致性 | `Changed`/`Blocked` 都不得开始 |
+| `preparation_state` / `changes` | 未完成安装的准备快照一致性 | `Changed`/`Blocked` 禁止开始。`Ready` 通过身份检查后为 `Current`，变更列表为空 |
 | `reconciliation` / `reconciliation_detail` | 进程对账 | `Launching`/`OrphanRunning`/`Unknown` 阻断新启动 |
 | `may_launch` | 是否可安全启动 | 不代替 `preparation_state`/`active` 检查 |
 | `retry` | 显式重试提议 | 必须用 `offer.confirmation(...)` 二次确认；旧尝试号/修订会被拒绝 |
@@ -81,6 +81,8 @@ let result: RestoreInstallResult =
 | `notes` | 附加说明 | 不写凭据或完整路径 |
 
 `RestoreInstallStatus::start_allowed()` 与 `retry_allowed()` 组合后端动作、目录、一致性、进程对账和活跃任务门禁。界面使用这两个方法决定当前可提交的动作。
+
+读取 `Ready` 状态时，后端核对 `machine_id`、P04 机器标记和恢复目录边界。保存端口或正常启停带来的新修订属于当前配置，安装记录保留准备时的快照。`Ready` 的安装动作关闭，正常启动按运行引擎的门禁判断。此前各阶段的安装执行与对账仍用 `verify_unchanged` 核对准备快照。
 
 ## 4. 管理器侧复核顺序
 

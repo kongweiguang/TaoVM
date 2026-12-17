@@ -33,6 +33,189 @@ fn settings() -> SupervisorSettings {
     }
 }
 
+/// 只用模拟驱动推进阶段，供状态读取测试构造经过真实状态机的 P09 记录。
+fn ready_revision_fixture(stage: Stage) -> Fixture {
+    let fixture = Fixture::new(stage.as_str());
+    let (mut prepared, _) = PreparedInstall::prepare(fixture.request()).unwrap();
+    if stage != Stage::Prepared {
+        produce_media(
+            &mut prepared,
+            &mut FakeMedia::ok(),
+            &fixture.cancel,
+            &mut NoopProgress,
+        )
+        .unwrap();
+    }
+    let phases = [
+        (LaunchPhase::Restore, DEV_COMPLETE),
+        (LaunchPhase::FirstBoot, FRAME_READY),
+        (LaunchPhase::SetupAssistant, DESKTOP_READY),
+    ];
+    let phase_count = match stage {
+        Stage::Prepared | Stage::Restoring => 0,
+        Stage::SetupAssistant => 2,
+        Stage::Ready => 3,
+        _ => panic!("unexpected fixture stage {stage:?}"),
+    };
+    let mut planner = FakeBootPlanner::new();
+    for (phase, evidence) in phases.into_iter().take(phase_count) {
+        crate::run_phase(
+            &mut prepared,
+            phase,
+            None,
+            &mut planner,
+            &mut FakeDriver::new(vec![evidence]).lines_at_exit(),
+            &fixture.cancel,
+            &mut |_| {},
+            &settings(),
+        )
+        .unwrap();
+    }
+    if stage == Stage::Restoring {
+        prepared
+            .orchestrator_mut()
+            .begin_launch(LaunchPhase::Restore, Timestamp::now())
+            .unwrap();
+    }
+    assert_eq!(prepared.record().stage, stage);
+    drop(prepared);
+    fixture
+}
+
+/// 模拟 P04 保存端口并推进修订。恢复目录及其历史快照保持原状。
+fn save_port_projection(fixture: &Fixture) {
+    let path = fixture.machine_dir.join("machine.json");
+    let mut projection: serde_json::Value =
+        taovm_restore::fsx::read_json(&path, 64 * 1024).unwrap();
+    let machine = &mut projection["machine"];
+    machine["revision"] = serde_json::json!(machine["revision"].as_u64().unwrap() + 4);
+    machine["spec"]["port_forwards"] = serde_json::json!([{"host_port": 42222, "guest_port": 22}]);
+    taovm_restore::fsx::write_json_atomic(&path, &projection).unwrap();
+}
+
+/// Ready 回读保留状态字节，与严格核对快照的安装执行入口使用不同门禁。
+#[test]
+fn ready_revision_after_port_save_stays_ready() {
+    use taovm_restore::state::NextAction;
+    use taovm_restore::store::{PreparedProjection, read_prepared_state};
+
+    let fixture = ready_revision_fixture(Stage::Ready);
+    let state_path = fixture.machine_dir.join("recovery/restore-state.json");
+    let before = std::fs::read(&state_path).unwrap();
+    save_port_projection(&fixture);
+    let result = crate::reconcile::reconcile_with_probe(&fixture.machine_dir, &|_| {
+        panic!("settled Ready must not probe a process")
+    })
+    .unwrap();
+    assert!(matches!(
+        result,
+        Reconciliation::Idle {
+            stage: Stage::Ready,
+            next_action: NextAction::Done {
+                stage: Stage::Ready
+            },
+            ..
+        }
+    ));
+    let status = read_prepared_state(&fixture.machine_dir).unwrap().unwrap();
+    assert_eq!(status.projection, PreparedProjection::Current);
+    assert_eq!(status.record.stage, Stage::Ready);
+    assert_eq!(std::fs::read(state_path).unwrap(), before);
+    let error = Orchestrator::open(&fixture.machine_dir).unwrap_err();
+    assert_code(&error, taovm_restore::ErrorCode::P04RevisionChanged);
+    fixture.cleanup();
+}
+
+/// Ready 可以先于 QEMU 退出。对账在确认进程消失后结算退出，保留终态和历史快照。
+#[test]
+fn ready_revision_reconciliation_settles_remaining_process() {
+    use taovm_restore::state::ProcessState;
+    use taovm_restore::store::{read_prepared_state, state_path};
+
+    let fixture = ready_revision_fixture(Stage::Ready);
+    let mut record = read_prepared_state(&fixture.machine_dir)
+        .unwrap()
+        .unwrap()
+        .record;
+    record.post_install.as_mut().unwrap().process = ProcessState::Running {
+        permit_id: uuid::Uuid::new_v4(),
+        pid: 4242,
+        started_at: Timestamp::now(),
+        process_start_time: Some(1),
+    };
+    taovm_restore::fsx::write_json_atomic(&state_path(&fixture.machine_dir), &record).unwrap();
+    save_port_projection(&fixture);
+
+    let result = crate::reconcile::reconcile_with_probe(&fixture.machine_dir, &|pid| {
+        assert_eq!(pid, 4242);
+        taovm_stambha::process::ProcessProbe::NotRunning
+    })
+    .unwrap();
+    assert!(matches!(
+        result,
+        Reconciliation::ProcessGone {
+            decision: ExitDecision::Ready,
+            ..
+        }
+    ));
+    let settled = read_prepared_state(&fixture.machine_dir)
+        .unwrap()
+        .unwrap()
+        .record;
+    assert_eq!(settled.stage, Stage::Ready);
+    assert_eq!(settled.p04, record.p04);
+    assert!(matches!(
+        settled.post_install.unwrap().process,
+        ProcessState::Exited { .. }
+    ));
+    fixture.cleanup();
+}
+
+/// 准备中、恢复中和设置助理都仍需要采纳时的同一份 P04 投影。
+#[test]
+fn ready_revision_exception_does_not_apply_before_ready() {
+    for stage in [Stage::Prepared, Stage::Restoring, Stage::SetupAssistant] {
+        let fixture = ready_revision_fixture(stage);
+        save_port_projection(&fixture);
+        let error = crate::reconcile::reconcile_with_probe(&fixture.machine_dir, &|_| {
+            panic!("projection change must be rejected before probing")
+        })
+        .unwrap_err();
+        assert_code(&error, taovm_restore::ErrorCode::P04RevisionChanged);
+        let error = Orchestrator::open(&fixture.machine_dir).unwrap_err();
+        assert_code(&error, taovm_restore::ErrorCode::P04RevisionChanged);
+        fixture.cleanup();
+    }
+}
+
+/// 拷入另一台机器的 Ready 记录或快照绑定时，两条状态回读路径都拒绝该身份。
+#[test]
+fn ready_revision_rejects_foreign_machine_identity() {
+    use taovm_restore::store::read_prepared_state;
+
+    let fixture = ready_revision_fixture(Stage::Ready);
+    save_port_projection(&fixture);
+    let path = fixture.machine_dir.join("recovery/restore-state.json");
+    let record: taovm_restore::state::InstallRecord =
+        taovm_restore::fsx::read_json(&path, 1024 * 1024).unwrap();
+    for wrong_record_id in [false, true] {
+        let mut foreign = record.clone();
+        foreign.p04.machine_id = uuid::Uuid::new_v4();
+        if wrong_record_id {
+            foreign.machine_id = foreign.p04.machine_id;
+        }
+        taovm_restore::fsx::write_json_atomic(&path, &foreign).unwrap();
+        let error = read_prepared_state(&fixture.machine_dir).unwrap_err();
+        assert_code(&error, taovm_restore::ErrorCode::P04MachineMismatch);
+        let error = crate::reconcile::reconcile_with_probe(&fixture.machine_dir, &|_| {
+            panic!("foreign machine must be rejected before probing")
+        })
+        .unwrap_err();
+        assert_code(&error, taovm_restore::ErrorCode::P04MachineMismatch);
+    }
+    fixture.cleanup();
+}
+
 /// 生成两次失败和第三次已确认启动的设置助理，模拟工作台离开时仍记录 Running。
 fn third_setup_assistant_attempt() -> (Fixture, PreparedInstall) {
     let (fixture, mut prepared) = prepared_fixture("third-setup-interrupted");
