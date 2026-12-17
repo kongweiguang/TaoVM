@@ -16,7 +16,11 @@
 //! revoked, taken over), `1` any other failure. Scripts should branch on the code
 //! from `--json`; the exit code is the coarse signal.
 
+#[path = "macos_tools.rs"]
+mod macos_tools;
+
 use clap::{Parser, Subcommand};
+use macos_tools::MacosToolsArgs;
 use std::process::ExitCode;
 use std::time::Duration;
 use taovm_application::CancelToken;
@@ -129,45 +133,6 @@ enum Command {
         #[command(subcommand)]
         command: WindowCommand,
     },
-}
-
-/// These options are available only on the locally owned host. The complete
-/// set is required so no saved selection or guessed digest can authorize media.
-#[derive(Debug, clap::Args)]
-struct MacosToolsArgs {
-    /// 实验性单次启动：目标 macOS ARM64 机器 UUID；来宾可见性尚未实机验证
-    #[arg(long, requires_all = ["tools_archive", "tools_archive_sha256", "tools_installer", "tools_installer_sha256"])]
-    experimental_macos_tools_vm: Option<String>,
-    /// 可信来源的 Tools tar.gz（绝对路径）
-    #[arg(long, requires = "experimental_macos_tools_vm")]
-    tools_archive: Option<std::path::PathBuf>,
-    /// 上述 tar.gz 的可信 SHA-256
-    #[arg(long, requires = "experimental_macos_tools_vm")]
-    tools_archive_sha256: Option<String>,
-    /// 可信来源的 Install.command（绝对路径）
-    #[arg(long, requires = "experimental_macos_tools_vm")]
-    tools_installer: Option<std::path::PathBuf>,
-    /// 上述 Install.command 的可信 SHA-256
-    #[arg(long, requires = "experimental_macos_tools_vm")]
-    tools_installer_sha256: Option<String>,
-}
-
-impl MacosToolsArgs {
-    /// Clap requires all fields together; retaining Option makes the default
-    /// host invocation explicitly free of any media request.
-    fn request(&self) -> Option<(String, taovm_application::MacosToolsInput)> {
-        Some((
-            self.experimental_macos_tools_vm.clone()?,
-            taovm_application::MacosToolsInput {
-                archive: self.tools_archive.clone()?,
-                archive_sha256: self.tools_archive_sha256.clone()?,
-                installer: self.tools_installer.clone()?,
-                installer_sha256: self.tools_installer_sha256.clone()?,
-                host_fingerprint: String::new(),
-                tools_port: 0,
-            },
-        ))
-    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -758,6 +723,10 @@ async fn run_host(cli: &Cli, apps_fixture: bool, macos_tools: &MacosToolsArgs) -
         Ok(host) => host,
         Err(error) => return report_error(cli, &error),
     };
+    let bootstrap = match macos_tools.open_bootstrap() {
+        Ok(server) => server,
+        Err(error) => return report_error(cli, &error.into()),
+    };
     host.announce();
     let mut media_start_failed = false;
     if let Some((machine, input)) = macos_tools.request() {
@@ -794,6 +763,7 @@ async fn run_host(cli: &Cli, apps_fixture: bool, macos_tools: &MacosToolsArgs) -
     });
 
     let result = host.run().await;
+    drop(bootstrap);
     drop(manager);
     match result {
         Ok(()) if media_start_failed => ExitCode::from(1),
@@ -2336,42 +2306,6 @@ mod tests {
             .expect("release host must refuse the fixture");
         assert_eq!(error.code(), codes::INVALID_REQUEST);
         assert!(error.message().contains("发布构建没有合成应用数据"));
-    }
-
-    /// A local media boot needs all four trusted inputs and is absent from
-    /// ordinary host runs; partial flags must never silently become None.
-    #[test]
-    fn macos_tools_host_requires_every_explicit_input() {
-        let default = Cli::try_parse_from(["taovm", "host"]).unwrap();
-        match default.command {
-            Command::Host { macos_tools, .. } => assert!(macos_tools.request().is_none()),
-            other => panic!("unexpected command: {other:?}"),
-        }
-        assert!(
-            Cli::try_parse_from(["taovm", "host", "--experimental-macos-tools-vm", "123"]).is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["taovm", "host", "--tools-archive", "C:\\fixture.tgz"]).is_err()
-        );
-        let full = Cli::try_parse_from([
-            "taovm",
-            "host",
-            "--experimental-macos-tools-vm",
-            "123",
-            "--tools-archive",
-            "C:\\fixture.tgz",
-            "--tools-archive-sha256",
-            "archive-hash",
-            "--tools-installer",
-            "C:\\fixture.command",
-            "--tools-installer-sha256",
-            "installer-hash",
-        ])
-        .unwrap();
-        match full.command {
-            Command::Host { macos_tools, .. } => assert!(macos_tools.request().is_some()),
-            other => panic!("unexpected command: {other:?}"),
-        }
     }
 
     /// 组合键拆分必须把最后一个 `+` 当作分隔符，这样 `ctrl++`（Shift 加号）

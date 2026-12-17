@@ -29,7 +29,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Global, Pixels, Subscription, TitlebarOptions, WindowBounds,
     WindowId, WindowOptions, point, px, size,
 };
-use macos_tools::{MacosToolsArgs, MacosToolsMediaRequest};
+use macos_tools::{MacosToolsArgs, MacosToolsMediaRequest, MacosToolsRequest};
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -54,6 +54,7 @@ enum Mode {
     Run,
     Check,
     Help,
+    MacosToolsBootstrap(taovm_manager::macos_tools_bootstrap::BootstrapInput),
 }
 
 /// Parsed command line. A data directory is optional and is only opened in Run
@@ -150,7 +151,17 @@ fn parse_args(arguments: Vec<String>) -> Result<Command, String> {
             "--apps-fixture 只能与 --data-dir 一起使用；隔离夹具不允许写入默认用户目录".to_owned(),
         );
     }
-    let macos_tools = macos_tools.finish(mode == Mode::Run)?;
+    let macos_tools = match macos_tools.finish(mode == Mode::Run)? {
+        Some(MacosToolsRequest::Media(request)) => Some(request),
+        Some(MacosToolsRequest::Download(input)) => {
+            if data_dir.is_some() || open_shortcut.is_some() || apps_fixture {
+                return Err("macOS Tools 回环下载是独立终端模式，与工作台启动参数互斥".to_owned());
+            }
+            mode = Mode::MacosToolsBootstrap(input);
+            None
+        }
+        None => None,
+    };
     Ok(Command {
         mode,
         data_dir,
@@ -327,6 +338,9 @@ fn print_help() {
     println!("  --tools-archive-sha256 <SHA256>        归档的可信 SHA-256");
     println!("  --tools-installer <绝对路径>           可信 Install.command");
     println!("  --tools-installer-sha256 <SHA256>      脚本的可信 SHA-256");
+    println!(
+        "  --experimental-macos-tools-bootstrap  使用以上四个文件参数开启回环下载，须在交互终端运行"
+    );
 }
 
 /// Resolve the root to open. Check/Help only print; Run opens it.
@@ -776,6 +790,7 @@ fn main() -> ExitCode {
             print_check(&command);
             ExitCode::SUCCESS
         }
+        Mode::MacosToolsBootstrap(input) => macos_tools::run_bootstrap(input),
         Mode::Run => match resolve_data_root(&command) {
             Ok(root) => {
                 let notify = wants_native_notice(

@@ -1,8 +1,8 @@
 <!-- @author kongweiguang -->
 
-# macOS ARM64 Tools 实验性单次介质启动
+# macOS ARM64 Tools 回环下载与实验性介质
 
-这条入口用于离线准备和接线验证，**尚未证明 Stambha ARM 来宾能够看到新增设备**。它不代表 Tools 已安装、已配对或 MCP 已可操作来宾；真实 Finder 挂载、运行安装器、配对及通信均待实机验收。首次恢复和设置助理不使用这条路径，目标机器必须已经到达 `Ready` 并满足正常启动的所有闸门。
+在 Windows 11、WHPX 和 Stambha macOS ARM64 的实机记录中，附加的 QEMU xHCI 和 USB 存储设备未被来宾枚举。`diskutil list` 只看到系统盘 `/dev/disk0`，`ioreg -p IOUSB` 只看到来宾原有的 `AppleT8112USBXHCI` 和 Stela 设备。同一环境的来宾可从 `10.0.2.2` 访问宿主回环端口。临时 HTTP 验证成功下载两份文件，用 `shasum -a 256` 得到与宿主一致的摘要。Stambha 实机验收可使用下文的回环入口。实验性只读 ISO 仍可用于校验介质和启动参数。
 
 宿主需事先从可信来源取得 `taovm-tools-macos-arm64.tar.gz` 和 `Install.command`，以及分别可信的 SHA-256；两份输入均不得含明文令牌、密码或私钥。这里重新计算实际复制字节的摘要，但不能凭摘要证明发布者身份或判断压缩包内是否有秘密。源必须是绝对路径、非链接的普通文件，归档最大 128 MiB，安装脚本最大 1 MiB；实际文件名不影响介质内的固定名称。
 
@@ -22,7 +22,27 @@
 `-AllowRemoteLogin -ConfirmMacSshGuard`。这两个选项只授权后续的远程登录请求。
 [安装包说明](../../../packaging/macos/README.md)
 
-## 桌面单次启动和配对
+## 回环下载与安装
+
+1. 为目标机器准备并验证安装包后，正常启动这台 NAT 来宾，在来宾桌面打开终端。保持管理该虚拟机的工作台运行，并在宿主另开一个直连 PowerShell 终端，使用两份输入的绝对路径及独立取得的可信 SHA-256。
+
+   ```powershell
+   taovm-desktop --experimental-macos-tools-bootstrap `
+     --tools-archive "$archive" --tools-archive-sha256 "$archiveSha256" `
+     --tools-installer "$installer" --tools-installer-sha256 "$installerSha256"
+   ```
+
+   这次桌面 EXE 调用只运行下载窗口，可与已有工作台同时运行。使用无界面管理器时，也可在启动 `taovm-cli host` 时附上同一组参数。回环参数与 ISO 选项 `--experimental-macos-tools-vm` 互斥。宿主会先校验实际供下载的两份文件，再显示一行来宾命令和单独的下载令牌。
+2. 把整行命令粘贴到来宾终端，按无回显提示输入下载令牌。命令在私有临时目录用 `curl -fsSL` 下载两个固定文件，禁用代理和重定向，再用 `shasum -a 256` 核对双摘要。验证通过才运行 `/bin/bash Install.command`。脚本退出时，命令会清理本次暂存的文件。
+3. 安装器显示目标机器 UUID、宿主指纹、Tools 端口和权限。核对后确认安装。在工作台「互通」页点「开始首次配对」，或在 CLI host 的本地控制台执行 `mac-tools pair <机器UUID>`。按来宾提示输入这次配对码，并保持 Tools 进程运行。诊断、文件与可选的远程登录仍按已授权的能力分别验证。
+
+**下载窗口边界**
+
+- 服务只绑定 `127.0.0.1` 的临时端口，来宾经 NAT 地址 `10.0.2.2` 访问。HTTP 采用 300 秒的临时持有者令牌。同一宿主上的客户端或来宾若取得令牌，也能在有效期内下载，因此仅在目标来宾终端使用。
+- 每次只开放 `GET /<token>/Install.command` 和 `GET /<token>/taovm-tools-macos-arm64.tar.gz`。每个文件可领取一次，中断传输也消耗该次机会。两次领取结束、到期或手动退出后，端口自动释放。独立桌面下载模式可按 Ctrl+C 提前关闭。CLI host 可用 `quit` 退出。过期或下载中断时，重新发起下载窗口获取新令牌。
+- 程序仅在直连终端显示令牌，在来宾无回显读取。请使用未开启录屏或终端转录的会话。复制的命令含两份文件摘要，下载令牌、配对码和 SSH 凭据都在命令之外。Tools 配对使用独立的一次性授权流程。
+
+## 桌面单次启动和配对（实验性 ISO）
 
 制包后，在 CLI host 控制台输入 `mac-tools release <机器UUID>`，再输入 `quit` 并等待进程退出。
 使用原数据根和验证过的两份输入启动桌面工作台。PowerShell 示例中的变量分别指向原数据根、
@@ -82,4 +102,4 @@ taovm-cli host `
 
 手动完成后，先在来宾中退出介质（如果来宾识别了它），再正常关闭虚拟机，并保持工作台或 `host` 进程运行直到关机确认。已确认进程回收后，会尝试清理本次临时镜像；下次不带这些选项启动即不再附带。`vm restart` 是同一进程内复位，不会移除本次介质。宿主崩溃、启动结果未知或清理失败可能留下 `recovery/tmp/taovm-tools-<随机ID>.iso`；不能仅凭文件存在判定 QEMU 已退出。应先按现有运行许可与进程身份流程确认回收，再由有权用户处理该明确命名的残留，不递归删除目录。
 
-现有 Reims-Go Tools 盘接线属于 `reims-ctl` 驱动；Stambha 已安装模板禁用 SATA 且默认无 USB 控制器。新增设备是否穿过 Stambha 到 macOS、是否与固件兼容，以及真实安装器与 NAT/配对通道是否可用，均需要后续隔离实机验证。当前验证限于合成输入、Windows 独立 ISO 读取器、启动参数和受控进程夹具。
+现有 Reims-Go Tools 盘接线属于 `reims-ctl` 驱动。Stambha 的 ISO 封装和引导参数可用合成输入与独立 ISO 读取器验证。回环下载入口的自动验证使用合成包与本机 TCP，来宾内执行新命令、安装和配对仍需在受控实机验收。

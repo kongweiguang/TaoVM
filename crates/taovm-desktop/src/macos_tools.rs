@@ -3,8 +3,12 @@
 //! The desktop's one-shot Tools request is separate from persisted preferences.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 use taovm_application::{MachineId, MacosToolsInput, ServiceError, StartResult};
 use taovm_manager::ManagerBackend;
+use taovm_manager::macos_tools_bootstrap::{BootstrapInput, BootstrapServer};
+
+const DOWNLOAD_FLAG: &str = "--experimental-macos-tools-bootstrap";
 
 const FLAGS: [&str; 5] = [
     "--experimental-macos-tools-vm",
@@ -30,9 +34,15 @@ impl MacosToolsMediaRequest {
     }
 }
 
+pub(super) enum MacosToolsRequest {
+    Media(MacosToolsMediaRequest),
+    Download(BootstrapInput),
+}
+
 #[derive(Default)]
 pub(super) struct MacosToolsArgs {
     values: [Option<String>; FLAGS.len()],
+    download: bool,
 }
 
 impl MacosToolsArgs {
@@ -47,6 +57,13 @@ impl MacosToolsArgs {
             Some((flag, value)) => (flag, Some(value)),
             None => (argument, None),
         };
+        if flag == DOWNLOAD_FLAG {
+            if joined.is_some() || self.download {
+                return Err(format!("{flag} 只能提供一次且不接受选项值"));
+            }
+            self.download = true;
+            return Ok(true);
+        }
         let Some(index) = FLAGS.iter().position(|&option| option == flag) else {
             return Ok(false);
         };
@@ -62,15 +79,14 @@ impl MacosToolsArgs {
         Ok(true)
     }
 
-    /// Reject a partial bundle before opening a data root. This step checks
-    /// syntax only. The engine validates the trusted digest against the bytes
-    /// used to build the image, and the manager fills the endpoint fields.
-    pub(super) fn finish(self, can_start: bool) -> Result<Option<MacosToolsMediaRequest>, String> {
-        if self.values.iter().all(Option::is_none) {
+    /// Reject an incomplete or ambiguous request before using a data root or a
+    /// socket. The selected delivery adapter verifies both files before use.
+    pub(super) fn finish(self, can_start: bool) -> Result<Option<MacosToolsRequest>, String> {
+        if !self.download && self.values.iter().all(Option::is_none) {
             return Ok(None);
         }
         if !can_start {
-            return Err("macOS Tools 介质启动参数不能与 --check 或 --help 一起使用".to_owned());
+            return Err("macOS Tools 参数不能与 --check 或 --help 一起使用".to_owned());
         }
         let [vm, archive, archive_sha256, installer, installer_sha256] = self.values;
         let [
@@ -81,24 +97,42 @@ impl MacosToolsArgs {
             installer_digest_flag,
         ] = FLAGS;
         let require = |flag, value: Option<String>| {
-            value.ok_or_else(|| format!("macOS Tools 介质启动缺少 {flag}，五个参数必须全齐"))
+            value.ok_or_else(|| format!("macOS Tools 缺少参数 {flag}"))
         };
-        let vm = require(vm_flag, vm)?;
-        let archive = require(archive_flag, archive)?;
-        let archive_sha256 = require(archive_digest_flag, archive_sha256)?;
-        let installer = require(installer_flag, installer)?;
-        let installer_sha256 = require(installer_digest_flag, installer_sha256)?;
-        let machine = MachineId::parse(&vm).map_err(|error| format!("{vm_flag}：{error}"))?;
-        Ok(Some(MacosToolsMediaRequest {
-            machine,
-            input: MacosToolsInput {
-                archive: absolute_path(archive_flag, archive)?,
-                archive_sha256: sha256(archive_digest_flag, archive_sha256)?,
-                installer: absolute_path(installer_flag, installer)?,
-                installer_sha256: sha256(installer_digest_flag, installer_sha256)?,
-                host_fingerprint: String::new(),
-                tools_port: 0,
-            },
+        let machine = match vm {
+            Some(_) if self.download => return Err(format!("{DOWNLOAD_FLAG} 与 {vm_flag} 互斥")),
+            Some(vm) => Some(MachineId::parse(&vm).map_err(|error| format!("{vm_flag}：{error}"))?),
+            None if self.download => None,
+            None => return Err(format!("macOS Tools 需要 {vm_flag} 或 {DOWNLOAD_FLAG}")),
+        };
+        let archive = absolute_path(archive_flag, require(archive_flag, archive)?)?;
+        let archive_sha256 = sha256(
+            archive_digest_flag,
+            require(archive_digest_flag, archive_sha256)?,
+        )?;
+        let installer = absolute_path(installer_flag, require(installer_flag, installer)?)?;
+        let installer_sha256 = sha256(
+            installer_digest_flag,
+            require(installer_digest_flag, installer_sha256)?,
+        )?;
+        Ok(Some(match machine {
+            Some(machine) => MacosToolsRequest::Media(MacosToolsMediaRequest {
+                machine,
+                input: MacosToolsInput {
+                    archive,
+                    archive_sha256,
+                    installer,
+                    installer_sha256,
+                    host_fingerprint: String::new(),
+                    tools_port: 0,
+                },
+            }),
+            None => MacosToolsRequest::Download(BootstrapInput {
+                archive,
+                archive_sha256,
+                installer,
+                installer_sha256,
+            }),
         }))
     }
 }
@@ -118,6 +152,21 @@ fn sha256(flag: &str, value: String) -> Result<String, String> {
         return Err(format!("{flag} 需要 64 位十六进制 SHA-256"));
     }
     Ok(value)
+}
+
+/// Run the terminal download mode alongside a workbench that already owns the VM.
+pub(super) fn run_bootstrap(input: BootstrapInput) -> ExitCode {
+    let result = BootstrapServer::open_interactive(&input).and_then(|server| {
+        eprintln!("按 Ctrl+C 可提前关闭下载窗口。");
+        server.wait()
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +271,34 @@ mod tests {
                 assert!(parse_args(args).unwrap_err().contains("不能与 --check"));
             }
         }
+    }
+
+    /// The standalone mode can run while the workbench holds its usual data root.
+    #[test]
+    fn macos_tools_bootstrap_selects_only_terminal_mode() {
+        let mut args = media_args();
+        args.splice(..2, [DOWNLOAD_FLAG.to_owned()]);
+        let command = parse_args(args.clone()).unwrap();
+        let crate::Mode::MacosToolsBootstrap(input) = command.mode else {
+            panic!("expected terminal download mode");
+        };
+        assert_eq!(input.archive_sha256, "ab".repeat(32));
+        assert_eq!(input.installer_sha256, "CD".repeat(32));
+        assert!(command.macos_tools.is_none());
+        for extra in [
+            vec!["--check"],
+            vec![FLAGS[0], VM],
+            vec!["--data-dir", "unused"],
+        ] {
+            let mixed = args
+                .iter()
+                .cloned()
+                .chain(extra.into_iter().map(str::to_owned))
+                .collect();
+            assert!(parse_args(mixed).is_err());
+        }
+        args.pop();
+        assert!(parse_args(args).is_err());
     }
 
     /// Exercise the desktop dispatch against an owned manager on an empty test

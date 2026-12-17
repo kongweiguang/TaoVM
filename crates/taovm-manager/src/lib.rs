@@ -18,6 +18,7 @@ mod guest;
 mod image_download;
 pub mod images;
 pub mod install;
+pub mod macos_tools_bootstrap;
 mod managed;
 mod management;
 // P11 资源监控：引擎已核实身份 → 唯一采样器 → 只读缓存。只在装配层接线，
