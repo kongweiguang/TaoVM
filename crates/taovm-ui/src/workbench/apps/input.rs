@@ -22,7 +22,44 @@
 //! it, and one that does still gets a refusal when the helper has not declared the
 //! capability.
 
+use std::{collections::HashSet, hash::Hash};
 use taovm_application::{AppsInputEvent, AppsKeyModifiers};
+
+/// Host-side set of buttons whose press was actually accepted for dispatch.
+///
+/// The generic parameter keeps this translation module independent of GPUI while
+/// letting each view use its platform button enum. A release is emitted only when
+/// `release` removes an existing entry; rejected presses therefore cannot produce
+/// spurious guest releases, and `take_all` provides one balanced blur cleanup.
+#[derive(Debug, Default)]
+pub(super) struct PressedButtons<B> {
+    buttons: HashSet<B>,
+}
+
+impl<B: Eq + Hash + Copy> PressedButtons<B> {
+    /// Record a press only after the view accepted it for guest dispatch.
+    pub(super) fn press(&mut self, button: B, accepted: bool) -> bool {
+        if accepted {
+            self.buttons.insert(button);
+        }
+        accepted
+    }
+
+    /// Take one balanced release, returning false for an untracked/spurious up.
+    pub(super) fn release(&mut self, button: B) -> bool {
+        self.buttons.remove(&button)
+    }
+
+    /// Drain all held buttons for focus loss or session cleanup.
+    pub(super) fn take_all(&mut self) -> Vec<B> {
+        std::mem::take(&mut self.buttons).into_iter().collect()
+    }
+
+    /// Whether no accepted guest button remains held.
+    pub(super) fn is_empty(&self) -> bool {
+        self.buttons.is_empty()
+    }
+}
 
 /// Which modifier keys were down for one keystroke.
 ///

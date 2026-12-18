@@ -21,17 +21,18 @@
 //! starts a second instance.
 
 use super::geometry;
-use super::input::{HeldModifiers, ImeComposition, utf16_len};
+use super::input::{HeldModifiers, ImeComposition, PressedButtons, utf16_len};
 use crate::shortcuts;
+use crate::titlebar;
 use crate::window_images::WindowImages;
 use crate::workbench::drop::{self, GuestDropUi};
 use crate::{components, error::UiError};
 use ::gpui::{
     AnyElement, AppContext as _, Bounds, Context, ElementInputHandler, EntityInputHandler,
     ExternalPaths, FocusHandle, Focusable, ImageSource, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, Pixels, Render, SharedString, Styled as _, StyledImage as _,
-    Subscription, Task, UTF16Selection, Window, WindowBounds, WindowOptions, canvas, div, img,
-    point, px, size,
+    ObjectFit, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Task, UTF16Selection, Window, WindowBounds,
+    WindowOptions, canvas, div, img, point, px, size,
 };
 use gpui_kit::TitlebarOptions;
 use gpui_kit::assets::IconName;
@@ -43,7 +44,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use std::{
     cell::Cell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -66,6 +67,62 @@ const SESSION_RETRY: Duration = Duration::from_millis(650);
 /// Input is sent one event at a time; the queue is a protective bound, not a
 /// normal path (a burst of pointer moves is coalesced before it enters).
 const MAX_INPUT_QUEUE: usize = 32;
+
+/// Whether an input event is a recovery release rather than ordinary guest input.
+/// Releases get a separate capacity budget so a full motion/key queue cannot strand
+/// a pressed button or key in the guest.
+fn is_release_input(event: &AppsInputEvent) -> bool {
+    matches!(
+        event,
+        AppsInputEvent::PointerButton { pressed: false, .. }
+            | AppsInputEvent::Key { pressed: false, .. }
+    )
+}
+
+/// Enqueue one event while preserving the ordering boundaries between motion,
+/// buttons, keys and text. Only a motion already at the back can be replaced:
+/// deleting older moves would make a queued click land at the wrong coordinate.
+/// Ordinary events have a bounded budget; releases use a separate recovery budget
+/// and are never rejected just because that ordinary budget is full.
+fn enqueue_apps_input(queue: &mut VecDeque<AppsInputEvent>, event: AppsInputEvent) -> bool {
+    if matches!(&event, AppsInputEvent::PointerMove { .. })
+        && let Some(back) = queue.back_mut()
+        && matches!(back, AppsInputEvent::PointerMove { .. })
+    {
+        *back = event;
+        return true;
+    }
+    if !is_release_input(&event)
+        && queue
+            .iter()
+            .filter(|queued| !is_release_input(queued))
+            .count()
+            >= MAX_INPUT_QUEUE
+    {
+        return false;
+    }
+    // Release events are bounded by the held host buttons/keys tracked by the
+    // view, rather than by the ordinary-event budget. Keeping them acceptable is
+    // what makes overflow recovery unable to leave a guest button or key down.
+    queue.push_back(event);
+    true
+}
+
+/// Calculate the guest size from the measured content canvas when available.
+/// Before the first prepaint, subtract the shared title bar from the outer
+/// window; subsequent measurements also exclude the footer and inline notices.
+fn surface_guest_size(
+    outer: (f32, f32),
+    measured_canvas: Option<(f32, f32)>,
+    scale: f32,
+) -> (u32, u32) {
+    let (width, height) = measured_canvas
+        .filter(|(width, height)| *width > 0. && *height > 0.)
+        .unwrap_or_else(|| {
+            geometry::content_surface_size(outer.0, outer.1, titlebar::TITLE_BAR_HEIGHT)
+        });
+    geometry::guest_size(width, height, scale)
+}
 
 /// Window options for one proxy.
 ///
@@ -663,6 +720,11 @@ pub(super) struct AppsWindowView {
     /// coalesced so a drag does not replay dozens of positions.
     input_queue: VecDeque<AppsInputEvent>,
     input_busy: bool,
+    /// Only accepted presses are eligible for a later guest release.
+    pressed_buttons: PressedButtons<::gpui::MouseButton>,
+    /// Key releases remember the modifiers of the accepted press so cleanup
+    /// clears the same guest chord rather than a different modifier state.
+    pressed_keys: BTreeMap<String, taovm_application::AppsKeyModifiers>,
     /// Focus commands have their own queue: they must not be dropped or delayed
     /// by retry/reopen/rebind, which share `busy`.
     focus: FocusQueue,
@@ -770,6 +832,8 @@ impl AppsWindowView {
             ime: ImeComposition::default(),
             input_queue: VecDeque::new(),
             input_busy: false,
+            pressed_buttons: PressedButtons::default(),
+            pressed_keys: BTreeMap::new(),
             focus: FocusQueue::default(),
             focus_sync_pending: false,
             focus_sync_attempted_generation: 0,
@@ -811,7 +875,7 @@ impl AppsWindowView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                let changed = this.apply_snapshot(result);
+                let changed = this.apply_snapshot(result, cx);
                 if changed {
                     this.emit_session_event(cx);
                 }
@@ -831,7 +895,7 @@ impl AppsWindowView {
                 .background_spawn(async move { backend.apps_snapshot(id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let changed = this.apply_snapshot(result);
+                let changed = this.apply_snapshot(result, cx);
                 if changed {
                     this.emit_session_event(cx);
                 }
@@ -865,7 +929,11 @@ impl AppsWindowView {
     /// (for example a machine restart), so the window drops its frame and retires its texture.
     ///
     /// 返回会话/引擎代次是否变化：调用方据此通知工作台更新宿主窗口条目的会话戳。
-    fn apply_snapshot(&mut self, result: Result<AppsSnapshot, ServiceError>) -> bool {
+    fn apply_snapshot(
+        &mut self,
+        result: Result<AppsSnapshot, ServiceError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match result {
             Ok(snapshot) => {
                 // 同引擎代次内会话代次单调递增：系统重连后旧快照延迟到达时
@@ -881,6 +949,12 @@ impl AppsWindowView {
                     snapshot.machine_generation,
                     snapshot.session_generation,
                 );
+                if stamp_changed {
+                    // Capture the old booking before advancing the generation. The
+                    // application’s FocusLost recovery releases all held guest input.
+                    self.release_inputs_for_session(cx);
+                    self.input_queue.clear();
+                }
                 self.machine_generation = snapshot.machine_generation;
                 self.session_generation = snapshot.session_generation;
                 self.lifecycle.observe_snapshot(
@@ -903,6 +977,9 @@ impl AppsWindowView {
                 }
                 match snapshot.window(self.key) {
                     None => {
+                        let _ = self.pressed_buttons.take_all();
+                        self.pressed_keys.clear();
+                        self.input_queue.clear();
                         self.error = Some(UiError::new(
                             "TAOVM_APP_WINDOW_RESET",
                             "窗口记录已随会话重置；来宾应用没有被重新启动",
@@ -920,6 +997,9 @@ impl AppsWindowView {
                             record.phase,
                             StreamPhase::AwaitingFirstFrame | StreamPhase::Streaming
                         ) {
+                            let _ = self.pressed_buttons.take_all();
+                            self.pressed_keys.clear();
+                            self.input_queue.clear();
                             self.images.clear();
                             self.frame_seq = 0;
                             self.frame_size = None;
@@ -951,6 +1031,11 @@ impl AppsWindowView {
         {
             return;
         }
+        // The reconnect path releases guest-held input in the application layer;
+        // drop only the local holds and stale ordinary events before reusing the view.
+        let _ = self.pressed_buttons.take_all();
+        self.pressed_keys.clear();
+        self.input_queue.clear();
         self.machine_generation = machine_generation;
         self.session_generation = session_generation;
         if self.frame_generation != session_generation {
@@ -965,6 +1050,62 @@ impl AppsWindowView {
         cx.notify();
     }
 
+    /// Release held input against the current (old) session booking before a
+    /// generation change. This does not use the new session's queue or identity.
+    fn release_inputs_for_session(&mut self, cx: &mut Context<Self>) {
+        if self.pressed_buttons.is_empty() && self.pressed_keys.is_empty() {
+            return;
+        }
+        let _ = self.pressed_buttons.take_all();
+        self.pressed_keys.clear();
+        let Some(booking) = self.lifecycle.coordinator.write_booking() else {
+            return;
+        };
+        let backend = self.backend.clone();
+        let id = self.machine;
+        cx.background_spawn(async move {
+            let _ = backend.apps_window_command_owned(
+                id,
+                booking.machine_generation,
+                booking.session_generation,
+                booking.owner,
+                booking.instance,
+                AppsWindowCommand::FocusLost,
+            );
+        })
+        .detach();
+    }
+
+    /// Queue balanced releases for every host button/key actually accepted.
+    /// These events bypass the ordinary input gate and have their own queue budget.
+    fn release_held_inputs(&mut self, cx: &mut Context<Self>) {
+        if self.pressed_buttons.is_empty() && self.pressed_keys.is_empty() {
+            return;
+        }
+        for host_button in self.pressed_buttons.take_all() {
+            let Some(button) = pointer_button(host_button) else {
+                continue;
+            };
+            let _ = self.queue_input(
+                AppsInputEvent::PointerButton {
+                    button,
+                    pressed: false,
+                },
+                cx,
+            );
+        }
+        for (key, modifiers) in std::mem::take(&mut self.pressed_keys) {
+            let _ = self.queue_input(
+                AppsInputEvent::Key {
+                    key,
+                    modifiers,
+                    pressed: false,
+                },
+                cx,
+            );
+        }
+    }
+
     /// Queue one focus command. Focus never shares the mutation `busy` gate, so a
     /// retry or reconnect cannot swallow the activation that gives the window
     /// input focus.
@@ -973,6 +1114,7 @@ impl AppsWindowView {
             // Leaving the window ends any host composition: the candidate was never
             // confirmed, and a later commit must not arrive after focus moved.
             self.ime.cancel();
+            self.release_held_inputs(cx);
         }
         if let Some(command) = self.focus.request(command) {
             self.send_focus(command, cx);
@@ -1004,7 +1146,7 @@ impl AppsWindowView {
                 let next = this.focus.complete();
                 match result {
                     Ok(snapshot) => {
-                        let changed = this.apply_snapshot(Ok(snapshot));
+                        let changed = this.apply_snapshot(Ok(snapshot), cx);
                         if changed {
                             this.emit_session_event(cx);
                         }
@@ -1054,6 +1196,8 @@ impl AppsWindowView {
             // Anything that retires a stream must release held input first; the
             // backend does it too, but clearing the local queue prevents a stale
             // event from being sent into the new stream.
+            let _ = self.pressed_buttons.take_all();
+            self.pressed_keys.clear();
             self.input_queue.clear();
         }
         let backend = self.backend.clone();
@@ -1084,12 +1228,12 @@ impl AppsWindowView {
                         if let Some(notice) = snapshot.notice.clone() {
                             this.notice = Some(SharedString::from(notice));
                         }
-                        this.apply_snapshot(Ok(snapshot));
+                        this.apply_snapshot(Ok(snapshot), cx);
                         this.rebind_pending = false;
                         this.emit_session_event(cx);
                     }
                     Err(error) => {
-                        this.apply_snapshot(Err(error));
+                        this.apply_snapshot(Err(error), cx);
                         this.rebind_pending = false;
                         this.reload_quiet(cx);
                     }
@@ -1107,6 +1251,8 @@ impl AppsWindowView {
     pub(super) fn close_retaining(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.frame_loop.take();
         self.images.release(window);
+        let _ = self.pressed_buttons.take_all();
+        self.pressed_keys.clear();
         self.input_queue.clear();
         self.ime.cancel();
         drop::release_on_exit(self, cx);
@@ -1117,9 +1263,14 @@ impl AppsWindowView {
     fn report_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         let bounds = window.bounds();
         let scale = window.scale_factor();
-        let guest = geometry::guest_size(
-            bounds.size.width.as_f32(),
-            bounds.size.height.as_f32(),
+        // Once prepaint has measured the real surface, use that exact rectangle:
+        // it excludes the title bar, footer, notices and drop panel together.
+        // The title-bar subtraction is only a provisional first-layout fallback.
+        let canvas = self.canvas_bounds.get();
+        let measured = (canvas.size.width.as_f32(), canvas.size.height.as_f32());
+        let guest = surface_guest_size(
+            (bounds.size.width.as_f32(), bounds.size.height.as_f32()),
+            Some(measured),
             scale,
         );
         if self.last_size == Some(guest) {
@@ -1163,6 +1314,8 @@ impl AppsWindowView {
             return;
         };
         self.busy = true;
+        let _ = self.pressed_buttons.take_all();
+        self.pressed_keys.clear();
         self.input_queue.clear();
         self.ime.cancel();
         let backend = self.backend.clone();
@@ -1206,7 +1359,7 @@ impl AppsWindowView {
                         this.notice = None;
                     }
                 }
-                this.apply_snapshot(result);
+                this.apply_snapshot(result, cx);
                 this.emit_session_event(cx);
                 cx.notify();
             });
@@ -1354,35 +1507,39 @@ impl AppsWindowView {
         }));
     }
 
-    /// Normalize a host pointer position into the guest surface (`0.0..=1.0`).
+    /// Normalize a host pointer position into the actual contain-rendered guest
+    /// image. Letterbox points are rejected, never clamped into a false guest click.
     fn surface_point(&self, position: ::gpui::Point<Pixels>) -> Option<(f64, f64)> {
         let bounds = self.canvas_bounds.get();
-        let width = bounds.size.width.as_f32();
-        let height = bounds.size.height.as_f32();
-        if width <= 0. || height <= 0. {
-            return None;
-        }
-        let x = (position.x.as_f32() - bounds.origin.x.as_f32()) / width;
-        let y = (position.y.as_f32() - bounds.origin.y.as_f32()) / height;
-        Some((f64::from(x.clamp(0., 1.)), f64::from(y.clamp(0., 1.))))
+        let (frame_width, frame_height) = self.frame_size?;
+        geometry::contain_normalized_point(
+            bounds.size.width.as_f32(),
+            bounds.size.height.as_f32(),
+            frame_width,
+            frame_height,
+            position.x.as_f32() - bounds.origin.x.as_f32(),
+            position.y.as_f32() - bounds.origin.y.as_f32(),
+        )
     }
 
     /// Queue one input event unless it would overflow the protective bound.
-    fn queue_input(&mut self, event: AppsInputEvent, cx: &mut Context<Self>) {
-        if !self.images.has_frame() || !self.input_capable() {
+    fn queue_input(&mut self, event: AppsInputEvent, cx: &mut Context<Self>) -> bool {
+        // Releases bypass the ordinary frame/capability gate: after focus or a
+        // stream disappears they are exactly the events needed for recovery.
+        if !is_release_input(&event)
+            && (!self.images.has_frame()
+                || !self.input_capable()
+                || self.lifecycle.coordinator.write_booking().is_none())
+        {
             // Without a declared+granted input capability there is no send path;
             // attempting one would only produce false "input failed" notices.
-            return;
+            return false;
         }
-        if matches!(event, AppsInputEvent::PointerMove { .. }) {
-            self.input_queue
-                .retain(|queued| !matches!(queued, AppsInputEvent::PointerMove { .. }));
+        if !enqueue_apps_input(&mut self.input_queue, event) {
+            return false;
         }
-        if self.input_queue.len() >= MAX_INPUT_QUEUE {
-            return;
-        }
-        self.input_queue.push_back(event);
         self.flush_input(cx);
+        true
     }
 
     /// Send the next queued input event; at most one is in flight.
@@ -1397,6 +1554,8 @@ impl AppsWindowView {
         let Some(event) = self.input_queue.pop_front() else {
             return;
         };
+        let session_generation = booking.session_generation;
+        let machine_generation = booking.machine_generation;
         self.input_busy = true;
         let backend = self.backend.clone();
         let id = self.machine;
@@ -1416,15 +1575,26 @@ impl AppsWindowView {
             let _ = this.update(cx, |this, cx| {
                 this.input_busy = false;
                 if let Err(error) = result {
-                    // A refused event is not a crash: show why, drop the rest of
-                    // the queue (the backend already released held keys) and let
-                    // the user re-focus the window.
-                    this.input_queue.clear();
-                    this.notice = Some(SharedString::from(format!(
-                        "输入未发送：{}",
-                        error.message()
-                    )));
-                    this.reload(cx);
+                    // A refused ordinary event must not erase already queued ups.
+                    // The failed event was popped, so retaining only releases also
+                    // prevents retrying the same failed release forever.
+                    if this.session_generation == session_generation
+                        && this.machine_generation == machine_generation
+                    {
+                        this.input_queue.retain(is_release_input);
+                        let _ = this.pressed_buttons.take_all();
+                        this.pressed_keys.clear();
+                        this.notice = Some(SharedString::from(format!(
+                            "输入未发送：{}",
+                            error.message()
+                        )));
+                        this.flush_input(cx);
+                        this.reload(cx);
+                    } else {
+                        // A late failure from an old booking must not strand work
+                        // already queued for the current generation.
+                        this.flush_input(cx);
+                    }
                 } else {
                     this.flush_input(cx);
                 }
@@ -1457,16 +1627,24 @@ impl AppsWindowView {
         let Some(button) = pointer_button(event.button) else {
             return;
         };
-        self.queue_input(AppsInputEvent::PointerMove { x, y }, cx);
-        self.queue_input(
+        // The press uses the last accepted move as its guest coordinate. If that
+        // move could not be queued, do not create an untracked press at stale XY.
+        if !self.queue_input(AppsInputEvent::PointerMove { x, y }, cx) {
+            return;
+        }
+        let accepted = self.queue_input(
             AppsInputEvent::PointerButton {
                 button,
                 pressed: true,
             },
             cx,
         );
+        self.pressed_buttons.press(event.button, accepted);
     }
 
+    /// Balanced release for both an inside and an outside mouse-up. Untracked
+    /// ups are ignored, which suppresses releases after rejected letterbox or
+    /// unfocused presses.
     fn on_mouse_up(
         &mut self,
         event: &::gpui::MouseUpEvent,
@@ -1476,6 +1654,9 @@ impl AppsWindowView {
         let Some(button) = pointer_button(event.button) else {
             return;
         };
+        if !self.pressed_buttons.release(event.button) {
+            return;
+        }
         self.queue_input(
             AppsInputEvent::PointerButton {
                 button,
@@ -1528,6 +1709,8 @@ impl AppsWindowView {
     }
 
     /// Gate guest keys on the frame so a proxy waiting for pixels cannot take input.
+    /// Forward a key press only after the ordinary input gate accepts it, and
+    /// remember its modifiers for a balanced release or focus-loss cleanup.
     fn on_key_down(
         &mut self,
         event: &::gpui::KeyDownEvent,
@@ -1544,16 +1727,23 @@ impl AppsWindowView {
             self.ime.note_key(&event.keystroke.key);
             return;
         }
-        self.queue_input(
+        let key = event.keystroke.key.to_string();
+        let modifiers = key_modifiers(&event.keystroke);
+        let accepted = self.queue_input(
             AppsInputEvent::Key {
-                key: event.keystroke.key.to_string(),
-                modifiers: key_modifiers(&event.keystroke),
+                key: key.clone(),
+                modifiers,
                 pressed: true,
             },
             cx,
         );
+        if accepted {
+            self.pressed_keys.insert(key, modifiers);
+        }
     }
 
+    /// Emit a key release only for a tracked press, using the original chord so
+    /// modifier changes cannot leave a different guest key held down.
     fn on_key_up(
         &mut self,
         event: &::gpui::KeyUpEvent,
@@ -1566,10 +1756,14 @@ impl AppsWindowView {
         if self.ime.take_suppressed_release(&event.keystroke.key) {
             return;
         }
+        let key = event.keystroke.key.to_string();
+        let Some(modifiers) = self.pressed_keys.remove(&key) else {
+            return;
+        };
         self.queue_input(
             AppsInputEvent::Key {
-                key: event.keystroke.key.to_string(),
-                modifiers: key_modifiers(&event.keystroke),
+                key,
+                modifiers,
                 pressed: false,
             },
             cx,
@@ -1604,8 +1798,9 @@ impl AppsWindowView {
             .and_then(|snapshot| snapshot.window(self.key))
     }
 
-    /// Render the header: app title, machine, role, session state and input state.
-    fn render_header(&self, cx: &Context<Self>) -> AnyElement {
+    /// Render the shared title bar so standalone proxy windows remain draggable
+    /// and expose native Min/Max/Close controls on Windows.
+    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let role = match self.role {
             WindowRole::Main => "主窗口",
             WindowRole::Dialog => "对话框",
@@ -1619,73 +1814,88 @@ impl AppsWindowView {
             .map(|entry| entry.status);
         let input = input_state_text(self.record(), input_status);
         let fixture = snapshot.is_some_and(|snapshot| snapshot.adapter.is_fixture());
-        // The header is opaque and fixed: a frame must never paint through it, and
-        // a narrow dialog wraps the state column instead of clipping the title.
-        h_flex()
-            .w_full()
+        let input_ready = self.record().is_some_and(|record| record.input_ready);
+        // Narrow dialog windows keep the native controls and drag strip reachable;
+        // detailed input text yields to the accessible description in compact mode.
+        let compact = window.bounds().size.width.as_f32() < 720.;
+        let left = h_flex()
             .items_center()
-            .justify_between()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .bg(cx.theme().background)
-            .flex_shrink_0()
-            .flex_wrap()
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .min_w_0()
+            .max_w(px(if compact { 190. } else { 340. }))
+            .gap_2()
+            .child(
+                Icon::new(IconName::Monitor)
+                    .size(px(18.))
+                    .text_color(cx.theme().muted_foreground),
+            )
             .child(
                 v_flex()
-                    .flex_1()
                     .min_w_0()
-                    .gap_0p5()
+                    .gap_0()
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_semibold()
+                            .min_w_0()
                             .truncate()
+                            .text_size(px(components::TEXT_CONTROL))
+                            .font_semibold()
                             .text_color(cx.theme().foreground)
                             .child(self.title.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .min_w_0()
                             .truncate()
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{} · {role}", self.machine_name)),
                     ),
             )
+            .into_any_element();
+        let right = h_flex()
+            .items_center()
+            .max_w(px(if compact { 170. } else { 420. }))
+            .gap_2()
+            .id("apps-proxy-input-status")
+            .aria_description(input.clone())
+            .child(components::status_dot(if input_ready {
+                cx.theme().success
+            } else {
+                cx.theme().muted_foreground
+            }))
             .child(
                 v_flex()
                     .items_end()
-                    .gap_0p5()
-                    .flex_shrink_0()
+                    .gap_0()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child(state),
                     )
+                    .when(!compact, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
+                                .text_color(if input_ready {
+                                    cx.theme().success
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(input),
+                        )
+                    })
                     .when(fixture, |this| {
                         this.child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .font_semibold()
                                 .text_color(cx.theme().warning)
-                                .child("隔离夹具 · 非真实来宾"),
+                                .child("隔离夹具"),
                         )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(if self.record().is_some_and(|record| record.input_ready) {
-                                cx.theme().success
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .child(input),
-                    ),
+                    }),
             )
-            .into_any_element()
+            .into_any_element();
+        titlebar::window_title_bar("apps-proxy-titlebar", left, Some(right), window, cx)
     }
 
     /// Render the surface: the latest frame if one was accepted, otherwise the
@@ -1726,7 +1936,7 @@ impl AppsWindowView {
                     div()
                         .max_w(px(460.))
                         .text_center()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(reason),
@@ -1735,6 +1945,7 @@ impl AppsWindowView {
         };
 
         let bounds = self.canvas_bounds.clone();
+        let weak = cx.entity().downgrade();
         // The IME target is an absolutely positioned canvas over the surface: it
         // paints nothing and creates no hitbox, so pointer input still reaches the
         // surface, but its paint phase registers the platform input handler with
@@ -1757,9 +1968,15 @@ impl AppsWindowView {
         .w_full()
         .h_full();
         div()
-            .on_children_prepainted(move |children, _, _| {
+            .on_children_prepainted(move |children, window, cx| {
                 if let Some(child) = children.first() {
                     bounds.set(*child);
+                    // Report the measured content rectangle, not the outer HWND
+                    // size. This corrects the provisional title-bar-only fallback
+                    // after the footer and any inline notices have been laid out.
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |view, cx| view.report_size(window, cx));
+                    }
                 }
             })
             .id("app-proxy-surface")
@@ -1779,6 +1996,9 @@ impl AppsWindowView {
             .on_mouse_up(::gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(::gpui::MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(::gpui::MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(::gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(::gpui::MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(::gpui::MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_key_down(cx.listener(Self::on_key_down))
@@ -1797,7 +2017,7 @@ impl AppsWindowView {
                         .py_1()
                         .rounded(cx.theme().radius)
                         .bg(cx.theme().warning)
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().warning_foreground)
                         .child("隔离夹具画面 · 非真实来宾"),
                 )
@@ -1841,13 +2061,13 @@ impl AppsWindowView {
                     .gap_0p5()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child("关闭窗口不退出应用；来宾程序与未保存内容保留。"),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child(frame),
                     ),
@@ -2254,7 +2474,7 @@ impl Render for AppsWindowView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 drop::handle_external_paths(this, paths, cx)
             }))
-            .child(self.render_header(cx))
+            .child(self.render_header(window, cx))
             .when_some(guest_drop_panel, |this, panel| this.child(panel))
             .when_some(error, |this, error| {
                 this.child(
@@ -2271,7 +2491,7 @@ impl Render for AppsWindowView {
                 this.child(
                     div().px_4().pt_3().child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child(notice),
                     ),
@@ -2435,6 +2655,112 @@ mod tests {
         let marked = frame_status_text(Some((320, 200)), 7, true);
         assert!(marked.contains("320×200 · 帧 7"));
         assert!(marked.contains("隔离夹具画面 · 非真实来宾"));
+    }
+
+    /// The outer window is not the guest canvas: title-bar chrome is removed
+    /// before DPI conversion, while a measured canvas wins over the fallback.
+    #[test]
+    fn proxy_content_size_subtracts_chrome_and_prefers_measured_canvas() {
+        assert_eq!(surface_guest_size((900., 620.), None, 1.0), (900, 584));
+        assert_eq!(surface_guest_size((900., 620.), None, 1.5), (600, 389));
+        assert_eq!(
+            surface_guest_size((900., 620.), Some((800., 400.)), 1.0),
+            (800, 400)
+        );
+        assert_eq!(
+            surface_guest_size((900., 620.), Some((0., 0.)), 1.0),
+            (900, 584)
+        );
+    }
+
+    /// Motion may coalesce only with the immediately preceding trailing motion;
+    /// an earlier move must remain before its press and a later move before release.
+    #[test]
+    fn input_queue_preserves_press_boundaries_and_coalesces_only_trailing_moves() {
+        let mut queue = VecDeque::new();
+        let move_to = |x| AppsInputEvent::PointerMove { x, y: 0.5 };
+        let press = AppsInputEvent::PointerButton {
+            button: AppsPointerButton::Left,
+            pressed: true,
+        };
+        let release = AppsInputEvent::PointerButton {
+            button: AppsPointerButton::Left,
+            pressed: false,
+        };
+        assert!(enqueue_apps_input(&mut queue, move_to(0.1)));
+        assert!(enqueue_apps_input(&mut queue, press.clone()));
+        assert!(enqueue_apps_input(&mut queue, move_to(0.2)));
+        assert!(enqueue_apps_input(&mut queue, move_to(0.3)));
+        assert!(enqueue_apps_input(&mut queue, release.clone()));
+        assert_eq!(
+            queue.into_iter().collect::<Vec<_>>(),
+            vec![move_to(0.1), press, move_to(0.3), release]
+        );
+    }
+
+    /// Ordinary input has a bounded budget, but releases remain acceptable when
+    /// that budget is full; dropping either release would strand guest input.
+    #[test]
+    fn input_queue_overflow_never_drops_button_or_key_releases() {
+        let mut queue = VecDeque::new();
+        for index in 0..MAX_INPUT_QUEUE {
+            assert!(enqueue_apps_input(
+                &mut queue,
+                AppsInputEvent::Key {
+                    key: format!("k{index}"),
+                    modifiers: taovm_application::AppsKeyModifiers::none(),
+                    pressed: true,
+                }
+            ));
+        }
+        assert!(!enqueue_apps_input(
+            &mut queue,
+            AppsInputEvent::Text {
+                text: "overflow".to_owned(),
+            }
+        ));
+        assert!(enqueue_apps_input(
+            &mut queue,
+            AppsInputEvent::PointerButton {
+                button: AppsPointerButton::Left,
+                pressed: false,
+            }
+        ));
+        assert!(enqueue_apps_input(
+            &mut queue,
+            AppsInputEvent::Key {
+                key: "shift".to_owned(),
+                modifiers: taovm_application::AppsKeyModifiers::none(),
+                pressed: false,
+            }
+        ));
+        assert!(
+            queue
+                .iter()
+                .any(|event| matches!(event, AppsInputEvent::PointerButton { pressed: false, .. }))
+        );
+        assert!(
+            queue
+                .iter()
+                .any(|event| matches!(event, AppsInputEvent::Key { pressed: false, .. }))
+        );
+    }
+
+    /// The proxy's tracked set suppresses an up after a rejected press and
+    /// drains accepted holds once for outside-up/blur recovery.
+    #[test]
+    fn proxy_pressed_buttons_balance_rejected_outside_and_blur_paths() {
+        let mut buttons = PressedButtons::<::gpui::MouseButton>::default();
+        assert!(!buttons.press(::gpui::MouseButton::Left, false));
+        assert!(!buttons.release(::gpui::MouseButton::Left));
+        assert!(buttons.press(::gpui::MouseButton::Left, true));
+        assert!(buttons.release(::gpui::MouseButton::Left));
+        assert!(!buttons.release(::gpui::MouseButton::Left));
+        assert!(buttons.press(::gpui::MouseButton::Right, true));
+        let held = buttons.take_all();
+        assert_eq!(held, vec![::gpui::MouseButton::Right]);
+        assert!(buttons.is_empty());
+        assert!(!buttons.release(::gpui::MouseButton::Right));
     }
 
     /// Mouse buttons map one-to-one; a navigation button has no guest meaning.

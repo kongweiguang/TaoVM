@@ -42,6 +42,74 @@ pub fn guest_size(host_width: f32, host_height: f32, scale: f32) -> (u32, u32) {
     )
 }
 
+/// Subtract window chrome in host logical pixels before converting to guest
+/// points. The height is clamped at zero so a tiny/restoring window cannot wrap
+/// around into a huge guest surface; DPI conversion remains in [`guest_size`].
+pub fn content_surface_size(host_width: f32, host_height: f32, chrome_height: f32) -> (f32, f32) {
+    let width = if host_width.is_finite() {
+        host_width.max(0.0)
+    } else {
+        0.0
+    };
+    let height = if host_height.is_finite() {
+        host_height.max(0.0)
+    } else {
+        0.0
+    };
+    let chrome = if chrome_height.is_finite() {
+        chrome_height.max(0.0)
+    } else {
+        0.0
+    };
+    (width, (height - chrome).max(0.0))
+}
+
+/// Map a point in canvas-local logical pixels into the letterboxed guest image.
+/// Points in the contain letterbox are rejected rather than clamped to an edge;
+/// this is the same coordinate space used for guest pointer events.
+pub fn contain_normalized_point(
+    canvas_width: f32,
+    canvas_height: f32,
+    frame_width: u32,
+    frame_height: u32,
+    x: f32,
+    y: f32,
+) -> Option<(f64, f64)> {
+    if !canvas_width.is_finite()
+        || !canvas_height.is_finite()
+        || !x.is_finite()
+        || !y.is_finite()
+        || canvas_width <= 0.0
+        || canvas_height <= 0.0
+        || frame_width == 0
+        || frame_height == 0
+    {
+        return None;
+    }
+    let frame_width = frame_width as f32;
+    let frame_height = frame_height as f32;
+    let scale = (canvas_width / frame_width).min(canvas_height / frame_height);
+    let content_width = frame_width * scale;
+    let content_height = frame_height * scale;
+    if !scale.is_finite() || content_width <= 0.0 || content_height <= 0.0 {
+        return None;
+    }
+    let origin_x = (canvas_width - content_width) / 2.0;
+    let origin_y = (canvas_height - content_height) / 2.0;
+    if x < origin_x
+        || y < origin_y
+        || x >= origin_x + content_width
+        || y >= origin_y + content_height
+    {
+        return None;
+    }
+    let normalized = (
+        f64::from((x - origin_x) / content_width),
+        f64::from((y - origin_y) / content_height),
+    );
+    (normalized.0.is_finite() && normalized.1.is_finite()).then_some(normalized)
+}
+
 /// Decide the initial host size for a proxy.
 ///
 /// When the session already knows an effective guest size (for example after a
@@ -126,6 +194,36 @@ mod tests {
             guest_size(40_000., 40_000., 1.0),
             (MAX_GUEST_EDGE, MAX_GUEST_EDGE)
         );
+    }
+
+    /// Letterbox clicks are rejected and content points retain their normalized
+    /// guest coordinates instead of being clamped to the nearest edge.
+    #[test]
+    fn contain_point_rejects_letterbox_and_preserves_guest_coordinates() {
+        assert_eq!(
+            contain_normalized_point(1000., 450., 1920, 1080, 500., 225.),
+            Some((0.5, 0.5))
+        );
+        assert_eq!(
+            contain_normalized_point(1000., 450., 1920, 1080, 50., 225.),
+            None
+        );
+        assert_eq!(
+            contain_normalized_point(1000., 1000., 1920, 1080, 500., 10.),
+            None
+        );
+        assert_eq!(contain_normalized_point(0., 450., 1920, 1080, 0., 0.), None);
+    }
+
+    /// Chrome is removed in host pixels before DPI conversion, never after it.
+    #[test]
+    fn content_surface_subtracts_chrome_before_dpi_conversion() {
+        let (width, height) = content_surface_size(900., 620., 36.);
+        assert_eq!((width, height), (900., 584.));
+        assert_eq!(guest_size(width, height, 1.0), (900, 584));
+        assert_eq!(guest_size(width, height, 1.5), (600, 389));
+        assert_eq!(content_surface_size(900., 20., 36.), (900., 0.));
+        assert_eq!(content_surface_size(900., 620., -4.), (900., 620.));
     }
 
     /// Host size keeps the reviewed minimum even for a tiny guest surface.
