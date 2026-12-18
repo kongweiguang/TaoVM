@@ -168,7 +168,7 @@ fn show_window(problem: &LaunchProblem) -> bool {
         button::{Button, ButtonVariants as _},
         h_flex, v_flex,
     };
-    use taovm_ui::appearance;
+    use taovm_ui::{appearance, components, titlebar};
 
     struct NoticeWindow(Option<::gpui::WindowId>);
     impl ::gpui::Global for NoticeWindow {}
@@ -194,45 +194,56 @@ fn show_window(problem: &LaunchProblem) -> bool {
     }
 
     impl Render for NoticeView {
-        /// Title, the exact reason, the next step, and the only action.
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            v_flex()
-                .size_full()
-                .gap_3()
-                .p_6()
-                .bg(cx.theme().background)
+        /// Shared draggable chrome, the exact reason, the next step, and one action.
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let left = h_flex()
+                .items_center()
+                .gap_2()
+                .child(components::themed_brand_mark(px(18.), cx))
                 .child(
                     div()
-                        .text_size(px(14.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .font_semibold()
                         .text_color(cx.theme().foreground)
                         .child(self.title.clone()),
                 )
+                .into_any_element();
+            let title_bar = titlebar::window_title_bar("notice-titlebar", left, None, window, cx);
+            v_flex()
+                .size_full()
+                .bg(cx.theme().background)
+                .child(title_bar)
                 .child(
-                    div()
-                        .text_size(px(12.5))
-                        .line_height(px(19.))
-                        .text_color(cx.theme().foreground)
-                        .child(self.message.clone()),
-                )
-                .children(self.detail.clone().map(|detail| {
-                    div()
-                        .text_size(px(11.5))
-                        .line_height(px(18.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(detail)
-                }))
-                .child(
-                    h_flex().w_full().justify_end().pt_2().child(
-                        Button::new("launch-notice-close")
-                            .primary()
-                            .small()
-                            .label("关闭")
-                            .on_click(cx.listener(|_this, _, window, cx| {
-                                window.remove_window();
-                                cx.quit();
-                            })),
-                    ),
+                    v_flex()
+                        .flex_1()
+                        .gap_3()
+                        .p_6()
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_BODY))
+                                .line_height(px(20.))
+                                .text_color(cx.theme().foreground)
+                                .child(self.message.clone()),
+                        )
+                        .children(self.detail.clone().map(|detail| {
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
+                                .line_height(px(18.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(detail)
+                        }))
+                        .child(
+                            h_flex().w_full().justify_end().pt_2().child(
+                                Button::new("launch-notice-close")
+                                    .primary()
+                                    .small()
+                                    .label("关闭")
+                                    .on_click(cx.listener(|_this, _, window, cx| {
+                                        window.remove_window();
+                                        cx.quit();
+                                    })),
+                            ),
+                        ),
                 )
         }
     }
@@ -265,9 +276,9 @@ fn show_window(problem: &LaunchProblem) -> bool {
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(WindowBounds::Windowed(::gpui::Bounds::new(
                 ::gpui::point(px(120.), px(120.)),
-                size(px(560.), px(280.)),
+                size(px(560.), px(320.)),
             )));
-            options.window_min_size = Some(size(px(420.), px(200.)));
+            options.window_min_size = Some(size(px(420.), px(240.)));
             options.titlebar = Some(TitlebarOptions {
                 title: Some("TaoVM".into()),
                 ..TitleBar::title_bar_options()

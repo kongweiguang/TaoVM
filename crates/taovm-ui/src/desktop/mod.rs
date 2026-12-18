@@ -14,6 +14,7 @@
 
 use crate::components;
 use crate::shortcuts;
+use crate::titlebar;
 use crate::window_images::WindowImages;
 use crate::workbench::disabled_menu_item;
 use crate::workbench::drop::{self, GuestDropUi};
@@ -29,6 +30,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Input, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
     v_flex,
@@ -37,7 +39,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use image::{Frame as ImageFrame, ImageBuffer, Rgba};
 use std::{
     cell::Cell,
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
+    hash::Hash,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -68,7 +71,6 @@ const NO_FRAME_GRACE: Duration = Duration::from_secs(3);
 /// 也不打乱后续按键顺序，且不会在旧帧上忙重试。外部/MCP 的闸门校验不变。
 struct LocalInputQueue {
     queue: VecDeque<ConsoleControl>,
-    pending_pointer: Option<(f64, f64)>,
     /// 画布独占焦点且所属窗口处于激活状态，才有权向来宾发送本机输入。
     canvas_focused: bool,
     pending_focus_gain: bool,
@@ -92,12 +94,24 @@ struct DispatchedInput {
     epoch: u64,
 }
 
+/// Releases and focus/close cleanup must survive a full ordinary-input queue.
+/// They stay in the same queue (rather than jumping ahead of an earlier press),
+/// so recovery preserves both ordering and balanced button transitions.
+fn is_recovery_control(control: &ConsoleControl) -> bool {
+    matches!(
+        control,
+        ConsoleControl::PointerRelease { .. }
+            | ConsoleControl::ReleaseAll
+            | ConsoleControl::FocusLost
+            | ConsoleControl::Detach
+    )
+}
+
 impl LocalInputQueue {
     /// 新建空队列；代次从 1 开始，0 保留为无令牌。
     fn new() -> Self {
         LocalInputQueue {
             queue: VecDeque::new(),
-            pending_pointer: None,
             canvas_focused: false,
             pending_focus_gain: false,
             pending_focus_loss: false,
@@ -107,13 +121,25 @@ impl LocalInputQueue {
         }
     }
 
-    /// 清除待发队列与待重试状态并推进代次；停止动作/会话切换后旧回执不能
-    /// 再把输入补回队列，也不能把旧坐标带到新帧/新会话。
+    /// Clear ordinary pending input but retain recovery releases. Focus loss and
+    /// takeover must not erase an up that is already waiting behind an in-flight event.
     fn clear(&mut self) {
-        self.queue.clear();
-        self.pending_pointer = None;
+        self.queue.retain(is_recovery_control);
         self.stale_retry_frame = None;
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Purge every queued event when the routing session itself changes. Recovery
+    /// for the old session is dispatched separately before this method is called.
+    fn clear_all(&mut self) {
+        self.queue.clear();
+        self.stale_retry_frame = None;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Whether recovery work still needs the old session's cleanup path.
+    fn has_recovery(&self) -> bool {
+        self.pending_focus_loss || self.queue.iter().any(is_recovery_control)
     }
 
     /// 合并焦点变化。即使迅速重新聚焦，也先送失焦释放，再向后端报告重新聚焦。
@@ -131,7 +157,7 @@ impl LocalInputQueue {
 
     /// 新会话的后端焦点从关闭开始。保留画布的实际焦点并向新会话重新通告。
     fn rebind_session(&mut self) {
-        self.clear();
+        self.clear_all();
         self.pending_focus_loss = false;
         self.pending_focus_gain = self.canvas_focused;
         self.frame_at_focus_loss = None;
@@ -142,9 +168,25 @@ impl LocalInputQueue {
         self.frame_at_focus_loss = frame_seq;
     }
 
-    /// 排队一条控制；超过上限返回 `false`，由界面明确提示而不是静默丢弃。
+    /// 排队一条控制；普通输入超过上限返回 `false`，释放类恢复命令始终保留。
+    /// 指针移动只合并队列尾部，绝对不能删除按下或释放之前的坐标。
     fn push_back(&mut self, control: ConsoleControl) -> bool {
-        if self.queue.len() >= MAX_INPUT_QUEUE {
+        if matches!(&control, ConsoleControl::PointerMove { .. })
+            && let Some(back) = self.queue.back_mut()
+            && matches!(back, ConsoleControl::PointerMove { .. })
+        {
+            *back = control;
+            return true;
+        }
+        let recovery = is_recovery_control(&control);
+        if !recovery
+            && self
+                .queue
+                .iter()
+                .filter(|queued| !is_recovery_control(queued))
+                .count()
+                >= MAX_INPUT_QUEUE
+        {
             return false;
         }
         self.queue.push_back(control);
@@ -156,9 +198,9 @@ impl LocalInputQueue {
         self.queue.push_front(control);
     }
 
-    /// 合并指针移动为最新位置；真正发送时再绑当前渲染帧。
+    /// 将指针移动放入同一有序队列；真正发送时再绑当前渲染帧。
     fn set_pointer(&mut self, x: f64, y: f64) {
-        self.pending_pointer = Some((x, y));
+        let _ = self.push_back(ConsoleControl::PointerMove { frame_seq: 0, x, y });
     }
 
     /// 取出下一条待发控制并绑定当前已渲染帧。
@@ -191,15 +233,7 @@ impl LocalInputQueue {
             }
             self.stale_retry_frame = None;
         }
-        let mut control = if let Some(control) = self.queue.pop_front() {
-            control
-        } else {
-            if frame_seq == 0 || !fresh_after_focus_loss {
-                return None;
-            }
-            let (x, y) = self.pending_pointer.take()?;
-            ConsoleControl::PointerMove { frame_seq, x, y }
-        };
+        let mut control = self.queue.pop_front()?;
         let bound_frame = bind_control_frame(&mut control, frame_seq).then_some(frame_seq);
         if bound_frame.is_some() && !fresh_after_focus_loss {
             self.queue.push_front(control);
@@ -208,6 +242,27 @@ impl LocalInputQueue {
         Some(DispatchedInput {
             control,
             bound_frame,
+            epoch: self.epoch,
+        })
+    }
+
+    /// Take only recovery work while the channel is unavailable. Ordinary
+    /// events before that recovery are stale and are discarded; the release itself
+    /// remains ordered after any press already dispatched to the backend.
+    fn next_recovery(&mut self) -> Option<DispatchedInput> {
+        if std::mem::take(&mut self.pending_focus_loss) {
+            return Some(DispatchedInput {
+                control: ConsoleControl::FocusLost,
+                bound_frame: None,
+                epoch: self.epoch,
+            });
+        }
+        let index = self.queue.iter().position(is_recovery_control)?;
+        self.queue.drain(..index);
+        let control = self.queue.pop_front()?;
+        Some(DispatchedInput {
+            control,
+            bound_frame: None,
             epoch: self.epoch,
         })
     }
@@ -290,6 +345,39 @@ struct ViewportHit {
     viewport: (f64, f64),
 }
 
+/// Buttons whose press was accepted for guest dispatch, kept separately from
+/// GPUI's transient hit-testing state so letterbox and focus rejections cannot
+/// create a release for a press the guest never received.
+#[derive(Debug, Default)]
+struct PressedButtons<B> {
+    buttons: HashSet<B>,
+}
+
+impl<B: Eq + Hash + Copy> PressedButtons<B> {
+    /// Record only an accepted press; the boolean is the queue's dispatch result.
+    fn press(&mut self, button: B, accepted: bool) -> bool {
+        if accepted {
+            self.buttons.insert(button);
+        }
+        accepted
+    }
+
+    /// Take a release exactly once, suppressing an up for a rejected press.
+    fn release(&mut self, button: B) -> bool {
+        self.buttons.remove(&button)
+    }
+
+    /// Drain held buttons for blur, close, or a session generation change.
+    fn take_all(&mut self) -> Vec<B> {
+        std::mem::take(&mut self.buttons).into_iter().collect()
+    }
+
+    /// Whether no accepted guest button remains held.
+    fn is_empty(&self) -> bool {
+        self.buttons.is_empty()
+    }
+}
+
 /// 用绘制时的 Contain 矩形判定命中。回传整个画布的设备像素坐标和尺寸，
 /// 由后端按原有规则完成来宾像素和 QMP 绝对轴换算。
 fn project_viewport_point(
@@ -346,6 +434,8 @@ pub struct DesktopView {
     last_viewport_sent: Option<(f64, f64)>,
     input_busy: bool,
     input: LocalInputQueue,
+    /// Only presses accepted by the local queue may produce a guest release.
+    pressed_buttons: PressedButtons<::gpui::MouseButton>,
     no_frame_since: Option<Instant>,
     /// 已经为该会话补拉过一次完整状态（指针能力/焦点）。
     capability_session: u64,
@@ -417,6 +507,7 @@ impl DesktopView {
             last_viewport_sent: None,
             input_busy: false,
             input: LocalInputQueue::new(),
+            pressed_buttons: PressedButtons::default(),
             no_frame_since: None,
             capability_session: 0,
             status_generation: 0,
@@ -454,6 +545,7 @@ impl DesktopView {
 
     /// 关闭时先取消取帧循环并逐出图集项，再释放拖放授权和 QMP 观察。
     fn release_window_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_buttons_for_session(self.session, cx);
         self.frame_loop.take();
         self.images.release(window);
         drop::release_on_exit(self, cx);
@@ -478,11 +570,12 @@ impl DesktopView {
         &mut self,
         generation: u64,
         result: Result<ConsoleSessionStatus, ServiceError>,
+        cx: &mut Context<Self>,
     ) -> bool {
         if self.status_generation != generation {
             return false;
         }
-        self.apply_status(result);
+        self.apply_status(result, cx);
         true
     }
 
@@ -496,7 +589,7 @@ impl DesktopView {
                 .background_spawn(async move { backend.console_status(id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.apply_status_if_current(generation, result) {
+                if this.apply_status_if_current(generation, result, cx) {
                     this.flush_input(cx);
                     cx.notify();
                 }
@@ -505,14 +598,40 @@ impl DesktopView {
         .detach();
     }
 
+    /// Release all buttons accepted for an old session without putting them in
+    /// the new session's queue. `ReleaseAll` is the console's recovery operation;
+    /// ordinary per-button ups still use the tracked balanced path above.
+    fn release_buttons_for_session(&mut self, session: u64, cx: &mut Context<Self>) {
+        if self.pressed_buttons.is_empty() && !self.input.has_recovery() {
+            return;
+        }
+        let _ = self.pressed_buttons.take_all();
+        if session == 0 {
+            return;
+        }
+        let backend = self.backend.clone();
+        let id = self.machine_id;
+        cx.background_spawn(async move {
+            let _ = backend.console_control(id, session, ConsoleControl::ReleaseAll);
+        })
+        .detach();
+    }
+
     /// 切换会话时清除旧输入并同步画布焦点。状态刷新也过滤未写出的黑边拒绝。
-    fn apply_status(&mut self, result: Result<ConsoleSessionStatus, ServiceError>) {
+    fn apply_status(
+        &mut self,
+        result: Result<ConsoleSessionStatus, ServiceError>,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             Ok(mut status) => {
                 // 进程内会话代次单调；比当前更旧的应答不得把窗口拉回旧阶段。
                 // 0 表示没有活动任务，由请求代次保证只在最新请求里应用。
                 if status.session != 0 && status.session < self.session {
                     return;
+                }
+                if status.session != self.session || !status.attached {
+                    self.release_buttons_for_session(self.session, cx);
                 }
                 if status.session != self.session {
                     let next_session = status.session;
@@ -577,7 +696,7 @@ impl DesktopView {
                         })
                         .await;
                     let _ = this.update(cx, |view, cx| {
-                        if view.apply_status_if_current(generation, result) {
+                        if view.apply_status_if_current(generation, result, cx) {
                             view.flush_input(cx);
                             cx.notify();
                         }
@@ -645,7 +764,7 @@ impl DesktopView {
                                 })
                                 .await;
                             let _ = this.update(cx, |view, cx| {
-                                if view.apply_status_if_current(generation, status) {
+                                if view.apply_status_if_current(generation, status, cx) {
                                     view.capability_session = session;
                                     view.flush_input(cx);
                                     cx.notify();
@@ -684,7 +803,7 @@ impl DesktopView {
                             })
                             .await;
                         let _ = this.update(cx, |view, cx| {
-                            if view.apply_status_if_current(generation, result) {
+                            if view.apply_status_if_current(generation, result, cx) {
                                 view.flush_input(cx);
                                 cx.notify();
                             }
@@ -703,30 +822,53 @@ impl DesktopView {
         }
     }
 
+    /// Emit one balanced release for each still-held button during blur. The
+    /// tracker is drained before queueing so a repeated blur cannot duplicate ups.
+    fn release_pressed_buttons(&mut self, cx: &mut Context<Self>) {
+        for host_button in self.pressed_buttons.take_all() {
+            let Some(button) = pointer_button(host_button) else {
+                continue;
+            };
+            let _ = self.queue_control(ConsoleControl::PointerRelease { button }, cx);
+        }
+    }
+
     /// 在控件和窗口事件中检查实际焦点。用户点开菜单或切换窗口时立即清掉待发输入。
     fn sync_canvas_focus(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let focused = window.is_window_active() && self.focus_handle.is_focused(window);
+        let release_on_blur = !focused && !self.pressed_buttons.is_empty();
         if !focused && self.input.canvas_focused {
             // 待发的视口可能与输入一同被清掉，重新聚焦后按当前尺寸补发。
             self.last_viewport_sent = None;
         }
+        // Clear ordinary pending input first, then append recovery releases. This
+        // keeps FocusLost/ReleaseAll ahead of stale motion without dropping ups.
         self.input.set_canvas_focus(focused);
+        if release_on_blur {
+            self.release_pressed_buttons(cx);
+        }
         self.flush_input(cx);
         focused
     }
 
     /// 入队一条控制命令；队列满时明确提示，不静默丢弃按键。
-    fn queue_control(&mut self, control: ConsoleControl, cx: &mut Context<Self>) {
+    fn queue_control(&mut self, control: ConsoleControl, cx: &mut Context<Self>) -> bool {
         // 接管丢弃待发的旧输入。画布失焦由队列优先提交释放。
         if matches!(control, ConsoleControl::Takeover | ConsoleControl::Detach) {
+            let release_first = !self.pressed_buttons.is_empty();
+            let _ = self.pressed_buttons.take_all();
             self.input.clear();
+            if release_first {
+                let _ = self.input.push_back(ConsoleControl::ReleaseAll);
+            }
             self.last_viewport_sent = None;
         }
         if !self.input.push_back(control) {
             self.show_notice("输入过快，已丢弃本次操作；请稍后再试", cx);
-            return;
+            return false;
         }
         self.flush_input(cx);
+        true
     }
 
     /// 串行提交控制命令；一次只允许一个在途，完成后再取下一条。
@@ -737,18 +879,28 @@ impl DesktopView {
         if self.input_busy {
             return;
         }
-        // 控制台尚未连接或没有观察者时不提交：否则窗口刚打开时的 FocusGained
-        // 会把“无会话”显示成大段错误，或把旧输入排到新会话。
-        if self.session == 0 || !self.status.attached || !self.status.watching {
+        // No session means there is no safe routing target. When the channel is
+        // merely unavailable, still drain recovery releases; ordinary input waits.
+        if self.session == 0 {
             return;
         }
-        let Some(dispatched) = self.input.next(self.frame_seq) else {
+        let recovery_only = !self.status.attached || !self.status.watching;
+        let dispatched = if recovery_only {
+            self.input.next_recovery()
+        } else {
+            self.input.next(self.frame_seq)
+        };
+        let Some(dispatched) = dispatched else {
             return;
         };
         let bound_frame = dispatched.bound_frame;
         let retry_epoch = dispatched.epoch;
         let retry_control = dispatched.control.clone();
         let control = dispatched.control;
+        let pressed_button = match &control {
+            ConsoleControl::PointerPress { button, .. } => Some(*button),
+            _ => None,
+        };
         let loses_focus = matches!(control, ConsoleControl::FocusLost);
         let backend = self.backend.clone();
         let id = self.machine_id;
@@ -768,7 +920,7 @@ impl DesktopView {
                                 let frame_seq = result.status.frame.as_ref().map(|frame| frame.seq);
                                 this.input.acknowledge_focus_loss(frame_seq);
                             }
-                            this.apply_status(Ok(result.status));
+                            this.apply_status(Ok(result.status), cx);
                             if let Some(screenshot) = result.screenshot {
                                 this.show_notice(
                                     format!(
@@ -794,8 +946,16 @@ impl DesktopView {
                                     retry_epoch,
                                     bound_frame.expect("frame bound"),
                                 );
-                            } else if let Some(error) = control_error_for_footer(&error) {
-                                this.error = Some(error);
+                            } else {
+                                // A rejected press was never accepted by the guest;
+                                // do not leave a local hold that could emit a later up.
+                                if let Some(button) = pressed_button {
+                                    let _ =
+                                        this.pressed_buttons.release(host_pointer_button(button));
+                                }
+                                if let Some(error) = control_error_for_footer(&error) {
+                                    this.error = Some(error);
+                                }
                             }
                         }
                     }
@@ -893,12 +1053,17 @@ impl DesktopView {
             self.show_notice("当前会话尚无绝对指针，画布聚焦后可用键盘", cx);
             return;
         }
+        // A stale image must not turn a disconnected canvas into a tracked press.
+        if self.session == 0 || !self.status.attached || !self.status.watching {
+            self.show_notice("控制台尚未连接，暂时无法发送鼠标操作", cx);
+            return;
+        }
         let Some(button) = pointer_button(event.button) else {
             return;
         };
         self.take_over_if_ai_writes(cx);
         self.ensure_viewport(viewport, cx);
-        self.queue_control(
+        let accepted = self.queue_control(
             ConsoleControl::PointerPress {
                 frame_seq: self.frame_seq,
                 x,
@@ -907,8 +1072,11 @@ impl DesktopView {
             },
             cx,
         );
+        self.pressed_buttons.press(event.button, accepted);
     }
 
+    /// Release only a button whose press was accepted. The same handler is used
+    /// for an outside mouse-up, so dragging beyond the canvas cannot strand it.
     fn on_mouse_up(
         &mut self,
         event: &::gpui::MouseUpEvent,
@@ -918,6 +1086,9 @@ impl DesktopView {
         let Some(button) = pointer_button(event.button) else {
             return;
         };
+        if !self.pressed_buttons.release(event.button) {
+            return;
+        }
         self.queue_control(ConsoleControl::PointerRelease { button }, cx);
     }
 
@@ -1128,7 +1299,7 @@ impl DesktopView {
                 if this.session == session {
                     match result {
                         Ok(status) => {
-                            this.apply_status(Ok(status));
+                            this.apply_status(Ok(status), cx);
                             this.show_notice("已请求停止；等待运行状态写回进程退出与阶段结果", cx);
                         }
                         Err(error) => {
@@ -1149,6 +1320,7 @@ impl DesktopView {
     /// 重试状态/取帧；不重置到“假装已连接”。
     fn retry(&mut self, cx: &mut Context<Self>) {
         self.frame_seq = 0;
+        self.release_buttons_for_session(self.session, cx);
         self.input.clear();
         self.no_frame_since = None;
         self.error = None;
@@ -1156,7 +1328,99 @@ impl DesktopView {
         cx.notify();
     }
 
-    /// 按当前帧显示桌面操作，按会话的指针能力提示键鼠限制。
+    /// Open the explicit text handoff dialog. The text is sent through the same
+    /// authenticated guest channel as the workbench interop page, never through
+    /// the host clipboard or an unevaluated shell command.
+    fn open_send_text_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = crate::workbench::dialog_width(window.bounds().size.width, 480.);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入要发送到虚拟机的文本（不会自动回车）")
+        });
+        let input_for_button = input.clone();
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let confirm_weak = weak.clone();
+            let cancel_weak = weak.clone();
+            let confirm_input = input_for_button.clone();
+            dialog.title("发送到虚拟机").width(width).child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(Input::new(&input).small().w_full())
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CAPTION))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("文本只在你点击发送后提交；不会自动追加回车。"),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("desktop-send-text-cancel")
+                                    .secondary()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let _ = cancel_weak.update(cx, |_, cx| cx.notify());
+                                    }),
+                            )
+                            .child(
+                                Button::new("desktop-send-text-confirm")
+                                    .primary()
+                                    .small()
+                                    .label("发送")
+                                    .on_click(move |_, window, cx| {
+                                        let text = confirm_input.read(cx).value().to_string();
+                                        if text.is_empty() {
+                                            return;
+                                        }
+                                        window.close_dialog(cx);
+                                        let _ = confirm_weak.update(cx, |view, cx| {
+                                            view.send_text_to_vm(text, cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Send one explicitly entered string without appending a return key.
+    fn send_text_to_vm(&mut self, text: String, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let id = self.machine_id;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.guest_send_text(id, text) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(()) => view.show_notice("文本已发送到虚拟机", cx),
+                    Err(error) => view.show_notice(format!("文本未发送：{}", error.message()), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Paste text explicitly chosen by the user through the same authenticated
+    /// guest-text path as the dialog; image and other clipboard forms are ignored.
+    fn paste_clipboard_to_vm(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        let Some(text) = text else {
+            self.show_notice("宿主剪贴板中没有可发送的文本", cx);
+            return;
+        };
+        self.send_text_to_vm(text, cx);
+    }
+
+    /// Render the shared frameless-window chrome. Interactive actions are
+    /// siblings of the drag region, so Windows never swallows their clicks.
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let fullscreen = window.is_fullscreen();
@@ -1176,50 +1440,86 @@ impl DesktopView {
             "{} · 会话 {} · {connection_label}",
             self.status.phase, self.session
         );
-        h_flex()
-            .h_10()
-            .flex_shrink_0()
+        let pointer_detail = if !attached {
+            "等待控制台连接".to_owned()
+        } else if !absolute {
+            "当前会话未确认绝对指针；画布聚焦后仍可使用键盘".to_owned()
+        } else {
+            "绝对指针已就绪".to_owned()
+        };
+        let left = h_flex()
             .items_center()
+            .min_w_0()
+            .max_w(px(360.))
             .gap_2()
-            .px_3()
-            .border_b_1()
-            .border_color(cx.theme().title_bar_border)
-            .bg(cx.theme().title_bar)
+            .child(
+                div().child(
+                    Icon::new(IconName::Monitor)
+                        .size(px(18.))
+                        .text_color(cx.theme().muted_foreground),
+                ),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(components::TEXT_CONTROL))
+                    .font_semibold()
+                    .child(self.machine_name.clone()),
+            )
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_w_0()
+                    .id("desktop-session-status")
                     .items_center()
-                    .gap_3()
+                    .min_w_0()
+                    .gap_1()
+                    .aria_description(format!("{session_detail} · {pointer_detail}"))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("{session_detail} · {pointer_detail}"))
+                            .build(window, cx)
+                    })
+                    .child(components::status_dot(connection_ink))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
-                            .font_semibold()
-                            .child(self.machine_name.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .id("desktop-session-status")
-                            .items_center()
-                            .min_w_0()
-                            .gap_1()
-                            .aria_description(session_detail.clone())
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(session_detail.clone()).build(window, cx)
-                            })
-                            .child(components::status_dot(connection_ink))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{} · {connection_label}", self.status.phase)),
-                            ),
+                            .text_size(px(components::TEXT_CAPTION))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(connection_label),
                     ),
             )
+            .into_any_element();
+
+        let send_text = weak.clone();
+        let paste_clipboard = weak.clone();
+        let send = Button::new("desktop-send-to-vm")
+            .ghost()
+            .small()
+            .icon(IconName::Send)
+            .label("发送到虚拟机")
+            .dropdown_menu(move |menu, _, _| {
+                let text = send_text.clone();
+                let paste = paste_clipboard.clone();
+                menu.item(
+                    PopupMenuItem::new("发送文本…").on_click(move |_, window, cx| {
+                        if let Some(entity) = text.upgrade() {
+                            entity.update(cx, |view, cx| view.open_send_text_dialog(window, cx));
+                        }
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("粘贴宿主剪贴板").on_click(move |_, _window, cx| {
+                        if let Some(entity) = paste.upgrade() {
+                            entity.update(cx, |view, cx| view.paste_clipboard_to_vm(cx));
+                        }
+                    }),
+                )
+            });
+        let more_weak = weak.clone();
+        let right = h_flex()
+            .items_center()
+            .gap_1()
+            .child(send)
             .child(
                 Button::new("desktop-screenshot")
                     .ghost()
@@ -1228,7 +1528,7 @@ impl DesktopView {
                     .label("截图")
                     .disabled(!attached || !has_frame)
                     .on_click(cx.listener(|this, _, _window, cx| {
-                        this.queue_control(ConsoleControl::Screenshot, cx)
+                        let _ = this.queue_control(ConsoleControl::Screenshot, cx);
                     })),
             )
             .child(
@@ -1237,53 +1537,24 @@ impl DesktopView {
                     .small()
                     .icon(IconName::Maximize)
                     .label(if fullscreen { "退出全屏" } else { "全屏" })
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_fullscreen(window, cx);
+                    })),
             )
             .child(
                 Button::new("desktop-more")
                     .ghost()
                     .small()
                     .icon(IconName::Ellipsis)
-                    // 图标按钮没有可见文字，可访问名称与提示必须自带中文，
-                    // 否则读屏与悬停都得不到“更多操作”以外的信息。
                     .tooltip("更多操作")
                     .accessibility_label("更多操作")
                     .dropdown_menu(move |menu, _, _| {
-                        let toggle = weak.clone();
-                        let screenshot = weak.clone();
-                        let takeover = weak.clone();
-                        let power = weak.clone();
-                        let stop = weak.clone();
-                        let retry = weak.clone();
-                        let close = weak.clone();
+                        let takeover = more_weak.clone();
+                        let power = more_weak.clone();
+                        let stop = more_weak.clone();
+                        let retry = more_weak.clone();
+                        let close = more_weak.clone();
                         menu.item(
-                            PopupMenuItem::new(if fullscreen {
-                                "退出全屏（F11）"
-                            } else {
-                                "全屏（F11）"
-                            })
-                            .on_click(move |_, window, cx| {
-                                if let Some(entity) = toggle.upgrade() {
-                                    entity
-                                        .update(cx, |view, cx| view.toggle_fullscreen(window, cx));
-                                }
-                            }),
-                        )
-                        .item(
-                            PopupMenuItem::new("截取屏幕（PPM）")
-                                .disabled(!attached || !has_frame)
-                                .on_click(move |_, _window, cx| {
-                                    if let Some(entity) = screenshot.upgrade() {
-                                        entity.update(cx, |view, cx| {
-                                            view.queue_control(ConsoleControl::Screenshot, cx)
-                                        });
-                                    }
-                                }),
-                        )
-                        .separator()
-                        .item(
                             PopupMenuItem::new(if taken_over {
                                 "交回控制权"
                             } else {
@@ -1297,7 +1568,7 @@ impl DesktopView {
                                         } else {
                                             ConsoleControl::Takeover
                                         };
-                                        view.queue_control(control, cx);
+                                        let _ = view.queue_control(control, cx);
                                     });
                                 }
                             }),
@@ -1306,34 +1577,30 @@ impl DesktopView {
                             move |_, _window, cx| {
                                 if let Some(entity) = power.upgrade() {
                                     entity.update(cx, |view, cx| {
-                                        view.queue_control(ConsoleControl::PowerDown, cx)
+                                        let _ = view.queue_control(ConsoleControl::PowerDown, cx);
                                     });
                                 }
                             },
                         ))
                         .separator()
-                        .item(PopupMenuItem::new("重新连接 / 重试取帧").on_click(
+                        .item(PopupMenuItem::new("重新连接 / 重试").on_click(
                             move |_, _window, cx| {
                                 if let Some(entity) = retry.upgrade() {
                                     entity.update(cx, |view, cx| view.retry(cx));
                                 }
                             },
                         ))
-                        .item(
-                            // 正常运行会话没有“停止任务”：关机是机器页的生命周期用例。
-                            // 这里显式禁用并指明入口，而不是提供一个会失败的停止按钮。
-                            if runtime_session {
-                                disabled_menu_item("停止任务…", "请回虚拟机页面使用「关机」")
-                            } else {
-                                PopupMenuItem::new("停止任务…").on_click(move |_, window, cx| {
-                                    if let Some(entity) = stop.upgrade() {
-                                        entity.update(cx, |view, cx| {
-                                            view.open_stop_confirm(window, cx)
-                                        });
-                                    }
-                                })
-                            },
-                        )
+                        .item(if runtime_session {
+                            disabled_menu_item("停止任务…", "请回虚拟机页面使用「关机」")
+                        } else {
+                            PopupMenuItem::new("停止任务…").on_click(move |_, window, cx| {
+                                if let Some(entity) = stop.upgrade() {
+                                    entity.update(cx, |view, cx| {
+                                        view.open_stop_confirm(window, cx);
+                                    });
+                                }
+                            })
+                        })
                         .item(
                             PopupMenuItem::new("关闭窗口（不停止虚拟机）").on_click(
                                 move |_, window, cx| {
@@ -1345,22 +1612,8 @@ impl DesktopView {
                         )
                     }),
             )
-            .child(if !absolute || !attached {
-                Button::new("desktop-input-hint")
-                    .ghost()
-                    .compact()
-                    .label(if !attached {
-                        "等待连接"
-                    } else {
-                        "无绝对指针"
-                    })
-                    .disabled(true)
-                    .tooltip("当前会话未确认绝对定位设备。点击画布聚焦后可用键盘")
-                    .into_any_element()
-            } else {
-                div().into_any_element()
-            })
-            .into_any_element()
+            .into_any_element();
+        titlebar::window_title_bar("desktop-titlebar", left, Some(right), window, cx)
     }
 
     /// 构建当前帧元素并绑定画布输入，旧纹理由窗口绘制入口统一回收。
@@ -1394,7 +1647,7 @@ impl DesktopView {
                     div()
                         .max_w(px(520.))
                         .text_center()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(no_frame_reason(&self.status, self.no_frame_since)),
@@ -1424,6 +1677,9 @@ impl DesktopView {
             .on_mouse_up(::gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(::gpui::MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(::gpui::MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(::gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(::gpui::MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(::gpui::MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll({
                 let weak = cx.entity().downgrade();
@@ -1438,156 +1694,151 @@ impl DesktopView {
             .into_any_element()
     }
 
-    /// Frame metadata and source remain visible. Session notes go in a tooltip,
-    /// while input ownership, session termination and errors stay inline.
-    fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let frame = self
-            .status
-            .frame
-            .as_ref()
-            .map(|frame| format!("{}×{} · 帧 {}", frame.width, frame.height, frame.seq))
-            .unwrap_or_else(|| "无帧".to_owned());
-        let pointer = if self.status.absolute_pointer {
-            self.status
-                .pointer_device
-                .clone()
-                .unwrap_or_else(|| "绝对指针".to_owned())
+    /// Return at most one calm, actionable inline banner. Healthy sessions render
+    /// no footer at all, leaving the guest surface as the only permanent content.
+    fn render_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (message, tone, retry) = if let Some(error) = self.error.as_ref() {
+            (calm_console_error(error), ConsoleBannerTone::Danger, true)
+        } else if let Some(ended) = self.status.ended.clone().filter(|_| self.status.attached) {
+            (
+                format!("会话已结束：{ended}。最后画面仅供查看。"),
+                ConsoleBannerTone::Warning,
+                false,
+            )
+        } else if !self.status.attached {
+            let transitioning = self.session == 0
+                && [
+                    self.status.phase.as_str(),
+                    self.status.ended.as_deref().unwrap_or(""),
+                ]
+                .into_iter()
+                .any(|value| {
+                    value.contains("正在")
+                        || value.contains("读取")
+                        || value.contains("启动")
+                        || value.contains("等待")
+                });
+            if transitioning {
+                (
+                    "正在连接虚拟机控制台…".to_owned(),
+                    ConsoleBannerTone::Info,
+                    false,
+                )
+            } else {
+                (
+                    "控制台未连接；请检查虚拟机状态后重试。".to_owned(),
+                    ConsoleBannerTone::Warning,
+                    true,
+                )
+            }
+        } else if self.status.stop_requested {
+            (
+                "已请求停止，正在等待虚拟机退出。".to_owned(),
+                ConsoleBannerTone::Info,
+                false,
+            )
+        } else if self.status.power_down_sent {
+            (
+                "已发送关机请求，正在等待来宾响应。".to_owned(),
+                ConsoleBannerTone::Info,
+                false,
+            )
+        } else if self.status.phase.contains("暂停") {
+            (
+                "虚拟机已暂停；恢复后可继续操作。".to_owned(),
+                ConsoleBannerTone::Warning,
+                false,
+            )
+        } else if let Some(notice) = self.notice.clone() {
+            (notice.to_string(), ConsoleBannerTone::Info, false)
+        } else if self.status.taken_over {
+            (
+                "你已接管键鼠；AI 输入已暂停。".to_owned(),
+                ConsoleBannerTone::Info,
+                false,
+            )
+        } else if self.status.ai_authority {
+            (
+                "AI 正在写入；点击画面或按键即可接管。".to_owned(),
+                ConsoleBannerTone::Info,
+                false,
+            )
+        } else if !self.status.focus_owned {
+            (
+                "点击画面以获取键鼠控制。".to_owned(),
+                ConsoleBannerTone::Info,
+                false,
+            )
         } else {
-            "无绝对指针".to_owned()
+            return None;
         };
-        let last_error = self.error.clone();
-        let frame_metadata = format!("{frame} · {pointer}");
-        let note = self
-            .status
-            .notes
-            .last()
-            .cloned()
-            .unwrap_or_else(|| "关闭窗口会保留虚拟机运行状态。".to_owned());
-        v_flex()
-            .flex_shrink_0()
-            .w_full()
-            .gap_1()
-            .px_3()
-            .py_1p5()
-            .border_t_1()
-            .border_color(cx.theme().status_bar_border)
-            .bg(cx.theme().status_bar)
-            .when_some(self.notice.clone(), |this, notice| {
-                this.child(
+        let color = match tone {
+            ConsoleBannerTone::Info => cx.theme().muted_foreground,
+            ConsoleBannerTone::Warning => cx.theme().warning,
+            ConsoleBannerTone::Danger => cx.theme().danger,
+        };
+        Some(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().group_box)
+                .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().foreground)
-                        .child(notice),
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(components::TEXT_CAPTION))
+                        .line_height(px(18.))
+                        .text_color(color)
+                        .child(message),
                 )
-            })
-            .when(self.status.taken_over, |this| {
-                this.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().warning)
-                        .child("用户已接管键鼠；AI 输入已停止。从“更多”交回控制权后 AI 才能重新取权"),
-                )
-            })
-            .when(self.status.ai_authority, |this| {
-                this.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().warning)
-                        .child("AI 正在写入：在这里按键或点击会立即接管，并释放 AI 按住的键"),
-                )
-            })
-            .when(
-                self.status.attached && !self.status.focus_owned && !self.status.taken_over,
-                |this| {
+                .when(retry, |this| {
                     this.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("窗口未持有控制台焦点；点击画面或重新激活窗口后再输入"),
+                        Button::new("desktop-error-retry")
+                            .secondary()
+                            .compact()
+                            .label("重试")
+                            .on_click(cx.listener(|this, _, _window, cx| this.retry(cx))),
                     )
-                },
-            )
-            .when_some(self.status.ended.clone(), |this, ended| {                this.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().warning)
-                        .child(format!(
-                            "会话已结束：{ended}；最后画面保留但不再接受输入，关闭窗口不会停止虚拟机"
-                        )),
-                )
-            })
-            .when(
-                self.status.attached && self.status.ended.is_none() && self.status.stop_requested,
-                |this| {
-                    this.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().warning)
-                            .child("已请求停止；等待运行状态写回进程退出与阶段结果"),
-                    )
-                },
-            )
-            .when(
-                self.status.attached && self.status.ended.is_none() && self.status.power_down_sent,
-                |this| {
-                    this.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().warning)
-                            .child("已发送正常关机请求；等待来宾退出与运行状态写回"),
-                    )
-                },
-            )
-            .when_some(last_error, |this, error| {
-                this.child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().danger)
-                                .child(format!("{}：{}", error.code, error.message)),
-                        )
-                        .child(
-                            Button::new("desktop-error-retry")
-                                .secondary()
-                                .compact()
-                                .label("重试")
-                                .on_click(cx.listener(|this, _, _window, cx| this.retry(cx))),
-                        ),
-                )
-            })
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        components::numeric_text(cx)
-                            .id("desktop-frame-metadata")
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .aria_label(frame_metadata.clone())
-                            .aria_description(note.clone())
-                            .tooltip(move |window, cx| Tooltip::new(note.clone()).build(window, cx))
-                            .child(frame_metadata),
-                    )
-                    .child(
-                        div()
-                            .id("desktop-frame-source")
-                            .flex_shrink_0()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .aria_description("画面来自 QMP screendump（PPM），每次采集一帧。")
-                            .tooltip(|window, cx| Tooltip::new("画面来自 QMP screendump（PPM），每次采集一帧。").build(window, cx))
-                            .child("画面来源：QMP 单帧（PPM）"),
-                    ),
-            )
-            .into_any_element()
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConsoleBannerTone {
+    Info,
+    Warning,
+    Danger,
+}
+
+/// Keep actionable errors useful without exposing stable wire identifiers or
+/// implementation prefixes as if they were user-facing status text.
+fn calm_console_error(error: &ConsoleErrorInfo) -> String {
+    const FALLBACK: &str = "控制台操作未完成，请重试。";
+    let message = error.message.trim();
+    if message.is_empty() || message.contains("TAOVM_APP_") {
+        return FALLBACK.to_owned();
+    }
+    let sanitized = message
+        .split_once(": ")
+        .filter(|(prefix, _)| {
+            prefix
+                .chars()
+                .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+        })
+        .map(|(_, detail)| detail)
+        .unwrap_or(message);
+    if sanitized.contains("TAOVM_APP_") {
+        FALLBACK.to_owned()
+    } else {
+        sanitized.to_owned()
     }
 }
 
@@ -1638,7 +1889,7 @@ impl Render for DesktopView {
             .child(header)
             .when_some(guest_drop_panel, |this, panel| this.child(panel))
             .child(canvas)
-            .child(footer)
+            .when_some(footer, |this, footer| this.child(footer))
     }
 }
 
@@ -1688,6 +1939,15 @@ fn pointer_button(button: ::gpui::MouseButton) -> Option<ConsolePointerButton> {
         ::gpui::MouseButton::Right => Some(ConsolePointerButton::Right),
         ::gpui::MouseButton::Middle => Some(ConsolePointerButton::Middle),
         ::gpui::MouseButton::Navigate(_) => None,
+    }
+}
+
+/// Reverse mapping used only to clear local hold state after an unsent press.
+fn host_pointer_button(button: ConsolePointerButton) -> ::gpui::MouseButton {
+    match button {
+        ConsolePointerButton::Left => ::gpui::MouseButton::Left,
+        ConsolePointerButton::Right => ::gpui::MouseButton::Right,
+        ConsolePointerButton::Middle => ::gpui::MouseButton::Middle,
     }
 }
 
@@ -2071,6 +2331,159 @@ mod tests {
                 y,
             } if x == 5.0 && y == 6.0
         ));
+    }
+
+    /// 指针移动只能合并相邻尾部，不能越过按下或释放边界。
+    #[test]
+    fn local_queue_preserves_motion_press_and_release_boundaries() {
+        let mut input = LocalInputQueue::new();
+        input.set_pointer(1.0, 2.0);
+        assert!(input.push_back(ConsoleControl::PointerPress {
+            frame_seq: 1,
+            x: 1.0,
+            y: 2.0,
+            button: ConsolePointerButton::Left,
+        }));
+        input.set_pointer(3.0, 4.0);
+        assert!(input.push_back(ConsoleControl::PointerRelease {
+            button: ConsolePointerButton::Left,
+        }));
+
+        assert!(matches!(
+            input.next(1).map(|dispatched| dispatched.control),
+            Some(ConsoleControl::PointerMove { x, y, .. }) if x == 1.0 && y == 2.0
+        ));
+        assert!(matches!(
+            input.next(1).map(|dispatched| dispatched.control),
+            Some(ConsoleControl::PointerPress { .. })
+        ));
+        assert!(matches!(
+            input.next(1).map(|dispatched| dispatched.control),
+            Some(ConsoleControl::PointerMove { x, y, .. }) if x == 3.0 && y == 4.0
+        ));
+        assert!(matches!(
+            input.next(1).map(|dispatched| dispatched.control),
+            Some(ConsoleControl::PointerRelease { .. })
+        ));
+    }
+
+    /// A rejected letterbox/unfocused press has no release, while an accepted
+    /// press is released exactly once by outside-up or blur cleanup.
+    #[test]
+    fn tracked_pressed_buttons_balance_rejected_outside_and_blur_paths() {
+        let mut buttons = PressedButtons::<::gpui::MouseButton>::default();
+        assert!(!buttons.press(::gpui::MouseButton::Left, false));
+        assert!(!buttons.release(::gpui::MouseButton::Left));
+
+        assert!(buttons.press(::gpui::MouseButton::Left, true));
+        assert!(buttons.release(::gpui::MouseButton::Left));
+        assert!(!buttons.release(::gpui::MouseButton::Left));
+
+        assert!(buttons.press(::gpui::MouseButton::Right, true));
+        assert!(buttons.press(::gpui::MouseButton::Middle, true));
+        let held = buttons.take_all();
+        assert_eq!(held.len(), 2);
+        assert!(held.contains(&::gpui::MouseButton::Right));
+        assert!(held.contains(&::gpui::MouseButton::Middle));
+        assert!(buttons.is_empty());
+        assert!(!buttons.release(::gpui::MouseButton::Right));
+    }
+
+    /// Recovery controls have a separate budget when ordinary input fills the queue.
+    #[test]
+    fn local_queue_overflow_preserves_pointer_and_key_recovery() {
+        let mut input = LocalInputQueue::new();
+        for _ in 0..MAX_INPUT_QUEUE {
+            assert!(input.push_back(ConsoleControl::NamedKey {
+                frame_seq: 1,
+                key: ConsoleNamedKey::Return,
+            }));
+        }
+        assert!(!input.push_back(ConsoleControl::Text {
+            frame_seq: 1,
+            text: "overflow".to_owned(),
+        }));
+        assert!(input.push_back(ConsoleControl::PointerRelease {
+            button: ConsolePointerButton::Left,
+        }));
+        assert!(input.push_back(ConsoleControl::ReleaseAll));
+        assert!(
+            input
+                .queue
+                .iter()
+                .any(|control| matches!(control, ConsoleControl::PointerRelease { .. }))
+        );
+        assert!(
+            input
+                .queue
+                .iter()
+                .any(|control| matches!(control, ConsoleControl::ReleaseAll))
+        );
+    }
+
+    /// Ordinary cancellation keeps recovery ups, while a session rebind purges
+    /// them only after the old-session cleanup has been dispatched.
+    #[test]
+    fn clear_preserves_recovery_but_session_rebind_purges_old_events() {
+        let mut input = LocalInputQueue::new();
+        assert!(input.push_back(ConsoleControl::PointerRelease {
+            button: ConsolePointerButton::Left,
+        }));
+        assert!(input.push_back(ConsoleControl::NamedKey {
+            frame_seq: 1,
+            key: ConsoleNamedKey::Return,
+        }));
+        input.clear();
+        assert_eq!(input.queue.len(), 1);
+        assert!(matches!(
+            input.queue.front(),
+            Some(ConsoleControl::PointerRelease { .. })
+        ));
+        input.rebind_session();
+        assert!(input.queue.is_empty());
+    }
+
+    /// While disconnected, stale ordinary work cannot block a pending release.
+    #[test]
+    fn disconnected_recovery_drains_release_without_replaying_stale_motion() {
+        let mut input = LocalInputQueue::new();
+        input.set_pointer(1.0, 2.0);
+        assert!(input.push_back(ConsoleControl::PointerPress {
+            frame_seq: 1,
+            x: 1.0,
+            y: 2.0,
+            button: ConsolePointerButton::Left,
+        }));
+        assert!(input.push_back(ConsoleControl::PointerRelease {
+            button: ConsolePointerButton::Left,
+        }));
+        let recovery = input.next_recovery().expect("pending release");
+        assert!(matches!(
+            recovery.control,
+            ConsoleControl::PointerRelease {
+                button: ConsolePointerButton::Left,
+            }
+        ));
+        assert!(input.queue.is_empty());
+    }
+
+    /// Wire identifiers are diagnostic data, not calm user-facing footer copy.
+    #[test]
+    fn console_error_copy_never_exposes_wire_codes() {
+        let error = ConsoleErrorInfo {
+            code: "TAOVM_APP_CONSOLE_INPUT_REJECTED".to_owned(),
+            message: "TAOVM_APP_CONSOLE_INPUT_REJECTED: input failed".to_owned(),
+            ambiguous: false,
+        };
+        let message = calm_console_error(&error);
+        assert!(!message.contains("TAOVM_APP_"));
+        assert!(!message.is_empty());
+        let prefixed = ConsoleErrorInfo {
+            code: "internal".to_owned(),
+            message: "INPUT_FAILED: 请重新连接后重试".to_owned(),
+            ambiguous: false,
+        };
+        assert_eq!(calm_console_error(&prefixed), "请重新连接后重试");
     }
 
     /// 只有非歧义的旧帧拒绝会触发原位重试；过期帧、失焦、接管等仍正常报错。

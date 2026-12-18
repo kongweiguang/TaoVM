@@ -783,7 +783,7 @@ impl Workbench {
             .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
+            .bg(cx.theme().group_box)
             .child(
                 div()
                     .text_size(px(12.5))
@@ -791,7 +791,7 @@ impl Workbench {
                     .text_color(cx.theme().foreground)
                     .child(title),
             )
-            .child(text_line(cx, &detail, 11.5));
+            .child(text_line(cx, &detail, components::TEXT_CAPTION));
         if let Some(error) = pending.error.as_ref() {
             banner = banner.child(components::notice_panel(
                 cx,
@@ -2136,7 +2136,7 @@ impl Workbench {
                         .child(
                             div()
                                 .max_w(px(88.))
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .truncate()
                                 .text_color(cx.theme().foreground)
                                 .child(slot.display_name.clone()),
@@ -2144,7 +2144,7 @@ impl Workbench {
                         .when(slot.running, |this| {
                             this.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().success)
                                     .child(if slot.window_count > 1 {
                                         format!("运行中 · {} 个窗口", slot.window_count)
@@ -2156,7 +2156,7 @@ impl Workbench {
                         .when(!slot.present, |this| {
                             this.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
                                     .child("目录中未找到"),
                             )
@@ -2248,7 +2248,7 @@ impl Workbench {
             body = body.child(text_line(
                 cx,
                 "隔离夹具提供合成应用、合成帧与合成对话框。输入不可用。",
-                11.5,
+                components::TEXT_CAPTION,
             ));
         }
         if self.apps.details_open
@@ -2300,7 +2300,7 @@ impl Workbench {
                 } else {
                     "没有匹配的应用。"
                 },
-                11.5,
+                components::TEXT_CAPTION,
             ));
         }
         for (index, entry) in entries.iter().enumerate() {
@@ -2338,7 +2338,7 @@ impl Workbench {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(16.))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
@@ -2398,7 +2398,7 @@ impl Workbench {
             panel = panel.child(text_line(
                 cx,
                 "隔离夹具：以下为合成应用目录，不是真实来宾",
-                11.,
+                components::TEXT_CAPTION,
             ));
         }
         // `Input::new(...).small()` is the reviewed single-line control (the same
@@ -2414,7 +2414,7 @@ impl Workbench {
                 } else {
                     "没有匹配的应用。"
                 },
-                11.5,
+                components::TEXT_CAPTION,
             ));
         } else {
             panel = panel.child(
@@ -2447,7 +2447,9 @@ impl Workbench {
             .map(|group| group.slots.clone())
             .unwrap_or_default();
 
-        let mut sort_row = h_flex().gap_1().child(text_line(cx, "排序", 11.5));
+        let mut sort_row = h_flex()
+            .gap_1()
+            .child(text_line(cx, "排序", components::TEXT_CAPTION));
         for value in AppsSort::ALL {
             sort_row = sort_row.child(segment_button(
                 (
@@ -2469,7 +2471,11 @@ impl Workbench {
 
         let mut rows = v_flex().gap_1();
         if slots.is_empty() {
-            rows = rows.child(text_line(cx, "当前分组没有入口。", 11.5));
+            rows = rows.child(text_line(
+                cx,
+                "当前分组没有入口。",
+                components::TEXT_CAPTION,
+            ));
         }
         for (index, slot) in slots.iter().enumerate() {
             let bundle = slot.bundle_id.clone();
@@ -2591,7 +2597,7 @@ impl Workbench {
             .child(text_line(
                 cx,
                 "“最近使用”和“名称”只改变显示顺序，不重写手动顺序。导出只创建描述文件和 Windows .lnk，不含脚本或命令。",
-                11.,
+                components::TEXT_CAPTION,
             ))
             .child(rows)
             .when_some(last_export, |this, export| {
@@ -2599,12 +2605,12 @@ impl Workbench {
                     v_flex()
                         .gap_1()
                         .pt_1()
-                        .child(text_line(cx, "已导出宿主快捷方式", 11.5))
+                        .child(text_line(cx, "已导出宿主快捷方式", components::TEXT_CAPTION))
                         .child(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .truncate()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(export.path.clone()),
@@ -2612,14 +2618,14 @@ impl Workbench {
                         .child(text_line(
                             cx,
                             "描述文件不含路径、命令或参数；生成的 .lnk 指向当前产品 exe，产品移动或升级后需重新导出。",
-                            11.,
+                            components::TEXT_CAPTION,
                         ))
                         .when_some(last_link, |this, path| {
-                            this.child(text_line(cx, "Windows 快捷方式", 11.5)).child(
+                            this.child(text_line(cx, "Windows 快捷方式", components::TEXT_CAPTION)).child(
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .truncate()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(path),
@@ -2656,6 +2662,8 @@ fn segment_button(
 /// A quiet one-line label. Using a helper keeps the section free of repeated
 /// typography constants that would drift from the reviewed spec.
 fn text_line(cx: &::gpui::App, text: &str, size: f32) -> impl IntoElement {
+    // Keep every caller on the readable caption floor even during density tweaks.
+    let size = size.max(components::TEXT_CAPTION);
     div()
         .text_size(px(size))
         .line_height(px(size * 1.45))
@@ -2712,7 +2720,7 @@ fn render_app_capabilities(cx: &::gpui::App, snapshot: &AppsSnapshot) -> impl In
             this.child(text_line(
                 cx,
                 &format!("{detail} · {}", snapshot.readiness_label),
-                11.5,
+                components::TEXT_CAPTION,
             ))
         })
         .children(snapshot.report.entries.iter().map(|entry| {
@@ -2723,7 +2731,7 @@ fn render_app_capabilities(cx: &::gpui::App, snapshot: &AppsSnapshot) -> impl In
                     div()
                         .w(::gpui::rems(7.))
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .font_medium()
                         .child(entry.capability.label()),
                 )
@@ -2732,9 +2740,13 @@ fn render_app_capabilities(cx: &::gpui::App, snapshot: &AppsSnapshot) -> impl In
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
-                        .child(div().text_size(px(11.5)).child(status_text(entry.status)))
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
+                                .child(status_text(entry.status)),
+                        )
                         .when_some(entry.action, |this, action| {
-                            this.child(text_line(cx, action, 11.5))
+                            this.child(text_line(cx, action, components::TEXT_CAPTION))
                         }),
                 )
         }))
