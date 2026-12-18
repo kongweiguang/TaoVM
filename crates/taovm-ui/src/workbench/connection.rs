@@ -15,14 +15,15 @@
 //! - 转发报告只能来自 `port_forward_report`；界面不会把“配置了端口”显示成“已建立”。
 
 use ::gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, IntoElement,
-    ParentElement as _, Styled as _, Window, div, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -35,6 +36,7 @@ use taovm_domain::{Machine, MachineId, Timestamp};
 use super::{ToastKind, Workbench};
 use crate::components;
 use crate::error::UiError;
+use crate::model::{KeyedLoadState, LoadState};
 
 /// 正在等待结果的动作。它只影响按钮文案与禁用，不改变任何事实。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +140,14 @@ impl ConnectionForm {
     }
 }
 
+/// One consistent SSH/read-forwarding response. Keeping both values behind the
+/// same keyed load prevents a new view from being paired with an old report.
+#[derive(Debug, Clone)]
+struct ConnectionLoad {
+    view: SshConnectionView,
+    report: PortForwardReportView,
+}
+
 /// 连接页的取景器状态。
 #[derive(Default)]
 pub(super) struct ConnectionPanel {
@@ -145,12 +155,14 @@ pub(super) struct ConnectionPanel {
     view: Option<SshConnectionView>,
     report: Option<PortForwardReportView>,
     form: Option<ConnectionForm>,
-    /// 读取时机器的事实指纹：生命周期/代次/修订变化后必须重新读取，
-    /// 否则页面会停在“已就绪”，而虚拟机其实已经换了一代或已关机。
-    refresh_key: Option<String>,
+    /// Single-flight request state keyed by the machine lifecycle/revision.
+    /// Failed is settled: only an explicit retry or a new key may fetch again.
+    load: KeyedLoadState<String, ConnectionLoad>,
     pending: Option<ConnectionPending>,
     /// 保存成功后需要清空指纹输入；清空必须在渲染路径（有 Window）里做。
     clear_fingerprint_input: bool,
+    /// SSH form and diagnostics are opt-in so the unified tab stays scannable.
+    settings_open: bool,
     generation: u64,
     error: Option<UiError>,
 }
@@ -171,9 +183,10 @@ impl ConnectionPanel {
         self.view = None;
         self.report = None;
         self.form = None;
-        self.refresh_key = None;
+        self.load.reset();
         self.error = None;
         self.pending = None;
+        self.settings_open = false;
     }
 
     /// 开始一次异步调用并返回代数；旧接收方的结果会被丢弃。
@@ -187,6 +200,20 @@ impl ConnectionPanel {
     /// 代数仍匹配时才接受结果。
     fn accepts(&self, generation: u64) -> bool {
         self.generation == generation
+    }
+
+    /// Keep the display cache and the keyed request state in sync after an
+    /// explicit SSH mutation. A failed initial load remains retryable, while a
+    /// successful mutation can promote a cached report into a Ready snapshot.
+    fn set_view(&mut self, view: SshConnectionView) {
+        self.view = Some(view.clone());
+        if let LoadState::Ready(load) = &mut self.load.state {
+            load.view = view.clone();
+            return;
+        }
+        if let (Some(key), Some(report)) = (self.load.key.clone(), self.report.clone()) {
+            self.load.finish_ok(key, ConnectionLoad { view, report });
+        }
     }
 
     /// 机器事实指纹：任何一项变化都意味着旧视图不再是“本次运行”的事实。
@@ -239,23 +266,30 @@ impl Workbench {
             self.connection.clear_fingerprint_input = false;
         }
         let key = ConnectionPanel::key_for(machine);
-        let stale = self.connection.refresh_key.as_deref() != Some(key.as_str());
         if self.connection.form.is_none()
             && let Some(view) = self.connection.view.as_ref()
         {
             self.connection.form = Some(ConnectionForm::from_view(view, window, cx));
         }
-        if self.connection.view.is_none() || stale {
-            // `pending` 是闸门：渲染路径每帧都会调用这里，没有闸门就会反复发起请求。
-            if self.connection.pending.is_none() {
-                self.request_connection(machine.id(), Some(key), cx);
-            }
+        // KeyedLoadState is the only automatic-fetch gate. In particular, a
+        // Failed value is settled and cannot cause a request on every frame.
+        if self.connection.load.should_fetch(&key) && self.connection.pending.is_none() {
+            self.request_connection(machine.id(), key, cx);
         }
     }
 
     /// 读取连接视图与转发报告；两者一起刷新，避免页面显示“已就绪”但转发已失效。
-    fn request_connection(&mut self, id: MachineId, key: Option<String>, cx: &mut Context<Self>) {
+    fn request_connection(&mut self, id: MachineId, key: String, cx: &mut Context<Self>) {
         let generation = self.connection.begin(ConnectionPending::Load);
+        // Explicit refreshes retain the last Ready display while revalidating;
+        // initial loads and retries use the ordinary Loading transition.
+        if self.connection.load.key.as_deref() == Some(key.as_str())
+            && matches!(self.connection.load.state, LoadState::Ready(_))
+        {
+            self.connection.load.begin_refresh(key.clone());
+        } else {
+            self.connection.load.begin_fetch(key.clone());
+        }
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -272,14 +306,18 @@ impl Workbench {
                 this.connection.pending = None;
                 match result {
                     (Ok(view), Ok(report)) => {
-                        this.connection.view = Some(view);
-                        this.connection.report = Some(report);
-                        this.connection.refresh_key = key;
+                        let load = ConnectionLoad { view, report };
+                        this.connection.view = Some(load.view.clone());
+                        this.connection.report = Some(load.report.clone());
+                        this.connection.load.finish_ok(key, load);
+                        this.connection.error = None;
                         // 表单在下一次渲染时用 `&mut Window` 构建（InputState 需要窗口），
                         // 这里不尝试无窗口创建。
                     }
                     (Err(error), _) | (_, Err(error)) => {
-                        this.connection.error = Some(UiError::from(error));
+                        let error = UiError::from(error);
+                        this.connection.load.finish_err(key, error.clone());
+                        this.connection.error = Some(error);
                     }
                 }
                 cx.notify();
@@ -288,7 +326,7 @@ impl Workbench {
         .detach();
     }
 
-    /// 用户点击刷新：重新读取，不发起检测。
+    /// 用户点击刷新/失败重试：重新读取，不发起检测。
     pub(super) fn refresh_connection(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.connection.machine else {
             return;
@@ -298,7 +336,11 @@ impl Workbench {
         }
         let key = self
             .selected_machine()
-            .map(|machine| ConnectionPanel::key_for(&machine));
+            .map(|machine| ConnectionPanel::key_for(&machine))
+            .or_else(|| self.connection.load.key.clone());
+        let Some(key) = key else {
+            return;
+        };
         self.request_connection(id, key, cx);
         cx.notify();
     }
@@ -344,7 +386,7 @@ impl Workbench {
                 match result {
                     Ok(view) => {
                         this.connection.error = None;
-                        this.connection.view = Some(view);
+                        this.connection.set_view(view);
                         // 指纹输入与两个确认在下一次渲染时清空：InputState::set_value
                         // 需要 Window，而异步结果里没有。
                         this.connection.clear_fingerprint_input = true;
@@ -397,7 +439,7 @@ impl Workbench {
                 this.connection.pending = None;
                 match result {
                     Ok(view) => {
-                        this.connection.view = Some(view);
+                        this.connection.set_view(view);
                         this.connection.error = None;
                         this.show_toast(confirmation.success_message(), ToastKind::Info, cx);
                     }
@@ -481,14 +523,14 @@ fn field_block(cx: &App, label: &str, hint: Option<&str>, control: AnyElement) -
         .gap_1()
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CONTROL))
                 .font_medium()
                 .child(label.to_owned()),
         )
         .when_some(hint.map(str::to_owned), |this, hint| {
             this.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child(hint),
             )
@@ -514,8 +556,8 @@ fn code_line(cx: &App, label: &str, copy_label: &str, value: &str) -> AnyElement
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(11.5))
-                .font_family("Cascadia Mono")
+                .text_size(px(components::TEXT_CONTROL))
+                .font_family(cx.theme().mono_font_family.clone())
                 .child(value.to_owned()),
         )
         .child(
@@ -535,7 +577,7 @@ fn code_line(cx: &App, label: &str, copy_label: &str, value: &str) -> AnyElement
 /// 连接入口的固定说明行；不拼接用户输入或秘密，保持与表单内容无关。
 fn entry_note(cx: &App, text: &str) -> AnyElement {
     div()
-        .text_size(px(11.))
+        .text_size(px(components::TEXT_CAPTION))
         .line_height(px(17.))
         .text_color(cx.theme().muted_foreground)
         .child(text.to_owned())
@@ -548,6 +590,15 @@ fn connection_error_detail(error: &UiError) -> String {
     match error.hint.as_deref() {
         Some(hint) if !hint.is_empty() => format!("{}（{}）；{}", error.message, error.code, hint),
         _ => format!("{}（{}）", error.message, error.code),
+    }
+}
+
+/// Primary error copy stays human-readable; the stable wire code is available
+/// only in the diagnostic tooltip through `connection_error_detail`.
+fn connection_error_message(error: &UiError) -> String {
+    match error.hint.as_deref() {
+        Some(hint) if !hint.is_empty() => format!("{}；{}", error.message, hint),
+        _ => error.message.to_string(),
     }
 }
 
@@ -591,14 +642,14 @@ fn checklist_row(cx: &App, item: &SshChecklistItem) -> AnyElement {
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(checklist_color(cx, item.state))
                                 .child(item.state.label()),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(item.detail.clone()),
@@ -648,14 +699,14 @@ fn forward_block(cx: &App, report: &PortForwardReportView) -> AnyElement {
                                 .py_0p5()
                                 .rounded(px(9999.))
                                 .bg(background)
-                                .text_size(px(11.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(color)
                                 .child(report.state.label()),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
                             "{} · {} · {}",
@@ -676,7 +727,7 @@ fn forward_block(cx: &App, report: &PortForwardReportView) -> AnyElement {
         )
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CONTROL))
                 .line_height(px(17.))
                 .text_color(cx.theme().muted_foreground)
                 .child(report.detail.clone()),
@@ -684,7 +735,7 @@ fn forward_block(cx: &App, report: &PortForwardReportView) -> AnyElement {
         .when_some(report.source.clone(), |this, source| {
             this.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("启动证据：{source}")),
             )
@@ -702,8 +753,8 @@ fn forward_block(cx: &App, report: &PortForwardReportView) -> AnyElement {
                 .bg(cx.theme().muted)
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_family("Cascadia Mono")
+                        .text_size(px(components::TEXT_CONTROL))
+                        .font_family(cx.theme().mono_font_family.clone())
                         .child(format!(
                             "127.0.0.1:{} → 来宾 {}",
                             rule.host_port, rule.guest_port
@@ -711,7 +762,7 @@ fn forward_block(cx: &App, report: &PortForwardReportView) -> AnyElement {
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
                             "端口{} · QEMU {}",
@@ -734,7 +785,7 @@ fn forward_block(cx: &App, report: &PortForwardReportView) -> AnyElement {
         for fact in &report.facts {
             facts = facts.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(16.))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("· {fact}")),
@@ -752,7 +803,7 @@ fn forward_block(cx: &App, report: &PortForwardReportView) -> AnyElement {
         for item in &report.missing {
             missing = missing.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(16.))
                     .text_color(cx.theme().warning)
                     .child(format!("缺失：{item}")),
@@ -763,7 +814,7 @@ fn forward_block(cx: &App, report: &PortForwardReportView) -> AnyElement {
     block
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(components::TEXT_CAPTION))
                 .text_color(cx.theme().muted_foreground)
                 .child("已观察到监听 ≠ 已确认；两者都不等于 SSH 可登录。服务应答与登录验证在下面单独确认。"),
         )
@@ -794,123 +845,135 @@ impl Workbench {
         machine: &Machine,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let error = self.connection.error.clone();
+        let failed = matches!(&self.connection.load.state, LoadState::Failed(_));
         let Some(form) = self.connection.form.as_ref() else {
-            return v_flex()
-                .w_full()
-                .p_6()
-                .child(
+            let mut page = v_flex().w_full().gap_3().p_4();
+            if let Some(error) = error {
+                page = page
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CONTROL))
+                            .text_color(cx.theme().danger)
+                            .child(connection_error_message(&error)),
+                    )
+                    .child(
+                        Button::new("connection-load-retry")
+                            .secondary()
+                            .small()
+                            .label("重试")
+                            .on_click(
+                                cx.listener(|this, _, _window, cx| this.refresh_connection(cx)),
+                            ),
+                    );
+            } else {
+                page = page.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().muted_foreground)
                         .child("正在准备连接区域…"),
-                )
-                .into_any_element();
+                );
+            }
+            return page.into_any_element();
         };
         let view = self.connection.view.clone();
         let report = self.connection.report.clone();
-        let error = self.connection.error.clone();
         let pending = self.connection.pending;
         let busy = self.busy.is_some() || pending.is_some();
         let status = view.as_ref().map(|view| view.status.clone());
 
+        let settings_open = self.connection.settings_open;
         let mut page = v_flex().w_full().gap_3();
+        let refresh = Button::new("connection-refresh")
+            .secondary()
+            .small()
+            .label(if failed { "重试" } else { "刷新" })
+            .disabled(busy)
+            .on_click(cx.listener(|this, _, _window, cx| this.refresh_connection(cx)));
+        let settings_toggle = Button::new("connection-settings-toggle")
+            .ghost()
+            .small()
+            .label(if settings_open {
+                "收起 SSH 设置"
+            } else {
+                "SSH 设置"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.connection.settings_open = !this.connection.settings_open;
+                cx.notify();
+            }));
+        let mut actions = h_flex().gap_2().child(refresh).child(settings_toggle);
+        if settings_open {
+            actions = actions
+                .child(
+                    Button::new("connection-save")
+                        .secondary()
+                        .small()
+                        .label(if pending == Some(ConnectionPending::Save) {
+                            ConnectionPending::Save.label()
+                        } else {
+                            "保存"
+                        })
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(|this, _, _window, cx| this.save_connection(false, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("connection-save-probe")
+                        .primary()
+                        .small()
+                        .label(if pending == Some(ConnectionPending::Probe) {
+                            ConnectionPending::Probe.label()
+                        } else {
+                            "保存并检测"
+                        })
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(|this, _, _window, cx| this.save_connection(true, cx)),
+                        ),
+                );
+        }
         page = page.child(
             h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().text_size(px(16.)).font_semibold().child("连接"))
-                                .when_some(status.clone(), |this, status| {
-                                    this.child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(9999.))
-                                            .bg(if status.ready {
-                                                cx.theme().success.alpha(0.12)
-                                            } else {
-                                                cx.theme().muted
-                                            })
-                                            .text_color(if status.ready {
-                                                cx.theme().success
-                                            } else {
-                                                cx.theme().muted_foreground
-                                            })
-                                            .text_size(px(11.))
-                                            .child(status.label.clone()),
-                                    )
-                                }),
-                        )
-                        .child(
+                .child(h_flex().min_w_0().items_center().gap_2().when_some(
+                    status.clone(),
+                    |this, status| {
+                        this.child(
                             div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    "TaoVM 只连接你为这台虚拟机填写的单个地址；不扫描网段、不尝试密码，也不代替你登录。",
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("connection-refresh")
-                                .secondary()
-                                .small()
-                                .label("刷新")
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.refresh_connection(cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("connection-save")
-                                .secondary()
-                                .small()
-                                .label(if pending == Some(ConnectionPending::Save) {
-                                    ConnectionPending::Save.label()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(if status.ready {
+                                    cx.theme().success.alpha(0.12)
                                 } else {
-                                    "保存"
+                                    cx.theme().muted
                                 })
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.save_connection(false, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("connection-save-probe")
-                                .primary()
-                                .small()
-                                .label(if pending == Some(ConnectionPending::Probe) {
-                                    ConnectionPending::Probe.label()
+                                .text_color(if status.ready {
+                                    cx.theme().success
                                 } else {
-                                    "保存并检测"
+                                    cx.theme().muted_foreground
                                 })
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.save_connection(true, cx)
-                                })),
-                        ),
-                ),
+                                .text_size(px(components::TEXT_CAPTION))
+                                .child(status.label.clone()),
+                        )
+                    },
+                ))
+                .child(actions),
         );
 
         if let Some(status) = status.as_ref() {
             page = page.child(components::notice_panel(
                 cx,
                 status.label.clone(),
-                status.next_step.clone().map_or_else(
-                    || status.detail.clone(),
-                    |next| format!("{}；{}", status.detail, next),
-                ),
+                status
+                    .next_step
+                    .clone()
+                    .unwrap_or_else(|| status.detail.clone()),
             ));
         }
         if let Some(problem) = view.as_ref().and_then(|view| view.address_problem.clone()) {
@@ -921,11 +984,25 @@ impl Workbench {
             ));
         }
         if let Some(error) = error {
-            page = page.child(components::notice_panel(
-                cx,
-                "上一次操作未完成",
-                connection_error_detail(&error),
-            ));
+            let diagnostic = connection_error_detail(&error);
+            page = page.child(
+                components::notice_panel(cx, "上一次操作未完成", connection_error_message(&error))
+                    .child(
+                        div()
+                            .id("connection-error-diagnostic")
+                            .px_3()
+                            .pb_2()
+                            .child(
+                                div()
+                                    .text_size(px(components::TEXT_CAPTION))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("诊断详情"),
+                            )
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(diagnostic.clone()).build(window, cx)
+                            }),
+                    ),
+            );
         }
 
         // 表单：开关、来源、地址、用户、私钥、指纹、持久性。
@@ -936,7 +1013,7 @@ impl Workbench {
             .rounded(px(10.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().popover);
+            .bg(cx.theme().group_box);
         let enabled = form.enabled;
         form_block = form_block.child(
             h_flex()
@@ -950,7 +1027,7 @@ impl Workbench {
                         .child(div().text_size(px(12.)).font_semibold().child("远程登录"))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CONTROL))
                                 .text_color(cx.theme().muted_foreground)
                                 .child("默认关闭；关闭时不检测端口、不访问网络。"),
                         ),
@@ -1058,8 +1135,8 @@ impl Workbench {
                 "已固定指纹",
                 Some("固定只代表你记录过该值；本次连接是否匹配要单独确认。"),
                 div()
-                    .text_size(px(11.5))
-                    .font_family("Cascadia Mono")
+                    .text_size(px(components::TEXT_CONTROL))
+                    .font_family(cx.theme().mono_font_family.clone())
                     .child(pinned)
                     .into_any_element(),
             ));
@@ -1106,7 +1183,7 @@ impl Workbench {
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child("首次固定指纹需要「已对照」；替换必须再单独勾选「同意替换」。"),
                 ),
@@ -1131,10 +1208,12 @@ impl Workbench {
             Some("由你在来宾侧声明；TaoVM 无法从宿主确认该设置。"),
             persistence_row.into_any_element(),
         ));
-        page = page.child(form_block);
+        if settings_open {
+            page = page.child(form_block);
+        }
 
-        // 转发报告：只渲染引擎取证结果。
-        if let Some(report) = report {
+        // 转发报告与校验清单属于技术详情，默认收起。
+        if settings_open && let Some(report) = report {
             page = page.child(forward_block(cx, &report));
         }
 
@@ -1145,70 +1224,86 @@ impl Workbench {
             .as_ref()
             .is_some_and(|view| view.identity_file.is_some());
         if let Some(command) = command {
+            let copy_command = command.clone();
             let mut entry = v_flex()
                 .w_full()
                 .gap_2()
                 .p_3()
-                .rounded(px(9.))
+                .rounded(cx.theme().radius)
                 .border_1()
                 .border_color(cx.theme().border)
-                .child(div().text_size(px(12.)).font_semibold().child("连接入口"))
+                .bg(cx.theme().group_box)
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .font_medium()
-                        .child("标准 SSH 命令（PowerShell 7，可复制回退）"),
+                        .text_size(px(components::TEXT_CONTROL))
+                        .font_semibold()
+                        .child("连接入口"),
                 )
-                .child(code_line(cx, "command", "复制标准 SSH 命令", &command));
-            if let Some(link) = link {
-                entry = entry
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_medium()
-                            .child("Kerminal 公开链接（仅 host / port / user）"),
-                    )
-                    .child(code_line(cx, "kerminal", "复制 Kerminal 链接", &link))
-                    .child(
-                        h_flex().gap_2().child(
-                            Button::new("connection-open-kerminal")
-                                .primary()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(code_line(
+                            cx,
+                            "command",
+                            "复制标准 SSH 命令",
+                            &command,
+                        )))
+                        .child(
+                            Button::new("connection-copy-command")
+                                .secondary()
                                 .small()
-                                .label(if pending == Some(ConnectionPending::OpenKerminal) {
-                                    ConnectionPending::OpenKerminal.label()
-                                } else {
-                                    "使用 Kerminal 打开"
-                                })
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.open_kerminal_connection(cx)
-                                })),
+                                .label("复制命令")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_command.clone(),
+                                    ));
+                                }),
                         ),
-                    );
+                );
+            if let Some(link) = link {
+                if settings_open {
+                    entry = entry.child(code_line(cx, "kerminal", "复制 Kerminal 链接", &link));
+                }
+                entry = entry.child(
+                    h_flex().gap_2().child(
+                        Button::new("connection-open-kerminal")
+                            .primary()
+                            .small()
+                            .label(if pending == Some(ConnectionPending::OpenKerminal) {
+                                ConnectionPending::OpenKerminal.label()
+                            } else {
+                                "使用 Kerminal 打开"
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.open_kerminal_connection(cx)
+                            })),
+                    ),
+                );
             }
             entry = entry.child(entry_note(
                 cx,
-                "「使用 Kerminal 打开」只把后端从已保存配置重新校验生成的 kerminal://ssh 链接交给系统默认处理程序；需要 Kerminal 已安装、注册协议并在设置中启用外部启动，且成功受理不代表已打开或已登录。",
+                "复制命令可手动连接；Kerminal 打开只表示系统受理，不代表已打开或已登录。",
             ));
-            entry = entry.child(entry_note(
-                cx,
-                "Kerminal 公开链接不包含私钥路径、密码或保存连接参数；外部入口只创建临时目标，不写入 Kerminal 主机配置；需要保存连接请在 Kerminal 内手动完成。",
-            ));
-            if identity_configured {
+            if settings_open {
                 entry = entry.child(entry_note(
                     cx,
-                    "当前已配置私钥：Kerminal 链接不会携带它；请复制上面的标准 SSH 命令，或自行在 Kerminal 中加载/选择密钥。",
+                    "Kerminal 链接不含私钥路径、密码或保存连接参数；失败时可复制标准 SSH 命令回退。",
                 ));
+                if identity_configured {
+                    entry = entry.child(entry_note(
+                        cx,
+                        "已配置私钥不会随 Kerminal 链接发送；请在 Kerminal 中手动选择密钥。",
+                    ));
+                }
             }
-            entry = entry.child(entry_note(
-                cx,
-                "链接交给系统失败或被拒绝时不会自动启动终端或执行命令；请复制标准 SSH 命令手动连接。",
-            ));
             page = page.child(entry);
         }
 
         // 清单与步骤。
-        if let Some(view) = view.as_ref() {
+        if settings_open && let Some(view) = view.as_ref() {
             let mut checklist = v_flex()
                 .w_full()
                 .gap_2()
@@ -1323,7 +1418,7 @@ impl Workbench {
                                 |this, label| {
                                     this.child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(px(components::TEXT_CAPTION))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(label),
                                     )
@@ -1332,7 +1427,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().muted_foreground)
                             .child(step.detail.clone()),
                     );
@@ -1347,7 +1442,7 @@ impl Workbench {
             for note in &view.notes {
                 notes = notes.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("· {note}")),
@@ -1359,7 +1454,7 @@ impl Workbench {
         // 机器信息：让用户确认本页对应哪台机器、哪一代运行。
         page.child(
             div()
-                .text_size(px(11.))
+                .text_size(px(components::TEXT_CAPTION))
                 .text_color(cx.theme().muted_foreground)
                 .child(format!(
                     "{} · {} · 运行代次 {}",
@@ -1458,6 +1553,29 @@ mod tests {
         assert_eq!(
             connection_error_detail(&no_hint),
             "失败（TAOVM_APP_INTERNAL）"
+        );
+    }
+
+    #[test]
+    fn failed_connection_load_is_settled_until_explicit_retry() {
+        let mut panel = ConnectionPanel::default();
+        let key = "Stopped|0|1|0".to_owned();
+        panel.load.begin_fetch(key.clone());
+        assert!(!panel.load.should_fetch(&key), "loading is single-flight");
+        panel.load.finish_err(
+            key.clone(),
+            UiError::new("TAOVM_APP_INTERNAL", "读取失败", Option::<String>::None),
+        );
+        assert!(matches!(&panel.load.state, LoadState::Failed(_)));
+        assert!(
+            !panel.load.should_fetch(&key),
+            "a settled failure must not refetch on every render"
+        );
+        assert!(panel.load.should_fetch(&"Running|1|1|0".to_owned()));
+        panel.load.mark_stale();
+        assert!(
+            panel.load.should_fetch(&key),
+            "only explicit retry/revalidation reopens the same key"
         );
     }
 }

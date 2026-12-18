@@ -8,13 +8,9 @@
 //! ordering are view preferences persisted by the parent, not fields on the
 //! machine aggregate.
 
-use super::{DetailTab, LifecycleAction, ToastKind, Workbench, WorkspacePage, disabled_menu_item};
+use super::{DetailTab, LifecycleAction, ToastKind, Workbench, WorkspacePage};
 use crate::model::LayoutMetrics;
-use crate::{
-    components,
-    model::{favorite_machines, ordered_machines},
-    shortcuts,
-};
+use crate::{components, model::ordered_machines, shortcuts};
 use ::gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DismissEvent, DragMoveEvent, IntoElement,
     ListOffset, MouseButton, ParentElement as _, Pixels, Render, SharedString, Styled as _,
@@ -135,7 +131,7 @@ impl SidebarRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SidebarRevealRequest {
     id: MachineId,
-    /// 用户点/右键的复制行所在分组；键盘与菜单选中为 None，优先主列表副本。
+    /// 用户点/右键的行所在分组；键盘与菜单选中为 None，使用唯一投影行。
     preferred_group: Option<SidebarGroup>,
 }
 
@@ -153,8 +149,8 @@ impl SidebarRevealQueue {
         });
     }
 
-    /// 点击/右键某一行时记录该行所属分组，部分可见时滚回被操作的那份副本，
-    /// 不跳到另一组的同名收藏行。
+    /// 点击/右键某一行时记录该行所属分组，部分可见时滚回被操作的行；
+    /// 每台机器只有一行，不会跳到另一份收藏副本。
     pub(super) fn prefer_full_group(&mut self, id: MachineId, group: SidebarGroup) {
         if let Some(request) = self.full.as_mut()
             && request.id == id
@@ -169,9 +165,8 @@ impl SidebarRevealQueue {
     }
 }
 
-/// 侧栏元素 id 必须带分组作用域：收藏机器会在收藏组与主列表各渲染一行，
-/// 若共享 GPUI element id，两行会共用 `pending_mouse_down`/点击/焦点状态，
-/// 导致点击被另一行清除、拖拽从错误分组出发或收藏按钮焦点串用。
+/// 侧栏元素 id 带分组作用域：行在收藏与普通分组之间移动时，GPUI 不会把旧行的
+/// `pending_mouse_down`/点击/焦点状态复用到新分组，拖拽和收藏按钮也保持独立。
 fn sidebar_group_scope(group: SidebarGroup) -> &'static str {
     match group {
         SidebarGroup::Favorites => "favorites",
@@ -179,7 +174,7 @@ fn sidebar_group_scope(group: SidebarGroup) -> &'static str {
     }
 }
 
-/// 机器行根元素 id：组作用域 + 机器 id，保证收藏复制行与主列表行完全隔离。
+/// 机器行根元素 id：组作用域 + 机器 id，保证分组切换时交互状态不会串用。
 fn machine_row_element_id(group: SidebarGroup, id: MachineId) -> String {
     format!(
         "machine-row-{}-{}",
@@ -193,7 +188,7 @@ fn favorite_button_element_id(group: SidebarGroup, id: MachineId) -> String {
     format!("favorite-{}-{}", sidebar_group_scope(group), id.canonical())
 }
 
-/// 返回某台机器在完整侧栏行模型中的所有下标；收藏会同时命中两行。
+/// 返回某台机器在完整侧栏行模型中的下标；当前投影中每台机器最多一行。
 fn sidebar_row_indices(rows: &[SidebarRow], id: MachineId) -> Vec<usize> {
     rows.iter()
         .enumerate()
@@ -208,8 +203,8 @@ fn sidebar_row_indices(rows: &[SidebarRow], id: MachineId) -> Vec<usize> {
         .collect()
 }
 
-/// 远端滚入优先用户点击/右键的那份副本；否则优先主列表中的那一行，
-/// 其次收藏组或已移除行，避免键盘在“我的虚拟机”中移动时跳到顶部收藏副本。
+/// 远端滚入优先用户点击/右键的分组；没有指定分组时使用当前唯一机器行，
+/// 或已移除行，避免键盘导航跳到不可见的重复收藏行。
 fn preferred_sidebar_reveal_index(
     rows: &[SidebarRow],
     id: MachineId,
@@ -229,19 +224,7 @@ fn preferred_sidebar_reveal_index(
     {
         return Some(index);
     }
-    indices
-        .iter()
-        .copied()
-        .find(|index| {
-            matches!(
-                rows[*index],
-                SidebarRow::Machine {
-                    group: SidebarGroup::Machines,
-                    ..
-                }
-            )
-        })
-        .or_else(|| indices.first().copied())
+    indices.first().copied()
 }
 
 /// 当前行相对视口的最小滚动距离：完全可见返回 None；上方部分露出返回负值
@@ -307,59 +290,107 @@ fn restored_sidebar_anchor(
         })
 }
 
+/// The single visual/navigation projection for the sidebar.
+///
+/// Favorites are pinned once at the top; every other machine follows in the
+/// ordinary sorted order. All interaction paths must use this function rather
+/// than independently sorting a second copy of the list.
+pub(super) fn sidebar_projection<'a>(
+    machines: &'a [Machine],
+    query: &str,
+    preferences: &taovm_application::WorkbenchPreferences,
+) -> Vec<&'a Machine> {
+    let ordered = ordered_machines(machines, query, preferences.sort, &preferences.manual_order);
+    let favorite_ids: HashSet<MachineId> = preferences.favorites.iter().copied().collect();
+    let mut projected = Vec::with_capacity(ordered.len());
+    projected.extend(
+        ordered
+            .iter()
+            .copied()
+            .filter(|machine| favorite_ids.contains(&machine.id())),
+    );
+    projected.extend(
+        ordered
+            .iter()
+            .copied()
+            .filter(|machine| !favorite_ids.contains(&machine.id())),
+    );
+    projected
+}
+
+/// Visible interaction projection derived from the same pinned ordering as the
+/// row model. Collapsed groups must not remain keyboard or drag targets merely
+/// because their machines are still present in the underlying library.
+pub(super) fn sidebar_visible_projection<'a>(
+    machines: &'a [Machine],
+    query: &str,
+    preferences: &taovm_application::WorkbenchPreferences,
+) -> Vec<&'a Machine> {
+    sidebar_projection(machines, query, preferences)
+        .into_iter()
+        .filter(|machine| {
+            if preferences.is_favorite(machine.id()) {
+                !preferences.favorites_collapsed
+            } else {
+                !preferences.machines_collapsed
+            }
+        })
+        .collect()
+}
+
 /// 把当前机器/收藏/折叠/搜索状态折叠成虚拟列表行模型。
 ///
-/// 纯函数便于无窗口测试分组、收藏重复行、空态与折叠后的行序列；渲染器只
-/// 渲染可见范围，因此模型本身不能再把每台机器预先构造成 GPUI 元素。
+/// 每台机器只出现一次。收藏组和普通组共享上面的投射，因此渲染、键盘、拖放和
+/// 滚动定位不可能对同一台机器生成两份互相矛盾的行。
 pub(super) fn build_sidebar_rows(
     machines: &[Machine],
     removed_machines: &[Machine],
     query: &str,
     preferences: &taovm_application::WorkbenchPreferences,
 ) -> Vec<SidebarRow> {
-    let ordered = ordered_machines(machines, query, preferences.sort, &preferences.manual_order);
-    let favorite_ids: HashSet<MachineId> = preferences.favorites.iter().copied().collect();
-    let favorite_rows: Vec<&Machine> = ordered
+    let projected = sidebar_projection(machines, query, preferences);
+    let favorite_count = projected
         .iter()
-        .copied()
-        .filter(|machine| favorite_ids.contains(&machine.id()))
-        .collect();
-    let mut rows =
-        Vec::with_capacity(3 + favorite_rows.len() + ordered.len() + removed_machines.len());
-    if !favorite_rows.is_empty() {
+        .filter(|machine| preferences.is_favorite(machine.id()))
+        .count();
+    let regular_count = projected.len().saturating_sub(favorite_count);
+    let mut rows = Vec::with_capacity(3 + projected.len() + removed_machines.len());
+    if favorite_count > 0 {
         rows.push(SidebarRow::Header {
             header: SidebarHeader::Favorites,
-            count: favorite_rows.len(),
+            count: favorite_count,
             collapsed: preferences.favorites_collapsed,
         });
         if !preferences.favorites_collapsed {
-            let group_len = favorite_rows.len();
-            for (index, machine) in favorite_rows.iter().enumerate() {
+            for (index, machine) in projected.iter().take(favorite_count).enumerate() {
                 rows.push(SidebarRow::Machine {
                     group: SidebarGroup::Favorites,
                     index,
-                    group_len,
+                    group_len: favorite_count,
                     id: machine.id(),
                     favorite: true,
                 });
             }
         }
     }
-    rows.push(SidebarRow::Header {
-        header: SidebarHeader::Machines,
-        count: ordered.len(),
-        collapsed: preferences.machines_collapsed,
-    });
-    if !preferences.machines_collapsed {
-        let group_len = ordered.len();
-        for (index, machine) in ordered.iter().enumerate() {
-            rows.push(SidebarRow::Machine {
-                group: SidebarGroup::Machines,
-                index,
-                group_len,
-                id: machine.id(),
-                favorite: favorite_ids.contains(&machine.id()),
-            });
+    // An empty ordinary section is useful for the search empty state, but an
+    // all-favorite library does not need a second empty heading.
+    if regular_count > 0 || projected.is_empty() {
+        rows.push(SidebarRow::Header {
+            header: SidebarHeader::Machines,
+            count: regular_count,
+            collapsed: preferences.machines_collapsed,
+        });
+        if !preferences.machines_collapsed {
+            for (index, machine) in projected.iter().skip(favorite_count).enumerate() {
+                rows.push(SidebarRow::Machine {
+                    group: SidebarGroup::Machines,
+                    index,
+                    group_len: regular_count,
+                    id: machine.id(),
+                    favorite: false,
+                });
+            }
         }
     }
     if !removed_machines.is_empty() {
@@ -376,7 +407,7 @@ pub(super) fn build_sidebar_rows(
             );
         }
     }
-    if ordered.is_empty() && !query.is_empty() {
+    if projected.is_empty() && !query.is_empty() {
         rows.push(SidebarRow::SearchEmpty);
     }
     rows
@@ -390,6 +421,66 @@ pub(super) fn build_sidebar_rows(
 pub(super) struct SidebarDropTarget {
     pub group: SidebarGroup,
     pub index: usize,
+}
+
+/// Pure result of a drop gesture. `order == None` is allowed when only the
+/// favorite bit changes; callers must not confuse that with a cancelled drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidebarDropResolution {
+    order: Option<Vec<MachineId>>,
+    favorite: bool,
+}
+
+/// Resolve ordering and favorite mutation together so a boundary crossing
+/// cannot be lost merely because the visible order stayed the same.
+fn resolve_sidebar_drop(
+    manual_order: &[MachineId],
+    visible: &[MachineId],
+    dragged: MachineId,
+    insert_before: usize,
+    target: SidebarDropTarget,
+    from: SidebarGroup,
+    was_favorite: bool,
+) -> Option<SidebarDropResolution> {
+    let order = crate::model::reorder_for_drop(manual_order, visible, dragged, insert_before);
+    let favorite = crate::model::drop_favorite_state(target.group, from, was_favorite);
+    (order.is_some() || favorite != was_favorite)
+        .then_some(SidebarDropResolution { order, favorite })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarRowActivation {
+    Select,
+    Open,
+}
+
+/// Row double-click has one primary-action meaning; rename is intentionally a
+/// separate F2/menu path. Nested buttons stop propagation before this gate.
+fn sidebar_row_activation(double_click: bool) -> SidebarRowActivation {
+    if double_click {
+        SidebarRowActivation::Open
+    } else {
+        SidebarRowActivation::Select
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarEventTarget {
+    Row,
+    NestedControl,
+}
+
+/// Nested controls have no row activation route. The native handlers also stop
+/// propagation; keeping this pure gate beside them makes the routing contract
+/// executable without requiring GPUI's optional test-support feature.
+fn sidebar_activation_for_target(
+    target: SidebarEventTarget,
+    double_click: bool,
+) -> Option<SidebarRowActivation> {
+    match target {
+        SidebarEventTarget::Row => Some(sidebar_row_activation(double_click)),
+        SidebarEventTarget::NestedControl => None,
+    }
 }
 
 /// 被拖动的行。名称只用于跟随指针的 ghost：拖拽过程中不得回查列表，
@@ -519,6 +610,16 @@ impl ContextMenuSlot {
     }
 }
 
+/// Whether a completed resizer gesture changed the width enough to persist.
+/// Keeping this pure makes the plain-click and no-op-drag cases executable
+/// without constructing a GPUI window or touching the preferences store.
+fn should_persist_sidebar_resize(
+    start: Option<super::SidebarDragStart>,
+    current_width: f32,
+) -> bool {
+    start.is_some_and(|start| (current_width - start.start_width).abs() > f32::EPSILON)
+}
+
 impl Workbench {
     /// 同步虚拟列表的行模型。行序列变化（搜索/折叠/收藏/排序/移除）时才
     /// reset 并重填统一高度提示；普通选中变化不改行模型，因此不重置滚动锚点，
@@ -624,7 +725,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .track_focus(&self.list_focus)
-            .on_key_down(cx.listener(Self::on_list_key_down))
+            .on_key_down(cx.listener(Self::on_sidebar_list_key_down))
             // 容器级 drop 是空区域与组头的兜底；行内 drop 已处理真实落点。
             .on_drop::<SidebarRowDrag>(cx.listener(|this, drag: &SidebarRowDrag, _window, cx| {
                 this.sidebar_row_dropped(drag.clone(), cx)
@@ -639,41 +740,31 @@ impl Workbench {
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
             .child(
-                v_flex()
+                h_flex()
                     .w_full()
+                    .items_center()
+                    .gap_1()
                     .px_2()
                     .pt_3()
                     .pb_2()
-                    .gap_1()
                     .child(
                         Input::new(&self.search)
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
                             .px_2()
                             .gap_2()
                             .prefix(components::nav_icon(IconName::Search, cx)),
                     )
                     .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("排序"),
-                            )
-                            .child(
-                                Button::new("sidebar-sort")
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::SortAscending)
-                                    .label(current_sort.label())
-                                    .tooltip("排序方式；手动排序可拖动行，或用 Alt+↑ / Alt+↓ 调整")
-                                    .dropdown_menu(move |menu, _, _| {
-                                        sort_menu(menu, weak.clone(), current_sort)
-                                    }),
-                            ),
+                        components::icon_button(
+                            "sidebar-sort",
+                            IconName::SortAscending,
+                            "排序方式",
+                            format!("排序：{}；手动排序可拖动行", current_sort.label()),
+                        )
+                        .dropdown_menu(move |menu, _, _| {
+                            sort_menu(menu, weak.clone(), current_sort)
+                        }),
                     ),
             )
             .child(list_container)
@@ -736,6 +827,73 @@ impl Workbench {
         }
     }
 
+    /// Keyboard navigation uses the exact same pinned projection as the rows.
+    /// The older generic handler remains the fallback for unrelated keys, while
+    /// all navigation keys are consumed here so they cannot use a second order.
+    fn on_sidebar_list_key_down(
+        &mut self,
+        event: &::gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::model::list_shortcuts_allowed(
+            self.list_focus.is_focused(window),
+            self.overlay_state(window, cx),
+        ) {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if modifiers == ::gpui::Modifiers::alt() {
+            match key {
+                "up" => self.move_selected_manual(-1, cx),
+                "down" => self.move_selected_manual(1, cx),
+                _ => {}
+            }
+            return;
+        }
+        if modifiers != ::gpui::Modifiers::default() {
+            self.on_list_key_down(event, window, cx);
+            return;
+        }
+        let ordered =
+            sidebar_visible_projection(&self.machines, &self.query(cx), &self.preferences);
+        if matches!(key, "enter" | "return") {
+            cx.stop_propagation();
+            if let Some(id) = self.selected.filter(|_| !event.is_held)
+                && ordered.iter().any(|machine| machine.id() == id)
+            {
+                self.open_desktop_id(id, window, cx);
+            }
+            return;
+        }
+        if !matches!(key, "up" | "down" | "home" | "end") {
+            self.on_list_key_down(event, window, cx);
+            return;
+        }
+        cx.stop_propagation();
+        let next = match key {
+            "up" => crate::model::move_selection(&ordered, self.selected, -1),
+            "down" => crate::model::move_selection(&ordered, self.selected, 1),
+            "home" => crate::model::edge_selection(&ordered, false),
+            "end" => crate::model::edge_selection(&ordered, true),
+            _ => None,
+        };
+        if let Some(id) = next {
+            self.select_machine(id, window, cx);
+        }
+    }
+
+    /// Finish a resize only when the live width actually changed. `sidebar_drag`
+    /// is armed on mouse-down, so testing only `is_some()` would still persist a
+    /// plain click; comparing with the captured width avoids that spurious write.
+    fn finish_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        let start = self.sidebar_drag.take();
+        if should_persist_sidebar_resize(start, self.preferences.sidebar_width) {
+            self.persist_preferences(cx);
+        }
+    }
+
     /// Draggable divider. The 6px band gives a usable hit target while the 1px
     /// line remains the visible separator. Double-click restores 236px.
     pub(super) fn render_sidebar_resizer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -765,22 +923,22 @@ impl Workbench {
                     let delta = event.event.position.x.as_f32() - start.start_x;
                     this.preferences.sidebar_width =
                         (start.start_width + delta).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-                    this.persist_preferences(cx);
+                    // Drag frames only update the live projection. Persist once
+                    // on mouse-up/out (or double-click reset), not on every
+                    // pointer sample and never for a plain resizer click.
                     cx.notify();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
-                    this.sidebar_drag = None;
-                    this.persist_preferences(cx);
+                    this.finish_sidebar_resize(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
-                    this.sidebar_drag = None;
-                    this.persist_preferences(cx);
+                    this.finish_sidebar_resize(cx);
                 }),
             )
             .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
@@ -820,14 +978,14 @@ impl Workbench {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
                             .child(label),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child(count.to_string()),
                     ),
@@ -862,14 +1020,26 @@ impl Workbench {
         let selected = self.selected == Some(id);
         let install_entry = self.install_entry(id);
         let ubuntu_menu = self.ubuntu_menu_state(id);
+        // There is exactly one row per machine now. Do not require the rename
+        // state's old group hint to match: F2 chooses a group before the row is
+        // rendered, and a stale hint must not make the editor disappear.
         let renaming = self
             .rename
             .as_ref()
-            .is_some_and(|rename| rename.machine_id == id && rename.group == group);
+            .is_some_and(|rename| rename.machine_id == id);
 
         if renaming {
-            let input = self.rename.as_ref().expect("checked above").input.clone();
+            let rename = self.rename.as_ref().expect("checked above");
+            let input = rename.input.clone();
+            // The group remains part of the editor identity for focus restoration,
+            // but is not allowed to hide the sole editor for this machine.
+            let editor_id = format!(
+                "rename-{}-{}",
+                sidebar_group_scope(rename.group),
+                id.canonical()
+            );
             return div()
+                .id(editor_id)
                 .w_full()
                 .pb(px(4.))
                 .child(
@@ -885,7 +1055,7 @@ impl Workbench {
                         .when_some(self.rename_error.clone(), |this, error| {
                             this.child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .text_color(cx.theme().danger)
                                     .child(error.message),
                             )
@@ -931,15 +1101,9 @@ impl Workbench {
             .h(px(45.))
             .px_2()
             .py_1()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(if selected {
-                cx.theme().list_active_border
-            } else {
-                cx.theme().transparent
-            })
+            .rounded(cx.theme().radius)
             .bg(if selected {
-                cx.theme().list_active
+                cx.theme().sidebar_accent
             } else {
                 cx.theme().transparent
             })
@@ -991,10 +1155,12 @@ impl Workbench {
                 let double = matches!(event, ClickEvent::Mouse(mouse) if mouse.up.click_count >= 2);
                 if this.select_machine(id, window, cx) {
                     this.sidebar_reveal.prefer_full_group(id, group);
-                    if double {
-                        // 记住双击发生在哪个分组：收藏行会在两组各渲染一份，
-                        // 不记住就会出现两个同步输入框。
-                        this.begin_rename_in(group, window, cx);
+                    if sidebar_activation_for_target(SidebarEventTarget::Row, double)
+                        == Some(SidebarRowActivation::Open)
+                    {
+                        // Double-click is the same primary open action as Enter;
+                        // inline rename remains available through F2 and the menu.
+                        this.open_desktop_id(id, window, cx);
                     }
                 }
             }))
@@ -1040,7 +1206,7 @@ impl Workbench {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .when(selected, |this| this.font_semibold())
                                     .when(!selected, |this| this.font_medium())
                                     .text_color(cx.theme().foreground)
@@ -1059,7 +1225,7 @@ impl Workbench {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(px(components::TEXT_CAPTION))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(status_text),
                                     )
@@ -1067,7 +1233,7 @@ impl Workbench {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(px(components::TEXT_CAPTION))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(format!("· {meta}")),
                                     ),
@@ -1087,9 +1253,24 @@ impl Workbench {
                         .small()
                         .selected(favorite)
                         .when(favorite, |this| this.text_color(cx.theme().link))
-                        .on_click(
-                            cx.listener(move |this, _, _window, cx| this.toggle_favorite(id, cx)),
-                        ),
+                        // Nested controls must not select the row, arm its drag,
+                        // or turn a rapid second star click into row rename/open.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, _window, cx| {
+                                debug_assert_eq!(
+                                    sidebar_activation_for_target(
+                                        SidebarEventTarget::NestedControl,
+                                        false
+                                    ),
+                                    None
+                                );
+                                cx.stop_propagation();
+                                this.toggle_favorite(id, cx);
+                            },
+                        )),
                     ),
             );
 
@@ -1152,9 +1333,7 @@ impl Workbench {
             .min_h(px(45.))
             .px_2()
             .py_1()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(cx.theme().transparent)
+            .rounded(cx.theme().radius)
             .bg(cx.theme().transparent)
             .hover(|this| this.bg(cx.theme().list_hover))
             .context_menu(move |menu, _window, cx| {
@@ -1176,7 +1355,7 @@ impl Workbench {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .font_medium()
                                     .text_color(cx.theme().foreground)
                                     .child(name),
@@ -1184,7 +1363,7 @@ impl Workbench {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
                                     .child("已移除 · 配置与文件保留"),
                             ),
@@ -1196,8 +1375,12 @@ impl Workbench {
                             "打开所在目录",
                             "打开所在目录",
                         )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.open_machine_directory_id(id, window, cx)
                             },
                         )),
@@ -1209,8 +1392,12 @@ impl Workbench {
                             "恢复到列表",
                             "恢复到虚拟机列表",
                         )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_click(cx.listener(
                             move |this, _, _window, cx| {
+                                cx.stop_propagation();
                                 this.restore_machine_from_list(id, revision, cx)
                             },
                         )),
@@ -1222,8 +1409,12 @@ impl Workbench {
                             "永久删除…",
                             "永久删除…",
                         )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.prepare_machine_deletion_flow(id, window, cx)
                             },
                         )),
@@ -1421,19 +1612,19 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let query = self.query(cx);
-        let ordered = ordered_machines(
-            &self.machines,
-            &query,
-            self.preferences.sort,
-            &self.preferences.manual_order,
-        );
+        let ordered = sidebar_visible_projection(&self.machines, &query, &self.preferences);
         let visible: Vec<MachineId> = ordered.iter().map(|machine| machine.id()).collect();
         let group_ids: Vec<MachineId> = match target.group {
-            SidebarGroup::Favorites => favorite_machines(&ordered, &self.preferences)
+            SidebarGroup::Favorites => ordered
                 .iter()
+                .filter(|machine| self.preferences.is_favorite(machine.id()))
                 .map(|machine| machine.id())
                 .collect(),
-            SidebarGroup::Machines => visible.clone(),
+            SidebarGroup::Machines => ordered
+                .iter()
+                .filter(|machine| !self.preferences.is_favorite(machine.id()))
+                .map(|machine| machine.id())
+                .collect(),
         };
         // 落点下标换算成完整可见顺序里的插入位置：组内第 N 行之前；
         // 越过组末尾时放在该组最后一项之后，而不是整份列表末尾——
@@ -1449,19 +1640,30 @@ impl Workbench {
                 .map(|position| position + 1)
                 .unwrap_or(visible.len()),
         };
-        let Some(order) = crate::model::reorder_for_drop(
+        let switched = self.preferences.sort != MachineSort::Manual;
+        let was_favorite = self.preferences.is_favorite(drag.id);
+        // Reordering and favorite mutation are independent outcomes. In
+        // particular, crossing the favorites boundary can produce no order
+        // delta while still requiring the star change to be committed.
+        let Some(resolution) = resolve_sidebar_drop(
             &self.preferences.manual_order,
             &visible,
             drag.id,
             insert_before,
+            target,
+            drag.from,
+            was_favorite,
         ) else {
             return;
         };
-        let switched = self.preferences.sort != MachineSort::Manual;
-        let was_favorite = self.preferences.is_favorite(drag.id);
-        let favorite = crate::model::drop_favorite_state(target.group, drag.from, was_favorite);
-        self.preferences.manual_order = order;
-        self.preferences.sort = MachineSort::Manual;
+        let order_changed = resolution.order.is_some();
+        let favorite = resolution.favorite;
+        // A favorite-only drop must not rewrite the user's sort mode or
+        // materialize a new manual order just to persist the star bit.
+        if let Some(order) = resolution.order {
+            self.preferences.manual_order = order;
+            self.preferences.sort = MachineSort::Manual;
+        }
         if was_favorite != favorite {
             self.preferences.favorites.retain(|id| *id != drag.id);
             if favorite {
@@ -1472,15 +1674,16 @@ impl Workbench {
         cx.notify();
         if was_favorite != favorite {
             self.show_toast(
-                if favorite {
-                    "已加入收藏并更新手动顺序"
-                } else {
-                    "已取消收藏并更新手动顺序"
+                match (favorite, order_changed) {
+                    (true, true) => "已加入收藏并更新手动顺序",
+                    (false, true) => "已取消收藏并更新手动顺序",
+                    (true, false) => "已加入收藏",
+                    (false, false) => "已取消收藏",
                 },
                 ToastKind::Success,
                 cx,
             );
-        } else if switched {
+        } else if switched && order_changed {
             self.show_toast("已切换为手动排序", ToastKind::Info, cx);
         }
     }
@@ -1492,12 +1695,7 @@ impl Workbench {
     /// 的前后邻居，而不是按名称跳到最后一行。
     fn move_machine_manual(&mut self, id: MachineId, delta: isize, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        let ordered = ordered_machines(
-            &self.machines,
-            &query,
-            self.preferences.sort,
-            &self.preferences.manual_order,
-        );
+        let ordered = sidebar_visible_projection(&self.machines, &query, &self.preferences);
         let visible: Vec<MachineId> = ordered.iter().map(|machine| machine.id()).collect();
         let Some(insert_at) = crate::model::move_insertion(&visible, id, delta) else {
             return;
@@ -1630,8 +1828,9 @@ fn removed_machine_menu(
     )
 }
 
-/// 活跃机器右键/更多菜单尾部的管理项。打开目录只读且始终可用；移除与永久
-/// 删除在界面层按停机/任务/会话给出禁用原因，后端仍会做完整复核。
+/// Management actions are grouped at the end of the menu. Unavailable
+/// destructive actions are omitted rather than filling the menu with disabled
+/// explanations; the backend still performs the authoritative safety check.
 fn append_management_items(
     menu: PopupMenu,
     weak: ::gpui::WeakEntity<Workbench>,
@@ -1640,39 +1839,34 @@ fn append_management_items(
 ) -> PopupMenu {
     let id = machine.id();
     let revision = machine.revision();
-    let blocker = crate::model::list_management_unavailable_reason(machine, console_active);
     let open_weak = weak.clone();
+    let menu = menu.item(
+        PopupMenuItem::new("打开所在目录").on_click(move |_, window, cx| {
+            let _ = open_weak.update(cx, |this, cx| {
+                this.open_machine_directory_id(id, window, cx)
+            });
+        }),
+    );
+    if crate::model::list_management_unavailable_reason(machine, console_active).is_some() {
+        return menu;
+    }
     let remove_weak = weak.clone();
     let delete_weak = weak;
-    let menu =
-        menu.separator().item(
-            PopupMenuItem::new("打开所在目录").on_click(move |_, window, cx| {
-                let _ = open_weak.update(cx, |this, cx| {
-                    this.open_machine_directory_id(id, window, cx)
-                });
-            }),
-        );
-    let mut remove_item = PopupMenuItem::new("从列表移除");
-    let mut delete_item = PopupMenuItem::new("删除虚拟机…");
-    match blocker {
-        None => {
-            remove_item = remove_item.on_click(move |_, _window, cx| {
+    menu.separator()
+        .item(
+            PopupMenuItem::new("从列表移除").on_click(move |_, _window, cx| {
                 let _ = remove_weak.update(cx, |this, cx| {
                     this.remove_machine_from_list(id, revision, cx)
                 });
-            });
-            delete_item = delete_item.on_click(move |_, window, cx| {
+            }),
+        )
+        .item(
+            PopupMenuItem::new("删除虚拟机…").on_click(move |_, window, cx| {
                 let _ = delete_weak.update(cx, |this, cx| {
                     this.prepare_machine_deletion_flow(id, window, cx)
                 });
-            });
-        }
-        Some(reason) => {
-            remove_item = PopupMenuItem::new(format!("从列表移除（{reason}）")).disabled(true);
-            delete_item = PopupMenuItem::new(format!("删除虚拟机…（{reason}）")).disabled(true);
-        }
-    }
-    menu.item(remove_item).item(delete_item)
+            }),
+        )
 }
 
 /// Sort menu for the sidebar. Changing the mode is a view preference, not a
@@ -1723,7 +1917,6 @@ pub(super) fn machine_menu(
         ubuntu,
     } = context;
     let id = machine.id();
-    let settled = state.is_settled();
     let chain = super::installation_chain_for(machine.spec().guest.family);
     let macos_installation = matches!(chain, Some(super::InstallChain::Macos));
     let ubuntu_installation = matches!(chain, Some(super::InstallChain::Ubuntu));
@@ -1736,230 +1929,165 @@ pub(super) fn machine_menu(
             .ok_or("虚拟机不在列表中")
             .and_then(|machine| workbench.desktop_entry(machine))
     });
-    let desktop_label = if ubuntu_installation {
-        "打开控制台"
-    } else {
-        "打开桌面"
-    };
-    let open_weak = weak.clone();
-    let menu = menu.item(match desktop {
-        Ok(_) => PopupMenuItem::new(desktop_label).on_click(move |_, window, cx| {
+    let desktop_available = desktop.is_ok();
+    let mut menu = menu;
+    // Open/Power: only applicable actions, always targeted by the captured id.
+    if desktop_available {
+        let open_weak = weak.clone();
+        let label = if ubuntu_installation {
+            "打开控制台"
+        } else {
+            "打开桌面"
+        };
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
             let _ = open_weak.update(cx, |this, cx| this.open_desktop_id(id, window, cx));
-        }),
-        Err(reason) => disabled_menu_item(desktop_label, reason),
-    });
+        }));
+    }
     if ubuntu_installation {
         return ubuntu_machine_menu(menu, weak, machine, favorite, sort, ubuntu);
     }
-    // 启动入口只做结构性判断：运行时已绑定、状态已结算。真正的证据（安装 Ready、
-    // 介质/运行时闸门、WHPX）由引擎在启动前重新探测；这里不能先替它下结论。
-    let can_start = macos_installation && settled && machine.runtime().is_some();
-    let install_entry = install_entry.filter(|_| macos_installation && settled);
-    // 意图态由正在执行的用例拥有；引擎仍在执行时后端会拒绝恢复。
-    let intent = state.is_intent();
+    let can_start = macos_installation && state.is_settled() && machine.runtime().is_some();
+    let install_entry = install_entry.filter(|_| macos_installation && state.is_settled());
     let running = state == LifecycleState::Running;
     let paused = state == LifecycleState::Paused;
-    // 控制能力必须来自引擎证据：重开后一个仍在运行、但没有控制句柄的会话不能被
-    // 菜单报成可暂停/可关机。能力报告在启动前与每次运行观测后刷新。
     let can_control = machine
         .capabilities()
         .is_available(taovm_domain::CapabilityId::MachinePause);
     let can_stop = machine
         .capabilities()
         .is_available(taovm_domain::CapabilityId::MachineStop);
-    let control_reason = machine
-        .capabilities()
-        .status(taovm_domain::CapabilityId::MachinePause)
-        .blocking_text()
-        .unwrap_or_else(|| "引擎未报告可控制".to_owned());
-    let stop_reason = machine
-        .capabilities()
-        .status(taovm_domain::CapabilityId::MachineStop)
-        .blocking_text()
-        .unwrap_or_else(|| "引擎未报告可关机".to_owned());
-
-    let start_weak = weak.clone();
-    let guide_weak = weak.clone();
-    let recover_weak = weak.clone();
-    let edit_weak = weak.clone();
-    let snapshot_weak = weak.clone();
-    let rename_weak = weak.clone();
-    let favorite_weak = weak.clone();
-    let up_weak = weak.clone();
-    let down_weak = weak.clone();
-    let pause_weak = weak.clone();
-    let resume_weak = weak.clone();
-    let restart_weak = weak.clone();
-    let stop_weak = weak.clone();
-    let observe_weak = weak.clone();
-    let abandon_weak = weak.clone();
-    let activity_weak = weak.clone();
-
-    let mut menu = menu
-        .item(if let Some(label) = install_entry {
-            PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                let _ = guide_weak.update(cx, |this, cx| this.guide_to_install(id, window, cx));
-            })
-        } else if can_start {
-            PopupMenuItem::new("启动").on_click(move |_, window, cx| {
-                let _ = start_weak.update(cx, |this, cx| this.start_machine_id(id, window, cx));
-            })
-        } else if settled {
-            disabled_menu_item(
-                "启动",
-                if macos_installation {
-                    "需先配置运行环境"
-                } else if ubuntu_installation {
-                    "在概览里选择只读试用或从系统盘启动"
-                } else {
-                    "当前系统安装执行尚未接入"
-                },
-            )
-        } else if state.needs_observation() {
-            disabled_menu_item("启动", "当前状态需要先确认")
-        } else {
-            disabled_menu_item("启动", "当前状态不能启动")
-        })
-        .item(if running && can_control {
-            PopupMenuItem::new("暂停").on_click(move |_, _window, cx| {
-                let _ = pause_weak.update(cx, |this, cx| {
-                    this.run_lifecycle_for(id, LifecycleAction::Pause, cx)
-                });
-            })
-        } else if paused && can_control {
-            PopupMenuItem::new("继续").on_click(move |_, _window, cx| {
-                let _ = resume_weak.update(cx, |this, cx| {
-                    this.run_lifecycle_for(id, LifecycleAction::Resume, cx)
-                });
-            })
-        } else if running || paused {
-            disabled_menu_item("暂停 / 继续", control_reason.clone())
-        } else {
-            disabled_menu_item("暂停 / 继续", "虚拟机未运行")
-        })
-        .item(if running && can_control {
-            PopupMenuItem::new("重启").on_click(move |_, _window, cx| {
-                let _ = restart_weak.update(cx, |this, cx| {
-                    this.run_lifecycle_for(id, LifecycleAction::Restart, cx)
-                });
-            })
-        } else if running {
-            disabled_menu_item("重启", control_reason.clone())
-        } else {
-            disabled_menu_item("重启", "只有运行中的虚拟机能重启")
-        })
-        .item(if (running || paused) && can_stop {
+    if let Some(label) = install_entry {
+        let action_weak = weak.clone();
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let _ = action_weak.update(cx, |this, cx| this.guide_to_install(id, window, cx));
+        }));
+    } else if can_start {
+        let action_weak = weak.clone();
+        menu = menu.item(PopupMenuItem::new("启动").on_click(move |_, window, cx| {
+            let _ = action_weak.update(cx, |this, cx| this.start_machine_id(id, window, cx));
+        }));
+    }
+    if running && can_control {
+        let action_weak = weak.clone();
+        menu = menu.item(PopupMenuItem::new("暂停").on_click(move |_, _window, cx| {
+            let _ = action_weak.update(cx, |this, cx| {
+                this.run_lifecycle_for(id, LifecycleAction::Pause, cx)
+            });
+        }));
+    } else if paused && can_control {
+        let action_weak = weak.clone();
+        menu = menu.item(PopupMenuItem::new("继续").on_click(move |_, _window, cx| {
+            let _ = action_weak.update(cx, |this, cx| {
+                this.run_lifecycle_for(id, LifecycleAction::Resume, cx)
+            });
+        }));
+    }
+    if running && can_control {
+        let action_weak = weak.clone();
+        menu = menu.item(PopupMenuItem::new("重启").on_click(move |_, _window, cx| {
+            let _ = action_weak.update(cx, |this, cx| {
+                this.run_lifecycle_for(id, LifecycleAction::Restart, cx)
+            });
+        }));
+    }
+    if (running || paused) && can_stop {
+        let action_weak = weak.clone();
+        menu = menu.item(
             PopupMenuItem::new("正常关机").on_click(move |_, _window, cx| {
-                let _ = stop_weak.update(cx, |this, cx| {
+                let _ = action_weak.update(cx, |this, cx| {
                     this.run_lifecycle_for(id, LifecycleAction::Stop, cx)
                 });
-            })
-        } else if running || paused {
-            disabled_menu_item("正常关机", stop_reason.clone())
-        } else {
-            disabled_menu_item("正常关机", "虚拟机未运行")
-        })
-        .item(
-            PopupMenuItem::new("刷新状态").on_click(move |_, window, cx| {
-                let _ = observe_weak.update(cx, |this, cx| this.observe_machine_id(id, window, cx));
             }),
-        )
-        .item(if intent {
-            PopupMenuItem::new("恢复状态…").on_click(move |_, window, cx| {
-                let _ = recover_weak.update(cx, |this, cx| this.recover_machine_id(id, window, cx));
-            })
-        } else {
-            disabled_menu_item("恢复状态…", "只在启动/暂停/关机等待确认时可用")
-        })
-        .item(
-            if state.needs_observation() || state == LifecycleState::Starting {
-                PopupMenuItem::new("放弃未确认运行…").on_click(move |_, window, cx| {
-                    let _ = abandon_weak
-                        .update(cx, |this, cx| this.abandon_unconfirmed_for(id, window, cx));
-                })
-            } else {
-                disabled_menu_item("放弃未确认运行…", "只在状态待确认时可用")
-            },
-        )
-        .separator()
-        .item(
-            PopupMenuItem::new("编辑配置").on_click(move |_, window, cx| {
-                let _ =
-                    edit_weak.update(cx, |this, cx| this.edit_machine_from_menu(id, window, cx));
-            }),
-        )
-        .item(
-            PopupMenuItem::new("创建快照…").on_click(move |_, window, cx| {
-                let _ =
-                    snapshot_weak.update(cx, |this, cx| this.open_snapshots_for(id, window, cx));
-            }),
-        )
-        .item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
-            let _ = rename_weak.update(cx, |this, cx| this.begin_rename_id(id, window, cx));
-        }))
-        .item(
-            PopupMenuItem::new(if favorite { "取消收藏" } else { "收藏" }).on_click(
-                move |_, _window, cx| {
-                    let _ = favorite_weak.update(cx, |this, cx| this.toggle_favorite(id, cx));
-                },
-            ),
-        )
-        .separator();
-
-    if sort == MachineSort::Manual {
-        menu = menu
-            .item(
-                PopupMenuItem::new(format!("上移（{}）", shortcuts::MOVE_MACHINE_UP_LABEL))
-                    .on_click(move |_, _window, cx| {
-                        let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(format!("下移（{}）", shortcuts::MOVE_MACHINE_DOWN_LABEL))
-                    .on_click(move |_, _window, cx| {
-                        let _ =
-                            down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
-                    }),
-            );
-    } else {
-        menu = menu
-            .item(
-                PopupMenuItem::new(format!(
-                    "上移（{}，将切换为手动）",
-                    shortcuts::MOVE_MACHINE_UP_LABEL
-                ))
-                .on_click(move |_, _window, cx| {
-                    let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
-                }),
-            )
-            .item(
-                PopupMenuItem::new(format!(
-                    "下移（{}，将切换为手动）",
-                    shortcuts::MOVE_MACHINE_DOWN_LABEL
-                ))
-                .on_click(move |_, _window, cx| {
-                    let _ = down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
-                }),
-            );
+        );
     }
-
-    let menu = append_management_items(menu, weak, machine, desktop.is_ok());
-    menu.separator()
+    let observe_weak = weak.clone();
+    menu = menu.item(
+        PopupMenuItem::new("刷新状态").on_click(move |_, window, cx| {
+            let _ = observe_weak.update(cx, |this, cx| this.observe_machine_id(id, window, cx));
+        }),
+    );
+    if state.is_intent() {
+        let action_weak = weak.clone();
+        menu = menu.item(
+            PopupMenuItem::new("恢复状态…").on_click(move |_, window, cx| {
+                let _ = action_weak.update(cx, |this, cx| this.recover_machine_id(id, window, cx));
+            }),
+        );
+    }
+    if state.needs_observation() || state == LifecycleState::Starting {
+        let action_weak = weak.clone();
+        menu = menu.item(
+            PopupMenuItem::new("放弃未确认运行…").on_click(move |_, window, cx| {
+                let _ =
+                    action_weak.update(cx, |this, cx| this.abandon_unconfirmed_for(id, window, cx));
+            }),
+        );
+    }
+    menu = menu.separator();
+    let edit_weak = weak.clone();
+    menu = menu.item(
+        PopupMenuItem::new("编辑配置").on_click(move |_, window, cx| {
+            let _ = edit_weak.update(cx, |this, cx| this.edit_machine_from_menu(id, window, cx));
+        }),
+    );
+    let snapshot_weak = weak.clone();
+    menu = menu.item(
+        PopupMenuItem::new("创建快照…").on_click(move |_, window, cx| {
+            let _ = snapshot_weak.update(cx, |this, cx| this.open_snapshots_for(id, window, cx));
+        }),
+    );
+    let rename_weak = weak.clone();
+    menu = menu.item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
+        let _ = rename_weak.update(cx, |this, cx| this.begin_rename_id(id, window, cx));
+    }));
+    let favorite_weak = weak.clone();
+    menu = menu.item(
+        PopupMenuItem::new(if favorite { "取消收藏" } else { "收藏" }).on_click(
+            move |_, _window, cx| {
+                let _ = favorite_weak.update(cx, |this, cx| this.toggle_favorite(id, cx));
+            },
+        ),
+    );
+    let up_weak = weak.clone();
+    let down_weak = weak.clone();
+    let suffix = if sort == MachineSort::Manual {
+        ""
+    } else {
+        "，将切换为手动"
+    };
+    menu = menu
+        .item(
+            PopupMenuItem::new(format!(
+                "上移（{}{suffix}）",
+                shortcuts::MOVE_MACHINE_UP_LABEL
+            ))
+            .on_click(move |_, _window, cx| {
+                let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
+            }),
+        )
+        .item(
+            PopupMenuItem::new(format!(
+                "下移（{}{suffix}）",
+                shortcuts::MOVE_MACHINE_DOWN_LABEL
+            ))
+            .on_click(move |_, _window, cx| {
+                let _ = down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
+            }),
+        );
+    let activity_weak = weak.clone();
+    menu = menu
+        .separator()
         .item(
             PopupMenuItem::new("查看活动与日志").on_click(move |_, window, cx| {
                 let _ = activity_weak.update(cx, |this, cx| {
                     this.open_activity_for_machine(id, window, cx)
                 });
             }),
-        )
-        .item(disabled_menu_item("复制 SSH 命令", "远程登录暂不可用"))
+        );
+    append_management_items(menu, weak, machine, desktop_available)
 }
 
-/// Ubuntu 机器的右键/更多菜单。
-///
-/// 与 macOS 菜单分开：这里没有恢复、安装 Ready、正常关机或重启等 P09 语义；
-/// 只提供只读试用、打开安装卡片、从系统盘启动和停止本次会话。安装永远
-/// 只打开卡片，不在这里直接创建磁盘。
+/// Ubuntu 机器的右键/更多菜单。只显示当前会话真正支持的动作。
 fn ubuntu_machine_menu(
     menu: PopupMenu,
     weak: ::gpui::WeakEntity<Workbench>,
@@ -1982,46 +2110,34 @@ fn ubuntu_machine_menu(
     let revision = machine.revision();
     let active = state.active;
     let session = state.session.unwrap_or(0);
-    let stop_weak = weak.clone();
-    let refresh_weak = weak.clone();
-    let edit_weak = weak.clone();
-    let snapshot_weak = weak.clone();
-    let rename_weak = weak.clone();
-    let favorite_weak = weak.clone();
-    let up_weak = weak.clone();
-    let down_weak = weak.clone();
-    let activity_weak = weak.clone();
-
     let mut menu = menu;
-    // 动作顺序由归一入口决定：已有系统盘时先“从系统盘启动”、不提供安装；
-    // 只在状态尚未读取时保留“去概览确认”的引导项。
     if let Some(entry) = state.entry {
         for action in super::ubuntu::ubuntu_actions(entry) {
             match action {
                 super::ubuntu::UbuntuAction::BootFromDisk if state.can_continue && !active => {
-                    let continue_weak = weak.clone();
+                    let action_weak = weak.clone();
                     menu = menu.item(PopupMenuItem::new("从系统盘启动").on_click(
                         move |_, window, cx| {
-                            let _ = continue_weak.update(cx, |this, cx| {
+                            let _ = action_weak.update(cx, |this, cx| {
                                 this.confirm_ubuntu_continue(id, revision, window, cx)
                             });
                         },
                     ));
                 }
                 super::ubuntu::UbuntuAction::Install if state.can_install && !active => {
-                    let install_weak = weak.clone();
+                    let action_weak = weak.clone();
                     menu = menu.item(PopupMenuItem::new("安装 Ubuntu…").on_click(
                         move |_, window, cx| {
-                            let _ = install_weak
+                            let _ = action_weak
                                 .update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
                         },
                     ));
                 }
                 super::ubuntu::UbuntuAction::Trial if state.can_trial && !active => {
-                    let trial_weak = weak.clone();
+                    let action_weak = weak.clone();
                     menu = menu.item(PopupMenuItem::new("只读试用（无磁盘、无网络）").on_click(
                         move |_, window, cx| {
-                            let _ = trial_weak.update(cx, |this, cx| {
+                            let _ = action_weak.update(cx, |this, cx| {
                                 this.select_and_start_ubuntu(id, UbuntuMode::Trial, window, cx)
                             });
                         },
@@ -2031,128 +2147,97 @@ fn ubuntu_machine_menu(
             }
         }
     } else {
-        let trial_weak = weak.clone();
-        let install_weak = weak.clone();
-        let continue_weak = weak.clone();
-        menu = menu
-            .item(
-                PopupMenuItem::new("只读试用…（在概览中确认）").on_click(move |_, window, cx| {
-                    let _ =
-                        trial_weak.update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
-                }),
-            )
-            .item(
-                PopupMenuItem::new("安装 Ubuntu…").on_click(move |_, window, cx| {
-                    let _ = install_weak
-                        .update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
-                }),
-            )
-            .item(
-                PopupMenuItem::new("从系统盘启动…（在概览中确认）").on_click(
-                    move |_, window, cx| {
-                        let _ = continue_weak
-                            .update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
-                    },
-                ),
-            );
+        let action_weak = weak.clone();
+        menu = menu.item(PopupMenuItem::new("在概览中查看 Ubuntu 操作").on_click(
+            move |_, window, cx| {
+                let _ =
+                    action_weak.update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
+            },
+        ));
     }
-
-    let mut menu = menu
-        .item(if active && session != 0 {
+    if active && session != 0 {
+        let action_weak = weak.clone();
+        menu = menu.item(
             PopupMenuItem::new("停止 Ubuntu 会话").on_click(move |_, window, cx| {
-                let _ = stop_weak.update(cx, |this, cx| {
+                let _ = action_weak.update(cx, |this, cx| {
                     this.select_and_stop_ubuntu(id, session, window, cx)
                 });
-            })
-        } else {
-            disabled_menu_item("停止 Ubuntu 会话", "本次会话未运行")
-        })
-        .item(
-            PopupMenuItem::new("刷新状态").on_click(move |_, window, cx| {
-                let _ = refresh_weak.update(cx, |this, cx| this.refresh_ubuntu_for(id, window, cx));
             }),
-        )
-        .separator()
-        .item(
-            PopupMenuItem::new("编辑配置").on_click(move |_, window, cx| {
-                let _ =
-                    edit_weak.update(cx, |this, cx| this.edit_machine_from_menu(id, window, cx));
-            }),
-        )
-        .item(
-            PopupMenuItem::new("快照…（Ubuntu 暂不支持）").on_click(move |_, window, cx| {
-                let _ =
-                    snapshot_weak.update(cx, |this, cx| this.open_snapshots_for(id, window, cx));
-            }),
-        )
-        .item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
-            let _ = rename_weak.update(cx, |this, cx| this.begin_rename_id(id, window, cx));
-        }))
-        .item(
-            PopupMenuItem::new(if favorite { "取消收藏" } else { "收藏" }).on_click(
-                move |_, _window, cx| {
-                    let _ = favorite_weak.update(cx, |this, cx| this.toggle_favorite(id, cx));
-                },
-            ),
-        )
-        .separator();
-
-    if sort == MachineSort::Manual {
-        menu = menu
-            .item(
-                PopupMenuItem::new(format!("上移（{}）", shortcuts::MOVE_MACHINE_UP_LABEL))
-                    .on_click(move |_, _window, cx| {
-                        let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(format!("下移（{}）", shortcuts::MOVE_MACHINE_DOWN_LABEL))
-                    .on_click(move |_, _window, cx| {
-                        let _ =
-                            down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
-                    }),
-            );
-    } else {
-        menu = menu
-            .item(
-                PopupMenuItem::new(format!(
-                    "上移（{}，将切换为手动）",
-                    shortcuts::MOVE_MACHINE_UP_LABEL
-                ))
-                .on_click(move |_, _window, cx| {
-                    let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
-                }),
-            )
-            .item(
-                PopupMenuItem::new(format!(
-                    "下移（{}，将切换为手动）",
-                    shortcuts::MOVE_MACHINE_DOWN_LABEL
-                ))
-                .on_click(move |_, _window, cx| {
-                    let _ = down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
-                }),
-            );
+        );
     }
-
-    let menu = append_management_items(menu, weak, machine, state.active);
-    menu.separator()
+    let refresh_weak = weak.clone();
+    menu = menu.item(
+        PopupMenuItem::new("刷新状态").on_click(move |_, window, cx| {
+            let _ = refresh_weak.update(cx, |this, cx| this.refresh_ubuntu_for(id, window, cx));
+        }),
+    );
+    menu = menu.separator();
+    let edit_weak = weak.clone();
+    menu = menu.item(
+        PopupMenuItem::new("编辑配置").on_click(move |_, window, cx| {
+            let _ = edit_weak.update(cx, |this, cx| this.edit_machine_from_menu(id, window, cx));
+        }),
+    );
+    let rename_weak = weak.clone();
+    menu = menu.item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
+        let _ = rename_weak.update(cx, |this, cx| this.begin_rename_id(id, window, cx));
+    }));
+    let favorite_weak = weak.clone();
+    menu = menu.item(
+        PopupMenuItem::new(if favorite { "取消收藏" } else { "收藏" }).on_click(
+            move |_, _window, cx| {
+                let _ = favorite_weak.update(cx, |this, cx| this.toggle_favorite(id, cx));
+            },
+        ),
+    );
+    let up_weak = weak.clone();
+    let down_weak = weak.clone();
+    let suffix = if sort == MachineSort::Manual {
+        ""
+    } else {
+        "，将切换为手动"
+    };
+    menu = menu
+        .item(
+            PopupMenuItem::new(format!(
+                "上移（{}{suffix}）",
+                shortcuts::MOVE_MACHINE_UP_LABEL
+            ))
+            .on_click(move |_, _window, cx| {
+                let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
+            }),
+        )
+        .item(
+            PopupMenuItem::new(format!(
+                "下移（{}{suffix}）",
+                shortcuts::MOVE_MACHINE_DOWN_LABEL
+            ))
+            .on_click(move |_, _window, cx| {
+                let _ = down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
+            }),
+        );
+    let activity_weak = weak.clone();
+    menu = menu
+        .separator()
         .item(
             PopupMenuItem::new("查看活动与日志").on_click(move |_, window, cx| {
                 let _ = activity_weak.update(cx, |this, cx| {
                     this.open_activity_for_machine(id, window, cx)
                 });
             }),
-        )
-        .item(disabled_menu_item("复制 SSH 命令", "远程登录暂不可用"))
+        );
+    append_management_items(menu, weak, machine, active)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        SidebarHeader, SidebarRevealQueue, SidebarRow, build_sidebar_rows,
-        favorite_button_element_id, machine_row_element_id, minimal_sidebar_scroll_delta,
-        preferred_sidebar_reveal_index, restored_sidebar_anchor,
-        unmeasured_sidebar_reveal_anchor_index,
+        SidebarDropTarget, SidebarEventTarget, SidebarHeader, SidebarRevealQueue, SidebarRow,
+        SidebarRowActivation, build_sidebar_rows, favorite_button_element_id,
+        machine_row_element_id, minimal_sidebar_scroll_delta, preferred_sidebar_reveal_index,
+        resolve_sidebar_drop, restored_sidebar_anchor, should_persist_sidebar_resize,
+        sidebar_activation_for_target, sidebar_projection, sidebar_row_activation,
+        sidebar_visible_projection, unmeasured_sidebar_reveal_anchor_index,
     };
     use crate::model::SidebarGroup;
     use ::gpui::{Bounds, ListAlignment, ListOffset, ListState, point, px, size};
@@ -2181,7 +2266,7 @@ mod tests {
         .unwrap()
     }
 
-    /// 虚拟行模型必须保持收藏重复行、分组折叠、搜索空态与已移除分组；
+    /// 虚拟行模型必须保持收藏置顶且每机一行、分组折叠、搜索空态与已移除分组；
     /// 选中变化不参与行模型，因此同步时不会重置滚动位置。
     #[test]
     fn virtual_rows_preserve_groups_collapse_search_and_removed() {
@@ -2221,29 +2306,38 @@ mod tests {
             rows[2],
             SidebarRow::Header {
                 header: SidebarHeader::Machines,
-                count: 2,
+                count: 1,
                 collapsed: false
             }
         ));
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 6);
         assert!(matches!(
-            rows[4],
+            rows[3],
             SidebarRow::Machine {
                 group: SidebarGroup::Machines,
-                index: 1,
-                favorite: true,
+                index: 0,
+                favorite: false,
+                id,
                 ..
-            }
+            } if id == linux.id()
         ));
         assert!(matches!(
-            rows[5],
+            rows[4],
             SidebarRow::Header {
                 header: SidebarHeader::Removed,
                 count: 1,
                 collapsed: false
             }
         ));
-        assert!(matches!(rows[6], SidebarRow::Removed { id } if id == removed.id()));
+        assert!(matches!(rows[5], SidebarRow::Removed { id } if id == removed.id()));
+        let machine_rows: Vec<MachineId> = rows
+            .iter()
+            .filter_map(|row| match row {
+                SidebarRow::Machine { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(machine_rows, vec![windows.id(), linux.id()]);
 
         let collapsed_preferences = WorkbenchPreferences {
             favorites: vec![windows.id()],
@@ -2334,19 +2428,27 @@ mod tests {
             ..Default::default()
         };
         let rows = build_sidebar_rows(&machines, &[], "", &preferences);
-        assert_eq!(rows.len(), 152);
+        assert_eq!(rows.len(), 102);
         assert_eq!(
             rows.iter()
                 .filter(|row| matches!(row, SidebarRow::Machine { favorite: true, .. }))
                 .count(),
-            100
+            50
         );
+        let ids: std::collections::HashSet<MachineId> = rows
+            .iter()
+            .filter_map(|row| match row {
+                SidebarRow::Machine { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), 100, "each VM must have exactly one row");
     }
 
-    /// 收藏复制行必须在 GPUI 元素 id 上带分组作用域：行与收藏按钮都不能
-    /// 与主列表副本共享交互/FocusHandle 状态，否则点击、拖拽分组和焦点会串用。
+    /// Row and star element ids remain group-scoped and stable even though
+    /// there is no longer a duplicate favorite copy.
     #[test]
-    fn favorite_duplicate_rows_have_distinct_element_ids() {
+    fn favorite_rows_have_stable_scoped_element_ids() {
         let machine = test_machine("Shared", GuestFamily::Linux, 10);
         let id = machine.id();
         assert_ne!(
@@ -2361,7 +2463,7 @@ mod tests {
         assert!(favorite_button_element_id(SidebarGroup::Machines, id).contains("machines"));
     }
 
-    /// 远端滚入优先主列表副本，并可直接用目标行下标设置锚点；不依赖未测量
+    /// 远端滚入使用唯一投影行，并可直接用目标行下标设置锚点；不依赖未测量
     /// 行的汇总高度（宽度变化/首次布局清空 size_hint 后仍有效）。
     #[test]
     fn remote_reveal_target_uses_stable_row_index() {
@@ -2378,7 +2480,7 @@ mod tests {
         assert!(matches!(
             rows[preferred],
             SidebarRow::Machine {
-                group: SidebarGroup::Machines,
+                group: SidebarGroup::Favorites,
                 ..
             }
         ));
@@ -2391,7 +2493,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(favorite_copy < preferred);
+        assert_eq!(favorite_copy, preferred, "there is only one target row");
         let state = ListState::new(rows.len(), ListAlignment::Top, px(96.));
         state.scroll_to(ListOffset {
             item_ix: preferred,
@@ -2480,6 +2582,7 @@ mod tests {
     fn row_model_changes_restore_or_fallback_scroll_anchor() {
         let first = test_machine("Alpha", GuestFamily::Linux, 10);
         let second = test_machine("Beta", GuestFamily::Windows, 20);
+        let third = test_machine("Gamma", GuestFamily::Linux, 30);
         let old_rows = vec![
             SidebarRow::Header {
                 header: SidebarHeader::Favorites,
@@ -2509,8 +2612,8 @@ mod tests {
                 group: SidebarGroup::Machines,
                 index: 1,
                 group_len: 2,
-                id: second.id(),
-                favorite: true,
+                id: third.id(),
+                favorite: false,
             },
         ];
         let new_rows = vec![
@@ -2549,5 +2652,135 @@ mod tests {
         .unwrap();
         assert_eq!(exact.item_ix, 3);
         assert_eq!(exact.offset_in_item, px(12.));
+    }
+
+    #[test]
+    fn projection_is_the_keyboard_and_visual_order() {
+        let first = test_machine("Alpha", GuestFamily::Linux, 10);
+        let second = test_machine("Beta", GuestFamily::Linux, 20);
+        let third = test_machine("Gamma", GuestFamily::Linux, 30);
+        let machines = vec![first.clone(), second.clone(), third.clone()];
+        let preferences = WorkbenchPreferences {
+            favorites: vec![second.id()],
+            ..Default::default()
+        };
+        let projected = sidebar_projection(&machines, "", &preferences);
+        let expected = vec![second.id(), first.id(), third.id()];
+        assert_eq!(
+            projected
+                .iter()
+                .map(|machine| machine.id())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let rows = build_sidebar_rows(&machines, &[], "", &preferences);
+        let rendered: Vec<MachineId> = rows
+            .iter()
+            .filter_map(|row| match row {
+                SidebarRow::Machine { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rendered, expected);
+        assert_eq!(
+            crate::model::move_selection(&projected, Some(second.id()), 1),
+            Some(first.id())
+        );
+    }
+
+    #[test]
+    fn collapsed_groups_are_not_keyboard_or_drag_targets() {
+        let first = test_machine("Alpha", GuestFamily::Linux, 10);
+        let second = test_machine("Beta", GuestFamily::Linux, 20);
+        let machines = vec![first.clone(), second.clone()];
+        let preferences = WorkbenchPreferences {
+            favorites: vec![second.id()],
+            favorites_collapsed: true,
+            machines_collapsed: false,
+            ..Default::default()
+        };
+        let visible = sidebar_visible_projection(&machines, "", &preferences);
+        assert_eq!(
+            visible
+                .iter()
+                .map(|machine| machine.id())
+                .collect::<Vec<_>>(),
+            vec![first.id()]
+        );
+        assert_eq!(
+            crate::model::move_selection(&visible, Some(second.id()), 1),
+            Some(first.id())
+        );
+    }
+
+    #[test]
+    fn drag_boundary_applies_favorite_even_when_order_is_unchanged() {
+        let first = MachineId::new_v4();
+        let second = MachineId::new_v4();
+        let visible = vec![first, second];
+        let resolution = resolve_sidebar_drop(
+            &[],
+            &visible,
+            first,
+            0,
+            SidebarDropTarget {
+                group: SidebarGroup::Favorites,
+                index: 0,
+            },
+            SidebarGroup::Machines,
+            false,
+        )
+        .expect("favorite-only drop must not be discarded");
+        assert!(resolution.order.is_none());
+        assert!(resolution.favorite);
+
+        let resolution = resolve_sidebar_drop(
+            &[],
+            &[first],
+            first,
+            0,
+            SidebarDropTarget {
+                group: SidebarGroup::Machines,
+                index: 0,
+            },
+            SidebarGroup::Favorites,
+            true,
+        )
+        .expect("unfavorite-only drop must not be discarded");
+        assert!(resolution.order.is_none());
+        assert!(!resolution.favorite);
+    }
+
+    #[test]
+    fn resizer_persistence_requires_a_real_width_change() {
+        let start = || super::super::SidebarDragStart {
+            start_x: 10.,
+            start_width: 236.,
+        };
+        assert!(!should_persist_sidebar_resize(None, 300.));
+        assert!(!should_persist_sidebar_resize(Some(start()), 236.));
+        assert!(should_persist_sidebar_resize(Some(start()), 237.));
+    }
+
+    #[test]
+    fn double_click_opens_instead_of_starting_rename() {
+        assert_eq!(sidebar_row_activation(false), SidebarRowActivation::Select);
+        assert_eq!(sidebar_row_activation(true), SidebarRowActivation::Open);
+    }
+
+    #[test]
+    fn star_event_route_never_activates_row_or_rename() {
+        assert_eq!(
+            sidebar_activation_for_target(SidebarEventTarget::NestedControl, false),
+            None
+        );
+        assert_eq!(
+            sidebar_activation_for_target(SidebarEventTarget::NestedControl, true),
+            None
+        );
+        assert_eq!(
+            sidebar_activation_for_target(SidebarEventTarget::Row, true),
+            Some(SidebarRowActivation::Open)
+        );
     }
 }

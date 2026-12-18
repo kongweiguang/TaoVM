@@ -31,18 +31,22 @@ use taovm_domain::{Machine, MachineId};
 use super::Workbench;
 use crate::components;
 use crate::error::UiError;
+use crate::model::{KeyedLoadState, LoadState};
 
 /// 共享页的取景器。只保存本页状态，不持有目录或文件句柄。
 #[derive(Default)]
 pub(super) struct SharesPanel {
     machine: Option<MachineId>,
     view: Option<SharedFolderView>,
-    refresh_key: Option<String>,
+    /// Settled keyed request state; a failed read never refetches per frame.
+    load: KeyedLoadState<String, SharedFolderView>,
     loading: bool,
     error: Option<UiError>,
     path: Option<Entity<InputState>>,
     label: Option<Entity<InputState>>,
     allow_write: bool,
+    /// Only the explicit add flow reveals the two-step form/confirmation.
+    adding: bool,
     preview: Option<SharedFolderApprovalView>,
     /// 确认成功后清空表单；清空需要 `&mut Window`，只能在渲染路径做。
     clear_inputs: bool,
@@ -61,11 +65,12 @@ impl SharesPanel {
         }
         self.machine = Some(id);
         self.view = None;
-        self.refresh_key = None;
+        self.load.reset();
         self.error = None;
         self.preview = None;
         self.loading = false;
         self.allow_write = false;
+        self.adding = false;
         self.clear_inputs = true;
         self.invalidate_picker();
         self.generation = self.generation.wrapping_add(1);
@@ -107,6 +112,15 @@ impl SharesPanel {
         self.machine == Some(machine) && self.accepts(generation)
     }
 
+    /// Store a successful mutation in both the display cache and keyed state.
+    /// Action errors deliberately do not turn a healthy read into a Failed load.
+    fn set_view(&mut self, view: SharedFolderView) {
+        self.view = Some(view.clone());
+        if let Some(key) = self.load.key.clone() {
+            self.load.finish_ok(key, view);
+        }
+    }
+
     /// 统一写回视图/错误结果；只有身份与代次仍匹配时才改变 loading/view/error。
     fn apply_view_result(
         &mut self,
@@ -119,7 +133,7 @@ impl SharesPanel {
         }
         self.loading = false;
         match result {
-            Ok(view) => self.view = Some(view),
+            Ok(view) => self.set_view(view),
             Err(error) => self.error = Some(error.into()),
         }
         true
@@ -220,15 +234,23 @@ impl Workbench {
             }
         }
         let key = SharesPanel::key_for(machine);
-        let stale = self.shares.refresh_key.as_deref() != Some(key.as_str());
-        if (self.shares.view.is_none() || stale) && !self.shares.loading {
-            self.request_shares(machine.id(), Some(key), cx);
+        // Failed is a settled state. Only a new machine fingerprint or an
+        // explicit retry may reopen the request, never the render loop itself.
+        if self.shares.load.should_fetch(&key) && !self.shares.loading {
+            self.request_shares(machine.id(), key, cx);
         }
     }
 
     /// 读取共享目录快照；台账与候选都来自应用层。
-    fn request_shares(&mut self, id: MachineId, key: Option<String>, cx: &mut Context<Self>) {
+    fn request_shares(&mut self, id: MachineId, key: String, cx: &mut Context<Self>) {
         let generation = self.shares.begin();
+        if self.shares.load.key.as_deref() == Some(key.as_str())
+            && matches!(&self.shares.load.state, LoadState::Ready(_))
+        {
+            self.shares.load.begin_refresh(key.clone());
+        } else {
+            self.shares.load.begin_fetch(key.clone());
+        }
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -239,14 +261,17 @@ impl Workbench {
                     return;
                 }
                 this.shares.loading = false;
-                // 即使读取失败也记下本次指纹，避免渲染路径每帧重复请求；
-                // 手动刷新传 None，保留旧指纹，成功/失败都不会触发下一帧重读。
-                if let Some(key) = key {
-                    this.shares.refresh_key = Some(key);
-                }
                 match result {
-                    Ok(view) => this.shares.view = Some(view),
-                    Err(error) => this.shares.error = Some(error.into()),
+                    Ok(view) => {
+                        this.shares.view = Some(view.clone());
+                        this.shares.load.finish_ok(key, view);
+                        this.shares.error = None;
+                    }
+                    Err(error) => {
+                        let error = UiError::from(error);
+                        this.shares.load.finish_err(key, error.clone());
+                        this.shares.error = Some(error);
+                    }
                 }
                 cx.notify();
             });
@@ -254,8 +279,28 @@ impl Workbench {
         .detach();
     }
 
+    /// Explicit refresh/retry path; unlike ensure_shares_status this may
+    /// reopen a settled Failed value for the same key.
+    fn refresh_shares(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.shares.machine else {
+            return;
+        };
+        if self.shares.loading {
+            return;
+        }
+        let key = self
+            .selected_machine()
+            .map(|machine| SharesPanel::key_for(&machine))
+            .or_else(|| self.shares.load.key.clone());
+        if let Some(key) = key {
+            self.request_shares(id, key, cx);
+            cx.notify();
+        }
+    }
+
     /// 检查目录并登记待确认请求；此时尚未授权。
     fn prepare_share(&mut self, cx: &mut Context<Self>) {
+        self.shares.adding = true;
         let Some(id) = self.shares.machine else {
             return;
         };
@@ -375,9 +420,12 @@ impl Workbench {
                 this.shares.loading = false;
                 match result {
                     Ok(view) => {
-                        this.shares.view = Some(view);
+                        this.shares.set_view(view);
                         this.shares.preview = None;
-                        this.shares.refresh_key = None;
+                        this.shares.adding = false;
+                        // The authoritative list may include changed candidates;
+                        // revalidate once rather than waiting for another edit.
+                        this.shares.load.mark_stale();
                         this.shares.clear_inputs = true;
                     }
                     Err(error) => this.shares.error = Some(error.into()),
@@ -390,6 +438,7 @@ impl Workbench {
 
     /// 取消待确认请求；服务端的一次性请求随之失效。
     fn decline_share(&mut self, cx: &mut Context<Self>) {
+        self.shares.adding = false;
         self.shares.invalidate_picker();
         let Some(id) = self.shares.machine else {
             self.shares.preview = None;
@@ -466,15 +515,15 @@ impl Workbench {
         let view = self.shares.view.clone();
         let error = self.shares.error.clone();
         let loading = self.shares.loading;
-        let active = view
-            .as_ref()
-            .map(|view| {
-                view.folders
-                    .iter()
-                    .filter(|entry| matches!(entry.state, SharedFolderEntryState::Active))
-                    .count()
-            })
-            .unwrap_or(0);
+        let failed = matches!(&self.shares.load.state, LoadState::Failed(_));
+        let adding = self.shares.adding;
+        let confirming = self.shares.preview.is_some();
+        let active = view.as_ref().map_or(0, |view| {
+            view.folders
+                .iter()
+                .filter(|entry| matches!(entry.state, SharedFolderEntryState::Active))
+                .count()
+        });
         let mut page = v_flex().w_full().gap_3();
         page = page.child(
             h_flex()
@@ -483,111 +532,125 @@ impl Workbench {
                 .justify_between()
                 .gap_3()
                 .child(
-                    v_flex()
+                    h_flex()
                         .min_w_0()
-                        .gap_1()
+                        .items_center()
+                        .gap_2()
+                        .child(components::status_dot(if active > 0 {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground
+                        }))
                         .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().text_size(px(16.)).font_semibold().child("共享目录"))
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(9999.))
-                                        .bg(if active > 0 {
-                                            cx.theme().success.alpha(0.12)
-                                        } else {
-                                            cx.theme().muted
-                                        })
-                                        .text_color(if active > 0 {
-                                            cx.theme().success
-                                        } else {
-                                            cx.theme().muted_foreground
-                                        })
-                                        .text_size(px(11.))
-                                        .child(format!("已授权 {active} 个")),
-                                ),
+                            div()
+                                .text_size(px(components::TEXT_CONTROL))
+                                .font_medium()
+                                .child(format!("已授权 {active} 个")),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("通过 TaoVM Tools 访问；不会挂载到 macOS。默认只读。"),
+                                .child("默认只读"),
                         ),
                 )
                 .child(
-                    Button::new("shares-refresh")
-                        .secondary()
-                        .small()
-                        .label(if loading { "正在读取…" } else { "刷新" })
-                        .disabled(loading)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(id) = this.shares.machine {
-                                this.request_shares(id, None, cx);
-                            }
-                        })),
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("shares-refresh")
+                                .ghost()
+                                .small()
+                                .label(if loading {
+                                    "正在读取…"
+                                } else if failed {
+                                    "重试"
+                                } else {
+                                    "刷新"
+                                })
+                                .disabled(loading)
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh_shares(cx))),
+                        )
+                        .when(!adding && !confirming, |this| {
+                            this.child(
+                                Button::new("shares-add")
+                                    .secondary()
+                                    .small()
+                                    .label("+ 添加文件夹")
+                                    .disabled(loading)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shares.adding = true;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(adding && !confirming, |this| {
+                            this.child(
+                                Button::new("shares-cancel-add")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shares.adding = false;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 ),
         );
-
-        if let Some(view) = view.as_ref() {
+        if let Some(error) = error {
             page = page.child(components::notice_panel(
                 cx,
-                "下一步",
-                share_next_step(view),
+                "共享目录操作未完成",
+                format!(
+                    "{}{}",
+                    error.message,
+                    error
+                        .hint
+                        .map(|hint| format!("；{hint}"))
+                        .unwrap_or_default()
+                ),
             ));
         }
         if let Some(view) = view.as_ref()
             && let Some(diagnostic) = view.diagnostic.as_ref()
         {
-            page = page.child(components::notice_panel(
-                cx,
-                "共享目录台账状态未保存或不可用",
-                format!(
-                    "{}（{}）{}",
-                    diagnostic.message,
-                    diagnostic.code,
-                    diagnostic
-                        .hint
-                        .as_ref()
-                        .map(|hint| format!("；{hint}"))
-                        .unwrap_or_default()
-                ),
-            ));
-        }
-        if let Some(error) = error {
-            page = page.child(components::notice_panel(
-                cx,
-                "上一次操作未完成",
-                format!(
-                    "{}（{}）{}",
-                    error.message,
-                    error.code,
-                    error
-                        .hint
-                        .as_ref()
-                        .map(|hint| format!("；{hint}"))
-                        .unwrap_or_default()
-                ),
-            ));
+            page = page.child(
+                div()
+                    .text_size(px(components::TEXT_CAPTION))
+                    .text_color(cx.theme().warning)
+                    .child(format!(
+                        "{}{}",
+                        diagnostic.message,
+                        diagnostic
+                            .hint
+                            .as_ref()
+                            .map(|hint| format!("；{hint}"))
+                            .unwrap_or_default()
+                    )),
+            );
         }
 
         if let Some(preview) = self.shares.preview.clone() {
             page = page.child(self.render_share_confirmation(&preview, cx));
-        } else {
+        } else if adding {
             page = page.child(self.render_share_add(cx, loading));
         }
-
         if let Some(view) = view.as_ref() {
             if !view.folders.is_empty() {
                 page = page.child(self.render_share_list(view, cx, loading));
+            } else if !adding && !confirming {
+                page = page.child(
+                    div()
+                        .text_size(px(components::TEXT_CONTROL))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(share_next_step(view)),
+                );
             }
-            if !view.candidates.is_empty() {
+            if adding && !view.candidates.is_empty() {
                 page = page.child(self.render_share_candidates(view, cx, loading));
             }
         }
-
         page.into_any_element()
     }
 
@@ -615,7 +678,7 @@ impl Workbench {
                                         .gap_1()
                                         .child(
                                             div()
-                                                .text_size(px(11.5))
+                                                .text_size(px(components::TEXT_CONTROL))
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child("宿主目录"),
                                         )
@@ -643,7 +706,7 @@ impl Workbench {
                                         .gap_1()
                                         .child(
                                             div()
-                                                .text_size(px(11.5))
+                                                .text_size(px(components::TEXT_CONTROL))
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child("来宾端名称"),
                                         )
@@ -674,7 +737,7 @@ impl Workbench {
                                 .gap_3()
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CONTROL))
                                         .text_color(cx.theme().muted_foreground)
                                         .child("检查目录不等于授权；确认后才会生效。"),
                                 )
@@ -718,7 +781,7 @@ impl Workbench {
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().muted_foreground)
                         .child("权限"),
                 )
@@ -772,7 +835,7 @@ impl Workbench {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CONTROL))
                                         .text_color(cx.theme().muted_foreground)
                                         .child("宿主目录"),
                                 )
@@ -782,8 +845,8 @@ impl Workbench {
                                         .p_2()
                                         .rounded(px(7.))
                                         .bg(cx.theme().muted)
-                                        .font_family("Cascadia Mono")
-                                        .text_size(px(11.5))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(components::TEXT_CONTROL))
                                         .child(wrapped_path_for_display(&preview.host_path)),
                                 ),
                         )
@@ -811,7 +874,7 @@ impl Workbench {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CONTROL))
                                         .text_color(cx.theme().muted_foreground)
                                         .child("选择权限"),
                                 )
@@ -849,7 +912,7 @@ impl Workbench {
                                 .gap_3()
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CONTROL))
                                         .text_color(cx.theme().muted_foreground)
                                         .child("目录被替换后会要求重新确认；确认前不会授权。"),
                                 )
@@ -941,7 +1004,7 @@ impl Workbench {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(components::TEXT_CONTROL))
                                         .font_semibold()
                                         .child(entry.label.clone()),
                                 )
@@ -960,14 +1023,14 @@ impl Workbench {
                                         } else {
                                             cx.theme().muted_foreground
                                         })
-                                        .text_size(px(10.5))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .child(if active { "可用" } else { "需重新确认" }),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .font_family("Cascadia Mono")
+                                .text_size(px(components::TEXT_CAPTION))
+                                .font_family(cx.theme().mono_font_family.clone())
                                 .text_color(cx.theme().muted_foreground)
                                 .child(entry.host_path.clone()),
                         ),
@@ -978,7 +1041,7 @@ impl Workbench {
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CONTROL))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(entry.access.label()),
                         )
@@ -1013,7 +1076,7 @@ impl Workbench {
         if let SharedFolderEntryState::NeedsReapproval { reason, next_step } = &entry.state {
             row = row.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().warning)
                     .child(format!("{reason}：{next_step}")),
             );
@@ -1038,7 +1101,7 @@ impl Workbench {
                     .px_4()
                     .pt_1()
                     .pb_2()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().muted_foreground)
                     .child("配置里的目录还没有确认；填入后仍需检查并确认。"),
             );
@@ -1065,8 +1128,8 @@ impl Workbench {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .font_family("Cascadia Mono")
+                                    .text_size(px(components::TEXT_CAPTION))
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().muted_foreground)
                                     .child(candidate.host_path.clone()),
                             ),
@@ -1206,5 +1269,24 @@ mod tests {
         let wrapped = wrapped_path_for_display(path);
         assert_eq!(wrapped.replace('\u{200B}', ""), path);
         assert!(wrapped.contains("\\\u{200B}"));
+    }
+
+    #[test]
+    fn failed_shares_load_is_settled_until_explicit_retry() {
+        let mut panel = SharesPanel::default();
+        let key = "Stopped|1|0|true".to_owned();
+        panel.load.begin_fetch(key.clone());
+        assert!(!panel.load.should_fetch(&key));
+        panel.load.finish_err(
+            key.clone(),
+            UiError::new("TAOVM_APP_STORAGE", "读取失败", Option::<String>::None),
+        );
+        assert!(matches!(&panel.load.state, LoadState::Failed(_)));
+        assert!(
+            !panel.load.should_fetch(&key),
+            "failed initial load must not loop on render"
+        );
+        panel.load.mark_stale();
+        assert!(panel.load.should_fetch(&key));
     }
 }

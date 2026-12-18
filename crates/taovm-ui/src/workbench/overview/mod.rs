@@ -100,8 +100,7 @@ impl Workbench {
             WorkspacePage::Images => self
                 .render_page_header(
                     "镜像库",
-                    "本地 IPSW/ISO 默认引用原文件：按内容识别版本与架构、计算 SHA-256、去重与重新定位；\
-                     Windows 11 ISO 只读解析 WIM/ESD 与 EFI 启动证据；需要时另选复制到托管目录，原文件不移动、不删除。",
+                    "Apple IPSW 与 Windows ISO：本地校验、去重，默认引用原文件。",
                     cx,
                 )
                 .into_any_element(),
@@ -217,8 +216,9 @@ impl Workbench {
             )
     }
 
-    /// Keep lifecycle actions available alongside the desktop when both apply.
-    /// The admitted desktop owns the primary slot when both actions are visible.
+    /// Clean machine header: one state-appropriate primary action and one
+    /// compact overflow menu. Configuration lives in the tab bar below, so it
+    /// is intentionally not duplicated here.
     fn render_machine_header(
         &self,
         machine: &Machine,
@@ -227,41 +227,31 @@ impl Workbench {
     ) -> impl IntoElement {
         let weak = cx.entity().downgrade();
         let context_machine = machine.clone();
-        let favorite = self.preferences.is_favorite(machine.id());
+        let id = machine.id();
+        let favorite = self.preferences.is_favorite(id);
         let sort = self.preferences.sort;
         let state = machine.state();
-        let paused = state == taovm_domain::LifecycleState::Paused;
-        let macos_installation = super::macos_installation_only(machine.spec().guest.family);
-        // P20d：Linux 机器的入口从 Ubuntu 状态派生，不再落到“启动不可用/查看原因”。
-        let ubuntu_entry = (machine.spec().guest.family == taovm_domain::GuestFamily::Linux)
-            .then(|| self.ubuntu_entry(machine.id()));
-        let ubuntu_menu = self.ubuntu_menu_state(machine.id());
-        let ubuntu_badge = match ubuntu_entry {
-            Some(super::ubuntu::UbuntuEntry::Active {
-                paused: session_paused,
-                ..
-            }) => Some(ubuntu_status_badge(cx, session_paused)),
-            _ => None,
-        };
+        let family = machine.spec().guest.family;
+        let macos_installation = super::macos_installation_only(family);
+        let ubuntu_entry =
+            (family == taovm_domain::GuestFamily::Linux).then(|| self.ubuntu_entry(id));
+        let ubuntu_menu = self.ubuntu_menu_state(id);
         let install_running = self
             .installation
-            .view(machine.id())
+            .view(id)
             .is_some_and(|view| view.install_running());
         let desktop = self.desktop_entry(machine);
-        let install_task_label = if self
-            .installation
-            .view(machine.id())
-            .is_some_and(|view| view.shows_restored_system())
-        {
-            "启动任务运行中"
-        } else {
-            "安装任务运行中"
-        };
-        // 结构性判断：状态已结算且有运行时锁。真实证据（安装 Ready、介质/运行时
-        // 闸门、WHPX）由引擎在启动前重新探测，界面不替它下结论。
+        let desktop_available = desktop.is_ok();
+        let desktop_error = desktop.as_ref().err().copied();
         let can_start = macos_installation && state.is_settled() && machine.runtime().is_some();
+        let install_entry = if macos_installation && state.is_settled() {
+            self.install_entry(id)
+        } else {
+            None
+        };
         let needs_observation = state.needs_observation();
-        // 控制能力来自引擎证据：重开后只能观察的会话不能显示可用的“继续”。
+        let intent = state.is_intent();
+        let paused = state == taovm_domain::LifecycleState::Paused;
         let can_control = machine
             .capabilities()
             .is_available(taovm_domain::CapabilityId::MachinePause);
@@ -270,57 +260,122 @@ impl Workbench {
             .status(taovm_domain::CapabilityId::MachinePause)
             .blocking_text()
             .unwrap_or_else(|| "引擎未报告可控制".to_owned());
-        let capability_blocker = machine
-            .capabilities()
-            .status(taovm_domain::CapabilityId::MachineStart)
-            .blocking_text();
-        let blocked_detail: String = if macos_installation {
-            capability_blocker.unwrap_or_else(|| match self.installation.runtime_status.as_ref() {
-                Some(status) if status.ready => {
-                    "运行环境已绑定；启动前还会重新核对安装与介质证据。".to_owned()
+
+        let status_label = match ubuntu_entry {
+            Some(super::ubuntu::UbuntuEntry::Active { paused, .. }) => {
+                if paused {
+                    "Ubuntu 已暂停"
+                } else {
+                    "Ubuntu 运行中"
                 }
-                Some(_) => "运行环境需要处理；打开概览查看阻断项。".to_owned(),
-                None if machine.runtime().is_some() => "运行环境已绑定；正在读取状态。".to_owned(),
-                None => "尚未绑定运行环境；打开概览绑定后再继续。".to_owned(),
-            })
-        } else if machine.spec().guest.family == taovm_domain::GuestFamily::Linux {
-            self.ubuntu_reason()
-        } else if machine.spec().guest.family == taovm_domain::GuestFamily::Windows {
-            self.windows_reason()
-        } else {
-            format!(
-                "当前版本对 {} 只支持镜像识别、校验与建机绑定；请到概览的安装卡片处理",
-                machine.spec().guest.family.label()
-            )
+            }
+            _ if install_running => "安装任务运行中",
+            _ => state.label(),
         };
-        let header_machine_id = machine.id();
-        let install_entry = if macos_installation && state.is_settled() {
-            self.install_entry(header_machine_id)
-        } else {
-            None
+        let status_color = match ubuntu_entry {
+            Some(super::ubuntu::UbuntuEntry::Active { paused, .. }) => {
+                if paused {
+                    cx.theme().warning
+                } else {
+                    cx.theme().success
+                }
+            }
+            _ if install_running => cx.theme().primary,
+            _ => components::status_color(cx, state),
         };
-        let intent = state.is_intent();
-        let running = state == taovm_domain::LifecycleState::Running;
-        let desktop_visible = ubuntu_entry.is_none() && (desktop.is_ok() || running || paused);
-        let other_action_visible = !desktop_visible
-            || needs_observation
-            || intent
-            || (paused && (can_control || desktop.is_err()));
-        let desktop_is_primary = desktop_visible && desktop.is_ok();
         let description = if machine.spec().description.is_empty() {
-            format!(
-                "{} {} · 创建于 {}",
-                machine.spec().guest.family.label(),
-                machine.spec().guest.arch.label(),
-                model::relative_time(machine.created_at(), now())
-            )
+            format!("{} · {}", family.label(), machine.spec().guest.arch.label())
         } else {
             machine.spec().description.clone()
         };
 
+        // Select exactly one primary action. In particular, a running VM does
+        // not get a second desktop button beside a second lifecycle button.
+        let primary = if let Some(entry) = ubuntu_entry {
+            self.render_ubuntu_header_action(machine, entry, desktop, cx)
+        } else if needs_observation {
+            Button::new("machine-observe")
+                .primary()
+                .small()
+                .icon(IconName::RefreshCw)
+                .label("刷新状态")
+                .on_click(cx.listener(move |this, _, _window, cx| this.observe_machine_for(id, cx)))
+        } else if intent {
+            Button::new("machine-recover")
+                .primary()
+                .small()
+                .icon(IconName::RefreshCw)
+                .label("恢复状态")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_recover_confirmation_for(id, window, cx)
+                }))
+        } else if paused && can_control {
+            Button::new("machine-resume")
+                .primary()
+                .small()
+                .icon(IconName::Play)
+                .label("继续")
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.run_lifecycle_for(id, super::LifecycleAction::Resume, cx)
+                }))
+        } else if let Some(label) = install_entry {
+            Button::new("machine-install")
+                .primary()
+                .small()
+                .icon(IconName::Play)
+                .label(label)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.guide_to_install(id, window, cx)),
+                )
+        } else if can_start {
+            Button::new("machine-start")
+                .primary()
+                .small()
+                .icon(IconName::Play)
+                .label("启动")
+                .on_click(cx.listener(move |this, _, _window, cx| this.start_machine_for(id, cx)))
+        } else if desktop_available {
+            Button::new("machine-desktop")
+                .primary()
+                .small()
+                .icon(IconName::Maximize)
+                .label(if family == taovm_domain::GuestFamily::Linux {
+                    "打开控制台"
+                } else {
+                    "打开桌面"
+                })
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.open_desktop_id(id, window, cx)),
+                )
+        } else {
+            let reason = if paused {
+                control_reason.clone()
+            } else if family == taovm_domain::GuestFamily::Linux {
+                self.ubuntu_reason()
+            } else if family == taovm_domain::GuestFamily::Windows {
+                self.windows_reason()
+            } else if let Some(reason) = desktop_error {
+                reason.to_owned()
+            } else {
+                machine
+                    .capabilities()
+                    .status(taovm_domain::CapabilityId::MachineStart)
+                    .blocking_text()
+                    .unwrap_or_else(|| "请在概览中完成运行环境与安装检查".to_owned())
+            };
+            Button::new("machine-reason")
+                .secondary()
+                .small()
+                .icon(IconName::Info)
+                .label("查看原因")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_limitation("暂不能继续", &reason, window, cx)
+                }))
+        };
+
         h_flex()
             .w_full()
-            .items_start()
+            .items_center()
             .justify_between()
             .gap_4()
             .px(if metrics.narrow { px(16.) } else { px(24.) })
@@ -334,45 +389,39 @@ impl Workbench {
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .items_start()
+                    .items_center()
                     .gap_3()
-                    .child(components::guest_tile(
-                        machine.spec().guest.family,
-                        px(40.),
-                        cx,
-                    ))
+                    .child(components::guest_tile(family, px(40.), cx))
                     .child(
                         v_flex()
                             .min_w_0()
                             .gap_1()
                             .child(
-                                h_flex()
+                                div()
                                     .min_w_0()
+                                    .truncate()
+                                    .text_size(px(components::TEXT_TITLE))
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(machine.name().as_str().to_owned()),
+                            )
+                            .child(
+                                h_flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1p5()
+                                    .child(components::status_dot(status_color))
                                     .child(
                                         div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xl()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child(machine.name().as_str().to_owned()),
-                                    )
-                                    .child(match ubuntu_badge {
-                                        Some(badge) => badge,
-                                        None if install_running => div()
-                                            .text_size(px(11.5))
-                                            .text_color(cx.theme().primary)
-                                            .child(install_task_label),
-                                        None => components::status_badge(cx, state),
-                                    }),
+                                            .text_size(px(components::TEXT_CAPTION))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(status_label),
+                                    ),
                             )
                             .child(
                                 div()
                                     .max_w(px(620.))
-                                    .text_size(px(12.))
-                                    .line_height(px(18.))
+                                    .truncate()
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(description),
                             ),
@@ -383,115 +432,7 @@ impl Workbench {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .when(desktop_visible, |this| {
-                        this.child(
-                            Button::new("machine-desktop")
-                                .secondary()
-                                .when(desktop_is_primary, |button| button.primary())
-                                .small()
-                                .icon(IconName::Maximize)
-                                .label("打开桌面")
-                                .disabled(desktop.is_err())
-                                .when_some(desktop.err(), |this, reason| this.tooltip(reason))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_desktop_id(header_machine_id, window, cx)
-                                })),
-                        )
-                    })
-                    .when(other_action_visible, |this| {
-                        let action = if let Some(entry) = ubuntu_entry {
-                            self.render_ubuntu_header_action(machine, entry, desktop, cx)
-                        } else if needs_observation {
-                            Button::new("machine-observe")
-                                .secondary()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label("刷新状态")
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.observe_machine_for(header_machine_id, cx)
-                                }))
-                        } else if intent {
-                            Button::new("machine-recover")
-                                .secondary()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label("恢复状态")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_recover_confirmation_for(
-                                        header_machine_id,
-                                        window,
-                                        cx,
-                                    )
-                                }))
-                        } else if paused && can_control {
-                            Button::new("machine-resume")
-                                .secondary()
-                                .small()
-                                .icon(IconName::Play)
-                                .label("继续")
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.run_lifecycle_for(
-                                        header_machine_id,
-                                        super::LifecycleAction::Resume,
-                                        cx,
-                                    )
-                                }))
-                        } else if paused {
-                            // 暂停中但没有控制句柄：继续必失败，不把按钮扮成可用。
-                            Button::new("machine-reason")
-                                .secondary()
-                                .small()
-                                .icon(IconName::Info)
-                                .label("查看原因")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_limitation("暂不能继续", &control_reason, window, cx)
-                                }))
-                        } else if let Some(label) = install_entry {
-                            Button::new("machine-install")
-                                .secondary()
-                                .small()
-                                .icon(IconName::Play)
-                                .label(label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.guide_to_install(header_machine_id, window, cx)
-                                }))
-                        } else if can_start {
-                            Button::new("machine-start")
-                                .secondary()
-                                .small()
-                                .icon(IconName::Play)
-                                .label("启动")
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.start_machine_for(header_machine_id, cx)
-                                }))
-                        } else {
-                            Button::new("machine-reason")
-                                .secondary()
-                                .small()
-                                .icon(IconName::Info)
-                                .label("查看原因")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_limitation("暂不能启动", &blocked_detail, window, cx)
-                                }))
-                        };
-                        this.child(action.when(!desktop_is_primary, |button| button.primary()))
-                    })
-                    .when(self.tab != DetailTab::Config, |this| {
-                        this.child(
-                            Button::new("machine-edit")
-                                .secondary()
-                                .outline()
-                                .small()
-                                .icon(IconName::Settings2)
-                                .when(metrics.tight, |this| {
-                                    this.tooltip("编辑配置").accessibility_label("编辑配置")
-                                })
-                                .when(!metrics.tight, |this| this.label("编辑配置"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.on_edit_config(header_machine_id, window, cx)
-                                })),
-                        )
-                    })
+                    .child(primary)
                     .child(
                         components::icon_button(
                             "machine-more",
@@ -541,16 +482,24 @@ impl Workbench {
                 .small()
                 .label("读取中…")
                 .disabled(true),
-            UbuntuPrimaryAction::OpenConsole => Button::new("machine-ubuntu-console")
-                .secondary()
-                .small()
-                .icon(IconName::Maximize)
-                .label("打开控制台")
-                .disabled(desktop.is_err())
-                .when_some(desktop.err(), |this, reason| this.tooltip(reason))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.open_desktop_id(id, window, cx)),
-                ),
+            UbuntuPrimaryAction::OpenConsole => {
+                let button =
+                    Button::new("machine-ubuntu-console")
+                        .secondary()
+                        .small()
+                        .icon(IconName::Maximize)
+                        .label("打开控制台")
+                        .disabled(desktop.is_err())
+                        .when_some(desktop.err(), |this, reason| this.tooltip(reason))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_desktop_id(id, window, cx)
+                        }));
+                if desktop.is_ok() {
+                    button.primary()
+                } else {
+                    button
+                }
+            }
             UbuntuPrimaryAction::BootFromDisk => Button::new("machine-ubuntu-continue")
                 .primary()
                 .small()
@@ -561,7 +510,7 @@ impl Workbench {
                     this.confirm_ubuntu_continue(id, revision, window, cx)
                 })),
             UbuntuPrimaryAction::OpenCard => Button::new("machine-ubuntu-card")
-                .secondary()
+                .primary()
                 .small()
                 .icon(IconName::Play)
                 .label("安装 Ubuntu")
@@ -569,7 +518,7 @@ impl Workbench {
                     this.guide_to_ubuntu_card(id, window, cx)
                 })),
             UbuntuPrimaryAction::Trial => Button::new("machine-ubuntu-trial")
-                .secondary()
+                .primary()
                 .small()
                 .icon(IconName::Play)
                 .label("只读试用")
@@ -687,7 +636,6 @@ impl Workbench {
         v_flex()
             .w_full()
             .gap_4()
-            .child(components::section_heading(cx, "Tools / 剪贴板"))
             .child(self.render_interop(cx))
             .child(components::hairline(cx))
             .child(components::section_heading(cx, "共享文件夹"))
@@ -698,8 +646,8 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// Inline error banner with a safe retry. The wire code and hint are shown;
-    /// "操作失败" alone would not tell the user what to do next.
+    /// Inline error banner with a safe retry. Primary copy stays human-readable;
+    /// internal wire codes remain in the diagnostic model rather than the banner.
     fn render_error_banner(&self, error: &ShownError, cx: &mut Context<Self>) -> impl IntoElement {
         let retry = error.retry;
         h_flex()
@@ -723,7 +671,7 @@ impl Workbench {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CONTROL))
                             .font_semibold()
                             .text_color(cx.theme().danger)
                             .child(error.error.message.clone()),
@@ -731,18 +679,11 @@ impl Workbench {
                     .when_some(error.error.hint.clone(), |this, hint| {
                         this.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(hint),
                         )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_family("Cascadia Mono")
-                            .text_color(cx.theme().muted_foreground)
-                            .child(error.error.code.clone()),
-                    ),
+                    }),
             )
             .when_some(retry, |this, retry| {
                 this.child(
@@ -798,7 +739,7 @@ impl Workbench {
             .label("新建虚拟机")
             .on_click(cx.listener(|this, _, window, cx| this.open_wizard(window, cx)));
         let import = Button::new("empty-import-portable")
-            .secondary()
+            .ghost()
             .label("导入便携包…")
             .disabled(self.snapshots.busy())
             .on_click(
@@ -814,23 +755,23 @@ impl Workbench {
             .child(components::themed_brand_mark(px(64.), cx))
             .child(
                 div()
-                    .text_size(px(18.))
+                    .text_size(px(components::TEXT_TITLE))
                     .font_semibold()
                     .text_color(cx.theme().foreground)
                     .child("还没有虚拟机"),
             )
             .child(
                 div()
-                    .text_size(px(12.))
-                    .line_height(px(18.))
+                    .text_size(px(components::TEXT_CONTROL))
+                    .line_height(px(20.))
                     .text_color(cx.theme().muted_foreground)
-                    .child("创建后可在概览绑定运行环境并完成全新安装；安装就绪后即可启动。"),
+                    .child("创建一台虚拟机，或导入已有的便携包。"),
             )
             .child(h_flex().gap_2().child(action).child(import));
         if let Some(error) = self.snapshots.action_error.clone() {
             empty = empty.child(components::notice_panel(
                 cx,
-                format!("{}（{}）", error.message, error.code),
+                error.message.clone(),
                 error
                     .hint
                     .clone()
@@ -900,282 +841,217 @@ impl Workbench {
                 })
                 .and_then(|record| record.boot_label())
         });
+        let image_summary = match &spec.image {
+            Some(binding) => {
+                let mut label = binding.display_name.clone();
+                if let Some(boot) = live_image_boot.as_deref() {
+                    label.push_str(&format!(" · {boot}"));
+                }
+                label
+            }
+            None => "未选择".to_owned(),
+        };
+        let image_detail = spec.image.as_ref().map_or_else(
+            || "尚未绑定安装镜像".to_owned(),
+            |binding| {
+                format!(
+                    "{}
+{}
+SHA-256：{}
+大小：{} 字节",
+                    binding.path,
+                    binding.product_version,
+                    binding.content_sha256,
+                    binding.size_bytes
+                )
+            },
+        );
+        // Six scannable facts replace the former inspector wall. Full path and
+        // hash evidence remains available on demand instead of dominating the page.
         let info = components::card(cx)
             .when(!metrics.stacked_detail(), |this| {
                 this.w(px(310.)).flex_shrink_0()
             })
-            .child(components::card_header(cx, "虚拟机信息"))
+            .child(components::card_header(cx, "关键规格"))
             .child(
                 v_flex()
                     .px_4()
-                    .pb_3()
-                    .child(components::inspector_row(
+                    .pb_2()
+                    .child(components::info_row(
                         cx,
-                        "状态",
-                        // Ubuntu 会话不写领域生命周期；这里叠加展示真实动作状态，
-                        // 避免信息栏与安装卡互相矛盾。
-                        match self.ubuntu_session_indicator(machine_id) {
-                            Some(indicator) if indicator.paused => "已暂停 · 安装会话".to_owned(),
-                            Some(_) => "运行中 · 安装会话".to_owned(),
-                            None => machine.state().label().to_owned(),
-                        },
-                        false,
-                    ))
-                    .child(components::inspector_row(
-                        cx,
-                        "系统",
+                        "系统与架构",
                         format!("{} {}", spec.guest.family.label(), spec.guest.arch.label()),
                         false,
                     ))
-                    .child(components::inspector_row(
-                        cx,
-                        "安装镜像",
-                        match &spec.image {
-                            Some(binding) => format!(
-                                "{} · {} ({})",
-                                binding.display_name,
-                                binding.product_version,
-                                binding.product_build
-                            ),
-                            None => "未选择；仅保存配置".to_owned(),
-                        },
-                        spec.image.is_some(),
-                    ))
-                    .child(components::inspector_row(
-                        cx,
-                        "镜像校验",
-                        match &spec.image {
-                            Some(binding) if binding.family == taovm_domain::GuestFamily::Macos => {
-                                match binding.trust {
-                                    taovm_domain::ImageTrust::Unverified => "已记录摘要".to_owned(),
-                                    taovm_domain::ImageTrust::VerifiedDigest => {
-                                        "已比对提供的摘要".to_owned()
-                                    }
-                                    taovm_domain::ImageTrust::ReferenceVerified => {
-                                        "内置 Apple 参考记录一致".to_owned()
-                                    }
-                                }
-                            }
-                            Some(binding)
-                                if binding.family == taovm_domain::GuestFamily::Windows =>
-                            {
-                                taovm_application::windows_digest_state_from_binding(Some(binding))
-                                    .label()
-                                    .to_owned()
-                            }
-                            Some(binding) => match binding.trust {
-                                taovm_domain::ImageTrust::Unverified => {
-                                    "已有本地 SHA-256（未与官方校验值比对）".to_owned()
-                                }
-                                taovm_domain::ImageTrust::VerifiedDigest => {
-                                    "导入/校验时摘要一致（非官方来源）".to_owned()
-                                }
-                                taovm_domain::ImageTrust::ReferenceVerified => {
-                                    "不适用于 ISO；需在镜像库重新校验".to_owned()
-                                }
-                            },
-                            None if spec.guest.family == taovm_domain::GuestFamily::Windows => {
-                                taovm_application::WindowsImageDigestState::NotSelected
-                                    .label()
-                                    .to_owned()
-                            }
-                            None => "—".to_owned(),
-                        },
-                        false,
-                    ))
-                    .when_some(live_image_boot, |this, boot| {
-                        this.child(components::inspector_row(
-                            cx,
-                            "启动方式",
-                            format!("{boot}（镜像库实时证据）"),
-                            false,
-                        ))
-                    })
-                    .child(components::inspector_row(
+                    .child(components::info_row(
                         cx,
                         "处理器",
                         format!("{} 核", spec.cpu_count),
                         false,
                     ))
-                    .child(components::inspector_row(
+                    .child(components::info_row(
                         cx,
                         "内存",
                         model::memory_gib_label(spec.memory_mib),
                         false,
                     ))
-                    .child(components::inspector_row(
+                    .child(components::info_row(
                         cx,
                         "磁盘",
                         format!("{} GB", spec.disk_gib),
                         false,
                     ))
-                    .child(components::inspector_row(
+                    .child(components::info_row(
                         cx,
                         "网络",
                         model::network_label(&spec.network),
                         false,
                     ))
-                    .child(components::inspector_row(
-                        cx,
-                        "显示",
-                        model::display_label(spec.display),
-                        false,
-                    ))
-                    .child(components::inspector_row(
-                        cx,
-                        "剪贴板",
-                        spec.clipboard.label(),
-                        false,
-                    ))
-                    .child(components::inspector_row(
-                        cx,
-                        "TaoVM Tools",
-                        if spec.guest_tools {
-                            "启用（待来宾安装）"
-                        } else {
-                            "未启用"
-                        },
-                        false,
-                    ))
-                    .child(components::inspector_row(
-                        cx,
-                        "创建时间",
-                        model::relative_time(machine.created_at(), now()),
-                        false,
-                    ))
+                    .child(components::info_row(cx, "镜像", image_summary, false)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .px_4()
+                    .pb_3()
                     .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .gap_2()
-                            .py_2()
-                            .child(
-                                Button::new("overview-change-image")
-                                    .secondary()
-                                    .small()
-                                    .label(if self.image_rebind_open {
-                                        "收起更换"
-                                    } else {
-                                        "更换镜像…"
-                                    })
-                                    .disabled(self.busy.is_some() || active || draft_dirty)
-                                    .when(active, |this| {
-                                        this.tooltip("运行中不能更换安装镜像；先正常关机")
-                                    })
-                                    .when(draft_dirty && !active, |this| {
-                                        this.tooltip("先保存或放弃配置更改，再更换安装镜像")
-                                    })
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        if this.image_rebind_open {
-                                            this.close_image_rebind(cx);
-                                        } else {
-                                            this.open_image_rebind(cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("overview-clear-image")
-                                    .ghost()
-                                    .small()
-                                    .label("移除绑定…")
-                                    .disabled(
-                                        spec.image.is_none()
-                                            || self.busy.is_some()
-                                            || active
-                                            || draft_dirty,
-                                    )
-                                    .when(spec.image.is_none(), |this| {
-                                        this.tooltip("当前没有绑定安装镜像")
-                                    })
-                                    .when(draft_dirty && spec.image.is_some(), |this| {
-                                        this.tooltip("先保存或放弃配置更改，再移除安装镜像绑定")
-                                    })
-                                    .when(spec.image.is_some() && active, |this| {
-                                        this.tooltip("运行中不能移除绑定；先正常关机")
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.confirm_clear_machine_image(
-                                            machine_id, revision, window, cx,
-                                        )
-                                    })),
-                            ),
+                        Button::new("overview-edit-config")
+                            .ghost()
+                            .small()
+                            .label("编辑配置")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.on_edit_config(machine_id, window, cx)
+                            })),
                     )
-                    .when(active, |this| {
-                        this.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child("运行中只能查看；关机后可显式更换或移除绑定。"),
-                        )
-                    })
                     .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(
-                                "镜像校验为导入时记录；外部替换不会自动复核，可在镜像库重新校验。",
-                            ),
-                    ),
+                        components::icon_button(
+                            "overview-change-image",
+                            IconName::GalleryVerticalEnd,
+                            "更换镜像",
+                            "更换安装镜像…",
+                        )
+                        .disabled(self.busy.is_some() || active || draft_dirty)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            if this.image_rebind_open {
+                                this.close_image_rebind(cx);
+                            } else {
+                                this.open_image_rebind(cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        components::icon_button(
+                            "overview-clear-image",
+                            IconName::Delete,
+                            "移除镜像绑定",
+                            "移除镜像绑定…",
+                        )
+                        .disabled(
+                            spec.image.is_none() || self.busy.is_some() || active || draft_dirty,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.confirm_clear_machine_image(machine_id, revision, window, cx)
+                            },
+                        )),
+                    )
+                    .child(components::icon_button(
+                        "overview-image-details",
+                        IconName::Info,
+                        "镜像详情",
+                        image_detail,
+                    )),
             );
 
         let preview = if machine.spec().guest.family == taovm_domain::GuestFamily::Linux {
             self.render_ubuntu_preview(machine, cx)
         } else {
+            // A real session gets a compact action strip, never a fabricated
+            // empty screenshot or placeholder box.
             components::card(cx)
-                .child(components::card_header(cx, "桌面"))
-                .child(components::desktop_preview_state(
-                    cx,
-                    "暂无画面",
-                    desktop_hint,
-                ))
                 .child(
                     h_flex()
+                        .w_full()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .px_4()
-                        .py_2()
-                        .gap_2()
+                        .py_3()
                         .child(
                             h_flex()
-                                .items_center()
-                                .gap_1()
                                 .min_w_0()
+                                .items_center()
+                                .gap_2()
                                 .child(components::status_dot(components::status_color(
                                     cx,
                                     machine.state(),
                                 )))
                                 .child(
-                                    div()
+                                    v_flex()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_size(px(11.5))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(if desktop.is_ok() {
-                                            "可打开观察窗口"
-                                        } else {
-                                            machine.state().label()
-                                        }),
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(components::TEXT_CONTROL))
+                                                .font_medium()
+                                                .child("桌面"),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(components::TEXT_CAPTION))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(if desktop.is_ok() {
+                                                    "会话已就绪"
+                                                } else {
+                                                    machine.state().label()
+                                                }),
+                                        ),
                                 ),
                         )
-                        .child(
-                            Button::new("overview-desktop")
-                                .secondary()
-                                .small()
-                                .label("打开桌面")
-                                .disabled(desktop.is_err())
-                                .tooltip(desktop_hint)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_desktop_id(machine_id, window, cx)
-                                })),
-                        ),
+                        .when(desktop.is_ok(), |this| {
+                            this.child(
+                                Button::new("overview-desktop")
+                                    .ghost()
+                                    .small()
+                                    .label("打开桌面")
+                                    .tooltip(desktop_hint)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_desktop_id(machine_id, window, cx)
+                                    })),
+                            )
+                        }),
                 )
                 .into_any_element()
         };
 
-        let resources = self.render_metrics_card(machine, cx, metrics);
-
-        let apps = self.render_apps_card(machine, cx);
+        let session_active = active || self.ubuntu_session_indicator(machine_id).is_some();
+        let resources = if session_active {
+            self.render_metrics_card(machine, cx, metrics)
+        } else {
+            div().into_any_element()
+        };
+        // Apps are useful only after the guest helper is actually connected;
+        // do not dump helper_missing diagnostics onto the overview canvas.
+        // A read-only snapshot lookup avoids auto-reconnecting just because the
+        // overview happened to render.
+        if session_active && spec.guest_tools {
+            self.ensure_interop_readonly(machine, cx);
+        }
+        let tools_connected = self.interop_snapshot().is_some_and(|snapshot| {
+            snapshot
+                .channel
+                .session
+                .as_ref()
+                .is_some_and(|session| session.is_open())
+        });
+        let apps = if session_active && spec.guest_tools && tools_connected {
+            self.render_apps_card(machine, cx)
+        } else {
+            div().into_any_element()
+        };
 
         let rebind_panel = if self.image_rebind_open {
             Some(self.render_image_rebind_panel(machine, cx))
@@ -1354,7 +1230,7 @@ impl Workbench {
                 .child(
                     div()
                         .min_w_0()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(status),
@@ -1465,7 +1341,7 @@ impl Workbench {
                 .pb_3()
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().muted_foreground)
                         .child(model::metrics_compact_line(sample, now)),
                 )
@@ -1545,7 +1421,6 @@ impl Workbench {
                             .into_any_element()
                     };
                     let sampled_at = sample.map(|value| value.sampled_at).unwrap_or(now);
-                    let pid = sample.map(|value| value.pid).unwrap_or(0);
                     v_flex()
                         .w_full()
                         .px_4()
@@ -1554,10 +1429,11 @@ impl Workbench {
                         .child(columns)
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!(
-                                    "采样 {} · pid {pid} · 仅显示引擎进程计数，不读取来宾内部",
+                                    "运行时长 {} · 采样 {}",
+                                    uptime_label(machine, now),
                                     model::metrics_age_label(sampled_at, now),
                                 )),
                         )
@@ -1576,7 +1452,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().muted_foreground)
                             .child("数值已清除；刷新状态后会按新会话重新采样，不会沿用旧读数。"),
                     )
@@ -1598,7 +1474,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().muted_foreground)
                             .child(if machine.state().is_active() {
                                 "前台每秒、后台每 5 秒采样；首个采样点不显示 CPU 百分比。"
@@ -1614,6 +1490,25 @@ impl Workbench {
             .child(header)
             .child(body)
             .into_any_element()
+    }
+}
+
+/// Format the current domain session's uptime without inventing a guest-side
+/// metric. Ubuntu sessions without a domain timestamp honestly show a dash.
+fn uptime_label(machine: &Machine, now: Timestamp) -> String {
+    let Some(session) = machine.session() else {
+        return "—".to_owned();
+    };
+    let elapsed = now
+        .millis()
+        .saturating_sub(session.started_at().millis())
+        .max(0);
+    let hours = elapsed / 3_600_000;
+    let minutes = (elapsed / 60_000) % 60;
+    if hours > 0 {
+        format!("{hours} 小时 {minutes} 分钟")
+    } else {
+        format!("{minutes} 分钟")
     }
 }
 
@@ -1658,7 +1553,7 @@ fn metrics_badge(
         .child(components::status_dot(color))
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CONTROL))
                 .text_color(cx.theme().muted_foreground)
                 .child(text),
         )
@@ -1690,7 +1585,7 @@ fn metric_column(
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().muted_foreground)
                         .child(label),
                 ),
@@ -1705,7 +1600,7 @@ fn metric_column(
         .child(chart)
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CONTROL))
                 .text_color(cx.theme().muted_foreground)
                 .child(hint),
         )
@@ -1818,33 +1713,6 @@ fn disk_meter(cx: &App, read: Option<u64>, written: Option<u64>) -> AnyElement {
         .items_center()
         .child(track)
         .into_any_element()
-}
-
-/// Ubuntu 会话期间的页头状态徽标：领域状态仍是“已关机”，但运行事实必须显示。
-fn ubuntu_status_badge(cx: &App, paused: bool) -> Div {
-    let color = if paused {
-        cx.theme().warning
-    } else {
-        cx.theme().success
-    };
-    h_flex()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_0p5()
-        .rounded(px(999.))
-        .bg(color.alpha(0.14))
-        .child(div().size(px(6.)).rounded(px(3.)).bg(color))
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(color)
-                .child(if paused {
-                    "Ubuntu 已暂停"
-                } else {
-                    "Ubuntu 运行中"
-                }),
-        )
 }
 
 /// Wall-clock millis for relative labels. The UI's clock is only used for

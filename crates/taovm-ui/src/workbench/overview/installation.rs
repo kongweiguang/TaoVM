@@ -293,14 +293,14 @@ fn info_row(
         .py_1()
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CONTROL))
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
         .child(
             div()
                 .max_w(px(430.))
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CONTROL))
                 .line_height(px(17.))
                 .text_color(cx.theme().foreground)
                 .child(value.into()),
@@ -308,7 +308,8 @@ fn info_row(
         .into_any_element()
 }
 
-/// Inline error with the stable code, not a generic "failed".
+/// Inline error with human-readable recovery guidance; internal wire codes
+/// stay in the diagnostic model instead of the primary banner.
 fn inline_error(cx: &Context<Workbench>, error: &UiError) -> AnyElement {
     v_flex()
         .w_full()
@@ -320,7 +321,7 @@ fn inline_error(cx: &Context<Workbench>, error: &UiError) -> AnyElement {
         .border_color(cx.theme().danger.alpha(0.35))
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CONTROL))
                 .font_semibold()
                 .text_color(cx.theme().danger)
                 .child(error.message.clone()),
@@ -328,17 +329,11 @@ fn inline_error(cx: &Context<Workbench>, error: &UiError) -> AnyElement {
         .when_some(error.hint.clone(), |this, hint| {
             this.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().muted_foreground)
                     .child(hint),
             )
         })
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(cx.theme().muted_foreground)
-                .child(error.code.clone()),
-        )
         .into_any_element()
 }
 
@@ -499,7 +494,7 @@ impl Workbench {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(components::TEXT_CONTROL))
                                             .text_color(cx.theme().warning)
                                             .child("尚未接入"),
                                     ),
@@ -534,14 +529,14 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(image_line),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
@@ -550,7 +545,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
@@ -626,7 +621,7 @@ impl Workbench {
         if panel.runtime_loading && panel.runtime_status.is_none() {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().muted_foreground)
                     .child("正在核对运行环境…"),
             );
@@ -649,7 +644,7 @@ impl Workbench {
             if !panel.runtime_loading {
                 body = body.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().muted_foreground)
                         .child("尚未读取运行环境。"),
                 );
@@ -727,7 +722,7 @@ impl Workbench {
             if status.ready {
                 body = body.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().success)
                         .child("版本与固件已锁定。"),
                 );
@@ -735,7 +730,7 @@ impl Workbench {
                 for blocker in status.blockers.iter().take(2) {
                     body = body.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().danger)
                             .child(blocker.clone()),
                     );
@@ -743,7 +738,7 @@ impl Workbench {
                 if status.blockers.len() > 2 {
                     body = body.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
                                 "另有 {} 项问题，展开详情查看。",
@@ -777,7 +772,7 @@ impl Workbench {
             if panel.registered_loading {
                 body = body.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().muted_foreground)
                         .child("正在读取已登记运行环境…"),
                 );
@@ -791,7 +786,7 @@ impl Workbench {
                 body = body
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().muted_foreground)
                             .child("选择已登记版本："),
                     )
@@ -854,7 +849,7 @@ impl Workbench {
     fn runtime_not_ready(cx: &Context<Self>) -> AnyElement {
         div()
             .w_full()
-            .text_size(px(11.5))
+            .text_size(px(components::TEXT_CONTROL))
             .line_height(px(17.))
             .text_color(cx.theme().warning)
             .child("运行环境尚未就绪；先在上方处理绑定与校验，再回到本卡片继续。")
@@ -891,7 +886,7 @@ impl Workbench {
             visible = true;
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().muted_foreground)
                     .child("正在读取恢复状态与进程对账…"),
             );
@@ -973,7 +968,7 @@ impl Workbench {
                             .gap_2()
                             .when(!post_install || panel.show_details, |this| this.child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(status.mode_label()),
                             ))
@@ -1016,14 +1011,14 @@ impl Workbench {
             .when(!status.changes.is_empty(), |this| {
                 this.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .font_semibold()
                         .text_color(tone)
                         .child("与准备时不一致："),
                 )
                 .children(status.changes.iter().map(|change| {
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().foreground)
                         .child(format!("· {change}"))
                 }))
@@ -1031,7 +1026,7 @@ impl Workbench {
             .when(blocked, |this| {
                 this.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(16.))
                         .text_color(cx.theme().danger)
                         .child(
@@ -1057,21 +1052,21 @@ impl Workbench {
                         .bg(cx.theme().danger.alpha(0.06))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CONTROL))
                                 .font_semibold()
                                 .text_color(cx.theme().danger)
                                 .child("启动许可无法证明；不会自动重新开盘"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .line_height(px(16.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(pending.reason.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .line_height(px(16.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
@@ -1101,7 +1096,7 @@ impl Workbench {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(if pending.can_abandon {
                                             "此入口不会按 PID 终止任何进程。"
@@ -1153,7 +1148,7 @@ impl Workbench {
                         .child(
                             v_flex().min_w_0().flex_1().gap_0p5().child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .line_height(px(17.))
                                     .text_color(cx.theme().foreground)
                                     .child(detail),
@@ -1193,7 +1188,7 @@ impl Workbench {
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(
                             if panel
@@ -1301,14 +1296,14 @@ impl Workbench {
             .bg(cx.theme().warning.alpha(0.06))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .font_semibold()
                     .text_color(cx.theme().warning)
                     .child("本次安装需要你逐项确认（仅对这台机器、本次运行有效）"),
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(16.))
                     .text_color(cx.theme().muted_foreground)
                     .child(
@@ -1324,7 +1319,7 @@ impl Workbench {
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(16.))
                         .text_color(if ready {
                             cx.theme().muted_foreground
@@ -1389,14 +1384,14 @@ impl Workbench {
             .bg(cx.theme().danger.alpha(0.06))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .font_semibold()
                     .text_color(cx.theme().danger)
                     .child("恢复未完成；本次重试需要重新逐项确认"),
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(16.))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
@@ -1414,7 +1409,7 @@ impl Workbench {
         {
             body = body.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child("先处理上方错误并重新读取状态；确认按钮只绑定当前尝试号。"),
             );
@@ -1446,7 +1441,7 @@ impl Workbench {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(16.))
                             .text_color(if ready {
                                 cx.theme().muted_foreground
@@ -1496,7 +1491,7 @@ impl Workbench {
             .gap_3()
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().muted_foreground)
                     .child("使用已恢复的系统盘继续当前阶段。"),
             )
@@ -1523,7 +1518,7 @@ impl Workbench {
         if result.cancelled {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().warning)
                     .child("已请求停止；执行层已写回状态。已准备 recovery 与介质不会被删除。"),
             );
@@ -1531,7 +1526,7 @@ impl Workbench {
         if let Some(fault) = result.fault.as_ref() {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .line_height(px(16.))
                     .text_color(cx.theme().danger)
                     .child(format!("安装/恢复失败：{fault}")),
@@ -1540,7 +1535,7 @@ impl Workbench {
         if result.retry_required {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().warning)
                     .child("状态机要求显式重试；查看上方重试确认。"),
             );
@@ -1570,7 +1565,7 @@ impl Workbench {
                 .join("；");
             body = body.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(16.))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("阶段证据：{summary}")),
@@ -1622,7 +1617,7 @@ impl Workbench {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("状态：{diskless_label}")),
                             ),
@@ -1671,7 +1666,7 @@ impl Workbench {
         if diskless_state == TaskStatus::Running && diskless_value.is_some() {
             section = section.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().muted_foreground)
                     .child("正在重新检查…"),
             );
@@ -1686,7 +1681,7 @@ impl Workbench {
             };
             section = section.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(if result.ok {
                         cx.theme().success
                     } else {
@@ -1697,7 +1692,7 @@ impl Workbench {
         } else if diskless_state == TaskStatus::Cancelled {
             section = section.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().muted_foreground)
                     .child("已取消，可重新检查。"),
             );
@@ -1766,7 +1761,7 @@ impl Workbench {
                     .child(
                         div()
                             .w_full()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
@@ -1820,14 +1815,14 @@ impl Workbench {
         if let Some(mode) = panel.current_mode() {
             restore = restore.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("已选择 {}。", mode.label())),
             );
         } else {
             restore = restore.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().warning)
                     .child("请先选择恢复模式；TaoVM 不会默认替你选择。"),
             );
@@ -1923,7 +1918,7 @@ impl Workbench {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().muted_foreground)
                             .child(
                                 if panel
@@ -1994,7 +1989,7 @@ impl Workbench {
                 restore = restore.child(
                     div()
                         .w_full()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .line_height(px(17.))
                         .text_color(cx.theme().warning)
                         .child(format!("启动未满足：{}", unmet.join(" · "))),
@@ -2014,7 +2009,7 @@ impl Workbench {
                 restore = restore.child(
                     div()
                         .w_full()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().success)
                         .child("恢复目录已准备；系统尚未安装。"),
                 );
@@ -2023,7 +2018,7 @@ impl Workbench {
                 restore = restore.child(
                     div()
                         .w_full()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .line_height(px(17.))
                         .text_color(cx.theme().warning)
                         .child(
@@ -2050,7 +2045,7 @@ impl Workbench {
             .child(div().text_size(px(12.)).font_semibold().child("技术详情"))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child("哈希、检查项与后端说明；默认折叠。"),
             );
@@ -2065,7 +2060,7 @@ impl Workbench {
         for note in &status.notes {
             body = body.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child(note.clone()),
             );
@@ -2073,7 +2068,7 @@ impl Workbench {
         for blocker in &status.blockers {
             body = body.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().danger)
                     .child(blocker.clone()),
             );
@@ -2081,7 +2076,7 @@ impl Workbench {
         if status.bound {
             body = body.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child("已有绑定不会被自动替换；更换绑定需显式操作。"),
             );
@@ -2092,7 +2087,12 @@ impl Workbench {
             .as_ref()
         {
             body = body
-                .child(div().text_size(px(11.5)).font_semibold().child("无盘检查"))
+                .child(
+                    div()
+                        .text_size(px(components::TEXT_CONTROL))
+                        .font_semibold()
+                        .child("无盘检查"),
+                )
                 .child(info_row(cx, "结果", result.outcome.clone()))
                 .child(info_row(
                     cx,
@@ -2134,7 +2134,7 @@ impl Workbench {
             for note in &result.notes {
                 body = body.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(note.clone()),
                 );
@@ -2146,7 +2146,12 @@ impl Workbench {
             .as_ref()
         {
             body = body
-                .child(div().text_size(px(11.5)).font_semibold().child("恢复预检"))
+                .child(
+                    div()
+                        .text_size(px(components::TEXT_CONTROL))
+                        .font_semibold()
+                        .child("恢复预检"),
+                )
                 .child(info_row(
                     cx,
                     "只读准备",
@@ -2255,14 +2260,14 @@ impl Workbench {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .font_semibold()
                                         .text_color(check_color(cx, check.status))
                                         .child(check.status.label()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(check.id.clone()),
                                 )
@@ -2270,7 +2275,7 @@ impl Workbench {
                                     div()
                                         .min_w_0()
                                         .flex_1()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CONTROL))
                                         .line_height(px(16.))
                                         .text_color(cx.theme().foreground)
                                         .child(check.summary.clone()),
@@ -2280,7 +2285,7 @@ impl Workbench {
                             this.child(
                                 div()
                                     .w_full()
-                                    .text_size(px(11.))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .line_height(px(16.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(hint),
@@ -2291,7 +2296,7 @@ impl Workbench {
             for note in &result.notes {
                 body = body.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(note.clone()),
                 );
@@ -2299,7 +2304,7 @@ impl Workbench {
             for blocking in &result.blocking {
                 body = body.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().warning)
                         .child(blocking.clone()),
                 );
@@ -2309,7 +2314,12 @@ impl Workbench {
             && status.recovery_exists
         {
             body = body
-                .child(div().text_size(px(11.5)).font_semibold().child("恢复证据"))
+                .child(
+                    div()
+                        .text_size(px(components::TEXT_CONTROL))
+                        .font_semibold()
+                        .child("恢复证据"),
+                )
                 .child(info_row(
                     cx,
                     "进程对账",
@@ -2341,7 +2351,7 @@ impl Workbench {
             for note in &status.notes {
                 body = body.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(note.clone()),
                 );
@@ -2355,7 +2365,7 @@ impl Workbench {
         {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .line_height(px(17.))
                     .text_color(cx.theme().warning)
                     .child(

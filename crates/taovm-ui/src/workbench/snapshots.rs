@@ -32,10 +32,15 @@ use taovm_application::{
     SnapshotProgress, SnapshotReadiness, SnapshotRestoreReport, SnapshotRestoreRequest,
     SnapshotRestoreStatus, SnapshotTaskStatus, SnapshotVerifyReport,
 };
-use taovm_domain::{MachineId, SnapshotId};
+use taovm_domain::{LifecycleState, Machine, MachineId, SnapshotId};
 
 use super::{ToastKind, Workbench};
 use crate::error::UiError;
+use crate::model::{KeyedLoadState, LoadState};
+
+/// Lifecycle and revision are part of the read key: a stopped/started machine
+/// must never reuse readiness evidence from its previous session.
+type SnapshotLoadKey = (MachineId, LifecycleState, u64);
 
 /// 阶段编码；只在这个视图内部使用，不参与持久化。
 const fn phase_code(phase: SnapshotPhase) -> u8 {
@@ -162,12 +167,11 @@ pub(super) struct SnapshotsPanel {
     pub(super) readiness: Option<SnapshotReadiness>,
     pub(super) library: Option<SnapshotLibrary>,
     pub(super) loading: bool,
-    /// 是否已经为这台机器发起过自动读取。
-    ///
-    /// 为什么需要：页面在渲染路径上触发读取，如果读取一直失败（例如机器记录损坏），
-    /// 只靠 `library.is_none()` 会导致每次重绘都重发一次请求。失败后只靠“刷新”
-    /// 或重新选中机器重试。
+    /// Legacy attempt flag retained for task/action compatibility; automatic
+    /// fetching is governed by the keyed state below.
     attempted: bool,
+    /// Readiness is invalidated by machine id, lifecycle and revision together.
+    load: KeyedLoadState<SnapshotLoadKey, SnapshotReadiness>,
     generation: u64,
     pub(super) error: Option<UiError>,
     /// 创建/校验只用一条任务线：同一页面不允许并行两个动作。
@@ -212,6 +216,7 @@ impl SnapshotsPanel {
         self.readiness = None;
         self.library = None;
         self.attempted = false;
+        self.load.reset();
         self.loading = false;
         self.error = None;
         self.verify_error = None;
@@ -231,6 +236,42 @@ impl SnapshotsPanel {
         self.attempted = true;
         self.error = None;
         self.generation
+    }
+
+    /// The only readiness key used by rendering and destructive actions.
+    /// Keeping this in one place prevents a click between frames from using
+    /// evidence for an older lifecycle or revision.
+    fn key_for(machine: &Machine) -> SnapshotLoadKey {
+        (machine.id(), machine.state(), machine.revision())
+    }
+
+    /// Return readiness only when it belongs to the current machine key and a
+    /// settled successful read. A failed revalidation fails closed for create
+    /// and restore even if the previous library remains visible for context.
+    pub(super) fn readiness_for(&self, machine: &Machine) -> Option<&SnapshotReadiness> {
+        let key = Self::key_for(machine);
+        if self.machine != Some(machine.id())
+            || self.load.key.as_ref() != Some(&key)
+            || !matches!(&self.load.state, LoadState::Ready(_))
+        {
+            return None;
+        }
+        self.readiness.as_ref()
+    }
+
+    /// Start a read for a specific lifecycle/revision key. Keeping this
+    /// separate from `begin` preserves the existing action/test generation
+    /// path while making automatic cache invalidation explicit.
+    fn begin_for(&mut self, key: SnapshotLoadKey) -> u64 {
+        // Readiness is an authorization fact, not a cache that may be reused
+        // across a lifecycle boundary. Keep the old library only for explicit
+        // same-key revalidation; a new key must not offer create from stale data.
+        if self.load.key != Some(key) {
+            self.readiness = None;
+            self.verify_error = None;
+        }
+        self.load.begin_fetch(key);
+        self.begin()
     }
 
     /// 代数仍然匹配时才接受结果。
@@ -275,16 +316,25 @@ impl SnapshotsPanel {
         if let Ok(status) = restore_status {
             self.restore_status = status;
         }
+        let load_key = self.load.key;
         match (readiness, library) {
             (Ok(readiness), Ok(library)) => {
+                if let Some(key) = load_key {
+                    self.load.finish_ok(key, readiness.clone());
+                }
                 self.readiness = Some(readiness);
                 self.library = Some(library);
+                self.error = None;
                 true
             }
             (readiness, library) => {
                 // 任一读取失败都保留上一次成功的清单：宁可显示旧列表并标注错误，
                 // 也不要让页面变成“没有快照”而让用户以为数据丢了。
-                self.error = readiness.err().or(library.err()).map(UiError::from);
+                let error = readiness.err().or(library.err()).map(UiError::from);
+                if let (Some(key), Some(error)) = (load_key, error.clone()) {
+                    self.load.finish_err(key, error);
+                }
+                self.error = error;
                 false
             }
         }
@@ -343,8 +393,12 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.snapshots.select_machine(machine.id());
-        let needs_load = !self.snapshots.attempted && !self.snapshots.loading;
-        if needs_load {
+        let key = SnapshotsPanel::key_for(machine);
+        // A lifecycle/revision change is a new key even when the machine id is
+        // unchanged. Failed same-key reads stay settled until explicit retry.
+        if self.snapshots.load.should_fetch(&key) {
+            // A new key supersedes an older in-flight read; begin_for advances
+            // the generation so the late old response cannot overwrite it.
             self.request_snapshot_status(machine.id(), cx);
         }
     }
@@ -356,7 +410,16 @@ impl Workbench {
         if self.snapshots.machine != Some(id) {
             return;
         }
-        let generation = self.snapshots.begin();
+        let key = self
+            .machines
+            .iter()
+            .find(|machine| machine.id() == id)
+            .map(SnapshotsPanel::key_for)
+            .or(self.snapshots.load.key);
+        let Some(key) = key else {
+            return;
+        };
+        let generation = self.snapshots.begin_for(key);
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let (readiness, library, observation, clone_status, portable_status, restore_status) =
@@ -436,6 +499,8 @@ impl Workbench {
             return;
         }
         // 保留旧清单：读取失败时页面继续显示上一份真实数据，只额外显示错误。
+        // Marking stale is explicit user intent, not an automatic render retry.
+        self.snapshots.load.mark_stale();
         self.snapshots.attempted = false;
         self.snapshots.verify_error = None;
         self.snapshots.action_error = None;
@@ -457,8 +522,7 @@ impl Workbench {
         // 门禁未通过时不发请求：界面显示阻断原因，后端也会再判一次。
         let ready = self
             .snapshots
-            .readiness
-            .as_ref()
+            .readiness_for(machine)
             .is_some_and(|readiness| readiness.ready);
         if !ready {
             self.show_toast(
@@ -848,8 +912,7 @@ impl Workbench {
         }
         let ready = self
             .snapshots
-            .readiness
-            .as_ref()
+            .readiness_for(machine)
             .is_some_and(|readiness| readiness.ready);
         if !ready {
             self.snapshots.verify_error = Some(UiError::new(
@@ -1694,5 +1757,103 @@ mod tests {
         assert!(!should_refresh_machines_after(Some(
             SnapshotTaskKind::Delete
         )));
+    }
+
+    #[test]
+    fn snapshot_readiness_key_tracks_lifecycle_and_revision() {
+        let mut panel = SnapshotsPanel::default();
+        let id = MachineId::new_v4();
+        let stopped = (id, LifecycleState::Stopped, 1);
+        panel.load.begin_fetch(stopped);
+        panel.load.finish_ok(
+            stopped,
+            SnapshotReadiness {
+                ready: true,
+                ..SnapshotReadiness::default()
+            },
+        );
+        assert!(!panel.load.should_fetch(&stopped));
+
+        let running = (id, LifecycleState::Running, 1);
+        assert!(
+            panel.load.should_fetch(&running),
+            "starting the VM must invalidate stopped readiness"
+        );
+        panel.readiness = Some(SnapshotReadiness {
+            ready: true,
+            ..SnapshotReadiness::default()
+        });
+        let _ = panel.begin_for(running);
+        assert!(
+            panel.readiness.is_none(),
+            "a new lifecycle key must not leave stale create authorization visible"
+        );
+        panel.load.finish_err(
+            running,
+            UiError::new(
+                "TAOVM_APP_ENGINE_FAILED",
+                "读取失败",
+                Option::<String>::None,
+            ),
+        );
+        assert!(
+            !panel.load.should_fetch(&running),
+            "a failed same-key read stays settled"
+        );
+        let revised = (id, LifecycleState::Running, 2);
+        assert!(
+            panel.load.should_fetch(&revised),
+            "a revision change must refresh readiness"
+        );
+    }
+
+    #[test]
+    fn readiness_for_fails_closed_on_key_or_refresh_failure() {
+        use taovm_domain::{
+            GuestArch, GuestFamily, GuestProfile, HostPlatform, MachineName, MachineSpec, Timestamp,
+        };
+
+        let machine = Machine::create(
+            MachineId::new_v4(),
+            MachineSpec::new(
+                MachineName::parse("Snapshot gate").unwrap(),
+                GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64),
+            ),
+            HostPlatform::WindowsX64,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+        let mut panel = SnapshotsPanel::default();
+        panel.select_machine(machine.id());
+        let key = SnapshotsPanel::key_for(&machine);
+        let ready = SnapshotReadiness {
+            ready: true,
+            ..SnapshotReadiness::default()
+        };
+        panel.load.begin_fetch(key);
+        panel.load.finish_ok(key, ready.clone());
+        panel.readiness = Some(ready.clone());
+        assert!(panel.readiness_for(&machine).is_some());
+
+        // The old value may remain as context, but a failed revalidation must
+        // not leave create/restore authorization armed.
+        panel.load.finish_err(
+            key,
+            UiError::new(
+                "TAOVM_APP_ENGINE_FAILED",
+                "读取失败",
+                Option::<String>::None,
+            ),
+        );
+        assert!(panel.readiness_for(&machine).is_none());
+
+        // Even a manually retained value cannot cross a revision key boundary.
+        panel.load.begin_fetch((
+            machine.id(),
+            machine.state(),
+            machine.revision().wrapping_add(1),
+        ));
+        panel.readiness = Some(ready);
+        assert!(panel.readiness_for(&machine).is_none());
     }
 }

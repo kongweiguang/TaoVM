@@ -527,7 +527,7 @@ impl Workbench {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .text_color(badge_color)
                                     .child(badge_text),
                             ),
@@ -595,7 +595,7 @@ impl Workbench {
                     .child(
                         div()
                             .w_full()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(digest_line),
@@ -607,7 +607,7 @@ impl Workbench {
                 .child(
                     div()
                         .w_full()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .line_height(px(17.))
                         .text_color(cx.theme().danger)
                         .child(format!("预检失败：{error}")),
@@ -634,7 +634,7 @@ impl Workbench {
         if loading && status.is_none() {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .text_color(cx.theme().muted_foreground)
                     .child("正在读取宿主事实与镜像证据…"),
             );
@@ -660,7 +660,7 @@ impl Workbench {
                     facts = facts.child(
                         div()
                             .w_full()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(line),
@@ -672,7 +672,7 @@ impl Workbench {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CONTROL))
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
                                 .child("核实到的事实"),
@@ -697,7 +697,7 @@ impl Workbench {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CONTROL))
                                         .font_medium()
                                         .text_color(cx.theme().foreground)
                                         .child("下一步"),
@@ -720,13 +720,13 @@ impl Workbench {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .text_color(cx.theme().foreground)
                                     .child(label),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .text_color(if verified {
                                         cx.theme().success
                                     } else {
@@ -742,7 +742,7 @@ impl Workbench {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CONTROL))
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
                                 .child("必要组件"),
@@ -786,14 +786,14 @@ impl Workbench {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CONTROL))
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
                                     .child("安装授权（逐项确认）"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .line_height(px(16.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(
@@ -816,7 +816,7 @@ impl Workbench {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(px(components::TEXT_CAPTION))
                                             .line_height(px(16.))
                                             .text_color(if draft_all {
                                                 cx.theme().warning
@@ -835,7 +835,7 @@ impl Workbench {
                     body = body.child(
                         div()
                             .w_full()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child("当前无需确认安装授权；待必要组件、安装执行器与前置条件满足后再逐项确认。"),
@@ -871,14 +871,14 @@ impl Workbench {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .font_semibold()
                                         .text_color(color)
                                         .child(check.status.label()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(check.id.clone()),
                                 )
@@ -889,7 +889,7 @@ impl Workbench {
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_size(px(11.5))
+                                                .text_size(px(components::TEXT_CONTROL))
                                                 .line_height(px(16.))
                                                 .text_color(cx.theme().foreground)
                                                 .child(check.summary.clone()),
@@ -897,7 +897,7 @@ impl Workbench {
                                         .when_some(check.remediation.clone(), |this, hint| {
                                             this.child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(px(components::TEXT_CAPTION))
                                                     .line_height(px(16.))
                                                     .text_color(cx.theme().muted_foreground)
                                                     .child(format!("下一步：{hint}")),
@@ -913,7 +913,7 @@ impl Workbench {
                             notes = notes.child(
                                 div()
                                     .w_full()
-                                    .text_size(px(10.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .line_height(px(15.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(note.clone()),
@@ -930,7 +930,7 @@ impl Workbench {
                 body = body
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().muted_foreground)
                             .child("预检已取消；晚到的旧探测结果不会覆盖界面，可重新预检。"),
                     )
@@ -951,7 +951,7 @@ impl Workbench {
             } else {
                 body = body.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().muted_foreground)
                         .child("尚未读取 Windows 11 预检。"),
                 );

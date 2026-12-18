@@ -52,6 +52,8 @@ pub(super) struct UbuntuPanel {
     pub tools_media_generation: u64,
     /// 正在校验 Tools ISO 的取消令牌；取消在写选择记录前生效，保留旧选择。
     pub tools_media_cancel: Option<taovm_application::CancelToken>,
+    /// Hashes, signatures and validation prose are opt-in technical details.
+    pub show_technical_details: bool,
 }
 
 impl Default for UbuntuPanel {
@@ -66,6 +68,7 @@ impl Default for UbuntuPanel {
             tools_media_pending: false,
             tools_media_generation: 0,
             tools_media_cancel: None,
+            show_technical_details: false,
         }
     }
 }
@@ -83,6 +86,7 @@ impl UbuntuPanel {
             self.pending = None;
             self.error = None;
             self.tools_media_pending = false;
+            self.show_technical_details = false;
             self.tools_media_generation = self.tools_media_generation.wrapping_add(1);
         }
     }
@@ -583,7 +587,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = machine.id();
-        let entry = self.ubuntu_entry(machine.id());
+        let entry = self.ubuntu_entry(id);
         let session = self
             .ubuntu
             .status
@@ -598,75 +602,84 @@ impl Workbench {
                     "Ubuntu 已暂停"
                 } else {
                     "Ubuntu 正在运行"
-                },
-                match desktop {
-                    Err(reason) => reason,
-                    Ok(_) if paused => "在 Ubuntu 卡片继续或停止本次会话。",
-                    Ok(_) => "可打开本次控制台，关闭窗口后会话继续运行。",
                 }
                 .to_owned(),
+                if desktop.is_ok() {
+                    "控制台已就绪".to_owned()
+                } else {
+                    self.ubuntu_reason()
+                },
             ),
-            UbuntuEntry::Loading => ("正在读取 Ubuntu 状态", "稍候会显示控制台入口。".to_owned()),
-            UbuntuEntry::NeedsAttention => ("上次运行还没有确认结束", self.ubuntu_reason()),
-            UbuntuEntry::Blocked => ("暂不能打开控制台", self.ubuntu_reason()),
+            UbuntuEntry::Loading => (
+                "正在读取 Ubuntu 状态".to_owned(),
+                "稍候显示控制台入口".to_owned(),
+            ),
+            UbuntuEntry::NeedsAttention => ("上次运行尚待确认".to_owned(), self.ubuntu_reason()),
+            UbuntuEntry::Blocked => ("暂不能打开控制台".to_owned(), self.ubuntu_reason()),
             UbuntuEntry::ReadyToBoot => (
-                "暂无画面",
-                "从系统盘启动后，可在这里打开 Ubuntu 控制台。".to_owned(),
+                "可以从系统盘启动".to_owned(),
+                "启动后这里显示控制台入口".to_owned(),
             ),
             UbuntuEntry::ReadyToInstall | UbuntuEntry::ReadyToTrial => (
-                "暂无画面",
-                "开始试用或安装后，可在这里打开控制台。".to_owned(),
+                "尚未启动 Ubuntu".to_owned(),
+                "选择安装或只读试用后继续".to_owned(),
             ),
         };
         let session_id = session.as_ref().map(|view| view.session).unwrap_or(0);
+        // This is a status/action strip, not a fake screenshot placeholder.
         components::card(cx)
-            .child(components::card_header(cx, "Ubuntu 控制台"))
-            .child(components::desktop_preview_state(cx, title, subtitle))
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .px_4()
-                    .py_2()
-                    .gap_2()
+                    .py_3()
                     .child(
                         h_flex()
-                            .items_center()
-                            .gap_1()
                             .min_w_0()
+                            .items_center()
+                            .gap_2()
                             .child(components::status_dot(if desktop.is_ok() {
                                 cx.theme().success
                             } else {
                                 cx.theme().muted_foreground
                             }))
                             .child(
-                                div()
+                                v_flex()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(match desktop {
-                                        Ok(_) if active => "只对本次会话有效",
-                                        Ok(_) => "可打开观察窗口",
-                                        Err(_) => "控制台暂不可用",
-                                    }),
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(components::TEXT_CONTROL))
+                                            .font_medium()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(components::TEXT_CAPTION))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(subtitle),
+                                    ),
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .gap_1()
-                            .child(
-                                Button::new("ubuntu-preview-console")
-                                    .secondary()
-                                    .small()
-                                    .label("打开控制台")
-                                    .disabled(desktop.is_err())
-                                    .when_some(desktop.err(), |this, reason| this.tooltip(reason))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_desktop_id(id, window, cx)
-                                    })),
-                            )
+                            .when(desktop.is_ok(), |this| {
+                                this.child(
+                                    Button::new("ubuntu-preview-console")
+                                        .ghost()
+                                        .small()
+                                        .label("打开控制台")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_desktop_id(id, window, cx)
+                                        })),
+                                )
+                            })
                             .when(active, |this| {
                                 this.child(
                                     Button::new("ubuntu-preview-stop")
@@ -846,7 +859,12 @@ impl Workbench {
                         .items_center()
                         .gap_2()
                         .child(div().text_size(px(12.)).font_semibold().child(card_title))
-                        .child(div().text_size(px(11.5)).text_color(chip_color).child(chip)),
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CONTROL))
+                                .text_color(chip_color)
+                                .child(chip),
+                        ),
                 )
                 .child(
                     Button::new("ubuntu-refresh")
@@ -919,7 +937,26 @@ impl Workbench {
                 ubuntu_tools_mount_text(machine.spec(), selected_media.is_some(), active_mode),
                 false,
             ));
-            if let Some(media) = selected_media {
+            if selected_media.is_some() {
+                body = body.child(
+                    Button::new("ubuntu-technical-toggle")
+                        .ghost()
+                        .compact()
+                        .label(if self.ubuntu.show_technical_details {
+                            "收起技术详情"
+                        } else {
+                            "技术详情"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ubuntu.show_technical_details =
+                                !this.ubuntu.show_technical_details;
+                            cx.notify();
+                        })),
+                );
+            }
+            if self.ubuntu.show_technical_details
+                && let Some(media) = selected_media
+            {
                 body = body.child(
                     v_flex()
                         .w_full()
@@ -928,14 +965,19 @@ impl Workbench {
                         .py_1()
                         .rounded_md()
                         .bg(cx.theme().muted)
-                        .child(div().text_size(px(11.)).font_semibold().child(format!(
-                            "{} · {} · {} 字节",
-                            media.file_name, media.version, media.size_bytes
-                        )))
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
+                                .font_semibold()
+                                .child(format!(
+                                    "{} · {} · {} 字节",
+                                    media.file_name, media.version, media.size_bytes
+                                )),
+                        )
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(10.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .line_height(px(14.))
                                 .text_color(cx.theme().foreground)
                                 .child(format!("ISO SHA-256：{}", media.iso_sha256)),
@@ -943,7 +985,7 @@ impl Workbench {
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(10.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .line_height(px(14.))
                                 .text_color(cx.theme().foreground)
                                 .child(format!("清单 SHA-256：{}", media.manifest_sha256)),
@@ -951,7 +993,7 @@ impl Workbench {
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(10.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .line_height(px(14.))
                                 .text_color(if media.unsigned {
                                     cx.theme().warning
@@ -963,7 +1005,7 @@ impl Workbench {
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(10.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .line_height(px(14.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(ubuntu_tools_validation_text()),
@@ -974,7 +1016,7 @@ impl Workbench {
                 body = body.child(
                     div()
                         .w_full()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(16.))
                         .text_color(cx.theme().warning)
                         .child(problem.clone()),
@@ -985,7 +1027,7 @@ impl Workbench {
                 body = body.child(
                     div()
                         .w_full()
-                        .text_size(px(10.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(15.))
                         .text_color(cx.theme().muted_foreground)
                         .child(hint),
@@ -1032,7 +1074,7 @@ impl Workbench {
                         .when(tools_media_pending, |this| {
                             this.child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(if tools_media_verifying {
                                         "正在校验光盘…"
@@ -1058,7 +1100,7 @@ impl Workbench {
                 body = body.child(
                     div()
                         .w_full()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .line_height(px(17.))
                         .text_color(cx.theme().warning)
                         .child(blocker.clone()),
@@ -1068,7 +1110,7 @@ impl Workbench {
                 body = body.child(
                     div()
                         .w_full()
-                        .text_size(px(11.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(16.))
                         .text_color(cx.theme().muted_foreground)
                         .child(install_blocker.clone()),
@@ -1082,7 +1124,7 @@ impl Workbench {
             body = body.child(
                 div()
                     .w_full()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .line_height(px(17.))
                     .text_color(cx.theme().danger)
                     .child(error.clone()),
@@ -1112,7 +1154,7 @@ impl Workbench {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(
                                             if status.is_some_and(|s| s.system_disk_content_unknown)
@@ -1147,7 +1189,7 @@ impl Workbench {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(if disk_retry {
                                             "沿用原系统盘，不清空、不改写"
@@ -1177,7 +1219,7 @@ impl Workbench {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child("不挂磁盘，只读查看安装器"),
                                 ),
@@ -1194,7 +1236,7 @@ impl Workbench {
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child("系统盘容量"),
                         )
@@ -1219,7 +1261,7 @@ impl Workbench {
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CONTROL))
                                 .font_semibold()
                                 .child(format!("{shown_disk_gib} GiB")),
                         )
@@ -1321,7 +1363,7 @@ impl Workbench {
                 body = body.child(
                     div()
                         .w_full()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .text_color(cx.theme().muted_foreground)
                         .child(
                             "重开后没有控制句柄，只能观察；请在系统中关闭该 QEMU 后刷新状态结算。",
@@ -1349,7 +1391,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child("先在任务管理器确认没有该 QEMU；TaoVM 不会替你结束进程"),
                     ),
@@ -1360,7 +1402,7 @@ impl Workbench {
             body = body.child(
                 div()
                     .w_full()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(16.))
                     .text_color(cx.theme().warning)
                     .child(blocker.clone()),
@@ -1371,7 +1413,7 @@ impl Workbench {
             body = body.child(
                 div()
                     .w_full()
-                    .text_size(px(11.))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child("这里不支持该系统或架构；换一台 Linux x86_64 虚拟机。"),
             );

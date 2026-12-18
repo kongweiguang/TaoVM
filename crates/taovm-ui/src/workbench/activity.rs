@@ -9,6 +9,7 @@
 //! - 页面不自己拼接任何数据库 detail，只展示应用层封闭类型的中文文案和稳定码。
 
 use super::Workbench;
+use crate::components;
 use crate::error::UiError;
 use ::gpui::{
     AppContext as _, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
@@ -478,7 +479,7 @@ impl Workbench {
             let lines = log_dialog_text(entries.as_deref(), loading, error.is_some());
             let mut body = v_flex().w_full().gap_3().child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CONTROL))
                     .line_height(px(17.))
                     .text_color(cx.theme().muted_foreground)
                     .child(ACTIVITY_LOG_NOTE),
@@ -501,27 +502,19 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().muted_foreground)
                             .child(error.message.clone()),
                     );
                 if let Some(hint) = error.hint.clone() {
                     notice = notice.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
                             .text_color(cx.theme().muted_foreground)
                             .child(hint),
                     );
                 }
-                body = body.child(
-                    notice.child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_family("Cascadia Mono")
-                            .text_color(cx.theme().muted_foreground)
-                            .child(error.code.clone()),
-                    ),
-                );
+                body = body.child(notice);
             }
             body = body.child(
                 div()
@@ -534,8 +527,8 @@ impl Workbench {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().muted)
-                    .font_family("Cascadia Mono")
-                    .text_size(px(11.))
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(17.))
                     .text_color(cx.theme().foreground)
                     .child(lines),
