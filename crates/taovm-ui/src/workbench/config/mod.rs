@@ -12,11 +12,14 @@ use ::gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Subscription, Window,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use taovm_application::{CancelToken, ServiceErrorCode};
 use taovm_domain::{
-    ChangeEffect, ClipboardPolicy, ConfigChange, ConfigField, DisplayMode, Machine, MachineId,
-    MachineName, MachineSpec, NetworkMode, PortForward, SharedFolder,
+    ChangeEffect, ClipboardPolicy, ConfigChange, ConfigField, DisplayMode, GuestArch, GuestFamily,
+    GuestProfile, Machine, MachineId, MachineName, MachineSpec, NetworkMode, PortForward,
+    SharedFolder,
 };
 
 /// 每个编辑器实例的唯一编号，用于辨认后台任务完成时草稿还是发起时那一份。
@@ -34,51 +37,33 @@ mod form;
 
 use crate::error::UiError;
 
-/// One editable category. The nav is intentionally smaller than the plan's
-/// long-term 17 categories: only categories backed by real fields are shown, and
-/// the advanced page explains what is not yet modeled.
+/// Four task-oriented groups mirror Apple System Settings instead of exposing
+/// one navigation item per tiny field. The mapping is shared by navigation,
+/// search and pending-change indicators so those views cannot drift apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConfigCategory {
     General,
-    Cpu,
-    Memory,
-    Disk,
-    Display,
-    Network,
-    Clipboard,
-    Shares,
-    Tools,
-    Advanced,
+    Hardware,
+    DisplayAndNetwork,
+    IntegrationAndAdvanced,
 }
 
 impl ConfigCategory {
     /// 导航顺序与配置页一致。
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 4] = [
         Self::General,
-        Self::Cpu,
-        Self::Memory,
-        Self::Disk,
-        Self::Display,
-        Self::Network,
-        Self::Clipboard,
-        Self::Shares,
-        Self::Tools,
-        Self::Advanced,
+        Self::Hardware,
+        Self::DisplayAndNetwork,
+        Self::IntegrationAndAdvanced,
     ];
 
     /// 稳定的界面展示文本，不用于持久化或分支判断。
     fn label(self) -> &'static str {
         match self {
             Self::General => "常规",
-            Self::Cpu => "处理器",
-            Self::Memory => "内存",
-            Self::Disk => "磁盘",
-            Self::Display => "显示",
-            Self::Network => "网络",
-            Self::Clipboard => "剪贴板",
-            Self::Shares => "共享",
-            Self::Tools => "来宾工具",
-            Self::Advanced => "高级",
+            Self::Hardware => "硬件",
+            Self::DisplayAndNetwork => "显示与网络",
+            Self::IntegrationAndAdvanced => "互通与高级",
         }
     }
 }
@@ -128,17 +113,23 @@ impl FieldId {
     fn category(self) -> ConfigCategory {
         match self {
             Self::Name | Self::Description | Self::Guest => ConfigCategory::General,
-            Self::Cpu => ConfigCategory::Cpu,
-            Self::Memory => ConfigCategory::Memory,
-            Self::Disk => ConfigCategory::Disk,
-            Self::Display => ConfigCategory::Display,
-            Self::Network => ConfigCategory::Network,
-            Self::PortForwards => ConfigCategory::Network,
-            Self::Clipboard | Self::ClipboardImages => ConfigCategory::Clipboard,
-            Self::Shares => ConfigCategory::Shares,
-            Self::Tools | Self::UbuntuToolsNetwork => ConfigCategory::Tools,
-            Self::Firmware => ConfigCategory::Advanced,
+            Self::Cpu | Self::Memory | Self::Disk => ConfigCategory::Hardware,
+            Self::Display | Self::Network | Self::PortForwards => ConfigCategory::DisplayAndNetwork,
+            Self::Clipboard
+            | Self::ClipboardImages
+            | Self::Shares
+            | Self::Tools
+            | Self::UbuntuToolsNetwork
+            | Self::Firmware => ConfigCategory::IntegrationAndAdvanced,
         }
+    }
+
+    /// Inapplicable controls are omitted rather than rendered as dead-end
+    /// "not applicable" cards. In particular Ubuntu's restricted Tools network
+    /// is meaningful only for the Ubuntu x86_64 guest family.
+    fn is_applicable(self, guest: GuestProfile) -> bool {
+        self != Self::UbuntuToolsNetwork
+            || (guest.family == GuestFamily::Linux && guest.arch == GuestArch::X86_64)
     }
 
     /// 对应的领域字段。标签、生效时机与待生效对照都走同一映射，否则字段改名或
@@ -173,36 +164,25 @@ impl FieldId {
         self.config_field().effect()
     }
 
-    /// 说明解释影响，而不是复述字段名。
+    /// One crisp caption per field; detailed recovery stays beside the action
+    /// that needs it instead of turning every row into a paragraph.
     fn help(self) -> &'static str {
         match self {
-            Self::Name => "立即生效。名称不区分大小写和多余空格，重名会在保存时就地拒绝。",
-            Self::Description => "立即生效。最多 512 个字符，不包含控制字符。",
-            Self::Guest => "创建后不可修改。系统与架构由建机向导决定；需要其他架构时新建一台。",
-            Self::Cpu => "保存后写入期望配置；运行中的改动会进入待生效列表。",
-            Self::Memory => "运行中的改动在下次启动生效。macOS ARM 至少需要 12 GiB。",
-            Self::Disk => "运行中的改动在下次启动生效。这里不会删除或改写现有磁盘。",
-            Self::Display => {
-                "运行中的改动在下次启动生效。固定分辨率需在 320×240 至 8192×8192 之间。"
-            }
-            Self::Network => "桥接必须选择具体网卡；当前不会猜测或静默回退到 NAT。",
-            Self::PortForwards => {
-                "只在 NAT 下生效，且只绑定宿主回环地址。宿主端口固定、不可重复；启动前会用真实绑定检查冲突。"
-            }
-            Self::Clipboard => "保存剪贴板方向；实际复制粘贴需要 Tools 与已安装的系统。",
-            Self::ClipboardImages => {
-                "独立开启图片剪贴板（默认关闭）。仅同步有界 PNG；需双方协商能力、平台适配器就绪与当前焦点；未验证平台不会显示可用。"
-            }
-            Self::Shares => {
-                "在「互通」页的共享文件夹区选择目录、确认权限或撤销访问；这里移除只改配置，不会撤销已确认的共享。"
-            }
-            Self::Tools => {
-                "下次启动生效。Ubuntu 从系统盘启动时只有同时启用受限 Tools 通道才建立受限网络连接；仍须在来宾内真实配对。"
-            }
-            Self::UbuntuToolsNetwork => {
-                "仅 Ubuntu x86_64 的从系统盘启动生效；旧机器默认关闭。使用固定受限网络与本机回环端口，真实隔离与配对仍待实机验收。"
-            }
-            Self::Firmware => "固件由运行环境管理，不能直接改写；需要重新选择运行环境。",
+            Self::Name => "用于识别虚拟机，保存时检查重名。",
+            Self::Description => "可选备注，最多 512 个字符。",
+            Self::Guest => "系统与架构在创建后不可修改。",
+            Self::Cpu => "运行中的修改在下次启动生效。",
+            Self::Memory => "macOS ARM 至少需要 12 GiB。",
+            Self::Disk => "仅保存容量配置，不改写现有磁盘。",
+            Self::Display => "自动适配窗口，或设置固定分辨率。",
+            Self::Network => "桥接需要填写具体网卡名称。",
+            Self::PortForwards => "仅 NAT 可用，宿主侧只绑定回环地址。",
+            Self::Clipboard => "实际同步需要 TaoVM Tools 与来宾能力。",
+            Self::ClipboardImages => "独立同步有界 PNG，默认关闭。",
+            Self::Shares => "在「互通」页管理共享文件夹，这里不会撤销已确认的共享。",
+            Self::Tools => "保存引导意向，不代表 Tools 已安装。",
+            Self::UbuntuToolsNetwork => "需先启用 Tools，仅 Ubuntu x86_64 显示。",
+            Self::Firmware => "由运行环境管理，无法在此直接修改。",
         }
     }
 
@@ -244,6 +224,7 @@ struct ConfigDraftSnapshot {
     network: NetworkMode,
     forwards: Vec<(String, String)>,
     clipboard: ClipboardPolicy,
+    clipboard_images: bool,
     display_auto: bool,
     shares: Vec<SharedFolder>,
     guest_tools: bool,
@@ -276,11 +257,14 @@ pub(super) struct ConfigEditor {
     shares: Vec<SharedFolder>,
     guest_tools: bool,
     ubuntu_tools_network: bool,
-    _search_subscription: Option<Subscription>,
+    /// One owned handle per live input. Reconciliation drops handles for rows
+    /// that no longer exist, so removing a port forward also removes its subscriptions.
+    _input_subscriptions: HashMap<::gpui::EntityId, Subscription>,
 }
 
 impl ConfigEditor {
-    /// Build inputs from the authoritative spec and subscribe to search changes.
+    /// Build every input from the authoritative spec, then attach the same
+    /// change subscriptions used by all later reconstruction paths.
     fn new(window: &mut Window, cx: &mut Context<Workbench>, machine: &Machine) -> Self {
         let spec = machine.spec().clone();
         let name = text_input(window, cx, "虚拟机名称", spec.name.as_str());
@@ -336,20 +320,61 @@ impl ConfigEditor {
             shares: spec.shares.clone(),
             guest_tools: spec.guest_tools,
             ubuntu_tools_network: spec.ubuntu_tools_network,
-            _search_subscription: None,
+            _input_subscriptions: HashMap::new(),
         };
-
-        let search = editor.search.clone();
-        editor._search_subscription = Some(cx.subscribe_in(
-            &search,
-            window,
-            |_this, _input, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            },
-        ));
+        editor.subscribe_editor_inputs(window, cx);
         editor
+    }
+
+    /// Return every live editor input, including both controls in every forward
+    /// row. Keeping this list in one place prevents a newly added field from
+    /// silently missing dirty-state notifications.
+    fn input_entities(&self) -> Vec<Entity<InputState>> {
+        let mut inputs = vec![
+            self.search.clone(),
+            self.name.clone(),
+            self.description.clone(),
+            self.cpu.clone(),
+            self.memory_gb.clone(),
+            self.disk_gb.clone(),
+            self.bridge.clone(),
+            self.display_width.clone(),
+            self.display_height.clone(),
+        ];
+        for forward in &self.forwards {
+            inputs.push(forward.host.clone());
+            inputs.push(forward.guest.clone());
+        }
+        inputs
+    }
+
+    /// Reconcile subscriptions with the live inputs after every construction or
+    /// reconstruction path. Existing handles are retained, new inputs are subscribed
+    /// exactly once, and handles belonging to removed forward rows are dropped.
+    /// `InputEvent::Change` notifies the workbench immediately so dirty state and
+    /// the Save button never wait for another unrelated UI event.
+    fn subscribe_editor_inputs(&mut self, window: &mut Window, cx: &mut Context<Workbench>) {
+        let inputs = self.input_entities();
+        let missing = reconcile_subscription_keys(
+            &mut self._input_subscriptions,
+            inputs.iter().map(|input| input.entity_id()),
+        );
+        for input in inputs {
+            let id = input.entity_id();
+            if !missing.contains(&id) {
+                continue;
+            }
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                |_this, _input, event: &InputEvent, _window, cx| {
+                    if is_input_change(event) {
+                        cx.notify();
+                    }
+                },
+            );
+            self._input_subscriptions.insert(id, subscription);
+        }
     }
 
     /// 读取当前原始输入与控制状态，供后台保存/重启回来后做在途编辑合并。
@@ -375,6 +400,7 @@ impl ConfigEditor {
                 })
                 .collect(),
             clipboard: self.clipboard,
+            clipboard_images: self.clipboard_images,
             display_auto: self.display_auto,
             shares: self.shares.clone(),
             guest_tools: self.guest_tools,
@@ -481,6 +507,11 @@ impl ConfigEditor {
         if old.clipboard != old_base.clipboard {
             fresh.clipboard = old.clipboard;
         }
+        rebase_draft_flag(
+            old.clipboard_images,
+            old_base.clipboard_images,
+            &mut fresh.clipboard_images,
+        );
         if old.shares != old_base.shares {
             fresh.shares = old.shares.clone();
         }
@@ -524,6 +555,7 @@ impl ConfigEditor {
         if !search.is_empty() {
             set_input(&fresh.search, &search, window, cx);
         }
+        fresh.subscribe_editor_inputs(window, cx);
         fresh
     }
 
@@ -576,6 +608,11 @@ impl ConfigEditor {
         if now.clipboard != submitted.clipboard {
             fresh.clipboard = now.clipboard;
         }
+        preserve_inflight_flag(
+            now.clipboard_images,
+            submitted.clipboard_images,
+            &mut fresh.clipboard_images,
+        );
         if now.shares != submitted.shares {
             fresh.shares = now.shares.clone();
         }
@@ -599,6 +636,7 @@ impl ConfigEditor {
         if !search.is_empty() {
             set_input(&fresh.search, &search, window, cx);
         }
+        fresh.subscribe_editor_inputs(window, cx);
         fresh
     }
 
@@ -613,6 +651,55 @@ impl ConfigEditor {
     /// 让焦点掉回窗口根更可预测。输入框是私有实现，外部模块不应直接读字段。
     pub(super) fn search_focus(&self, cx: &App) -> FocusHandle {
         self.search.read(cx).focus_handle(cx).clone()
+    }
+}
+
+/// Remove stale handles and return the active keys that still need one. This
+/// pure bookkeeping keeps reconstruction idempotent and is unit-tested with
+/// fake handles; the production map stores the real GPUI subscriptions.
+fn reconcile_subscription_keys<K, V>(
+    subscriptions: &mut HashMap<K, V>,
+    active: impl IntoIterator<Item = K>,
+) -> HashSet<K>
+where
+    K: Eq + Hash,
+{
+    let active: HashSet<K> = active.into_iter().collect();
+    subscriptions.retain(|id, _| active.contains(id));
+    active
+        .into_iter()
+        .filter(|id| !subscriptions.contains_key(id))
+        .collect()
+}
+
+/// Only content changes invalidate the draft; focus and Enter have their own
+/// behavior and must not cause spurious dirty-state recalculation.
+fn is_input_change(event: &InputEvent) -> bool {
+    matches!(event, InputEvent::Change)
+}
+
+/// Three-way merge for a Boolean draft flag: only a value changed relative to
+/// the old authoritative spec overrides the fresh authoritative value.
+fn rebase_draft_flag(old: bool, old_base: bool, fresh: &mut bool) {
+    if old != old_base {
+        *fresh = old;
+    }
+}
+
+/// In-flight save merge for a Boolean flag: the submitted snapshot, not the
+/// older machine revision, is the common ancestor for edits typed during save.
+fn preserve_inflight_flag(now: bool, submitted: bool, fresh: &mut bool) {
+    if now != submitted {
+        *fresh = now;
+    }
+}
+
+/// Recommended networking follows the guest family because Ubuntu's currently
+/// supported form modes do not include the macOS/Windows NAT recommendation.
+fn recommended_network_for(guest: GuestProfile) -> NetworkMode {
+    match guest.family {
+        GuestFamily::Linux => NetworkMode::Disconnected,
+        GuestFamily::Macos | GuestFamily::Windows => NetworkMode::Nat,
     }
 }
 
@@ -748,21 +835,11 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Remove one existing share. Adding is blocked until a system directory
-    /// picker exists; removing an existing entry is a real edit.
-    fn remove_config_share(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(editor) = self.config.as_mut()
-            && index < editor.shares.len()
-        {
-            editor.shares.remove(index);
-            cx.notify();
-        }
-    }
-
     /// 新增一条空白转发。端口解析与校验统一在保存时进行，这里只追加输入框。
     ///
     /// 条目上限来自领域（`MAX_PORT_FORWARDS`）：每条规则都要进入 argv 与启动证据，
     /// 无上限列表会让命令与证据不可核对。达到上限后按钮禁用，这里再兜底一次。
+    /// 新行立即复用统一订阅入口，避免动态控件成为脏状态盲区。
     fn add_config_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.config.as_mut() else {
             return;
@@ -774,25 +851,28 @@ impl Workbench {
             host: text_input(window, cx, "宿主端口", ""),
             guest: text_input(window, cx, "来宾端口", ""),
         });
+        editor.subscribe_editor_inputs(window, cx);
         cx.notify();
     }
 
-    /// 移除一条转发；只影响草稿，保存后才写入配置。
-    fn remove_config_forward(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// 移除一条转发；同时 reconcile 掉该行两个输入的订阅，避免已删除控件仍触发脏状态重算。
+    fn remove_config_forward(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = self.config.as_mut()
             && index < editor.forwards.len()
         {
             editor.forwards.remove(index);
+            editor.subscribe_editor_inputs(window, cx);
             cx.notify();
         }
     }
 
-    /// Restore the reviewed defaults while keeping user identity and shares.
+    /// Restore reviewed defaults while keeping identity and shares. Network
+    /// recommendation is family-aware so Ubuntu never receives an invalid NAT draft.
     fn restore_recommended_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.config.as_mut() else {
             return;
         };
-        let is_macos = editor.base_spec.guest.family == taovm_domain::GuestFamily::Macos;
+        let is_macos = editor.base_spec.guest.family == GuestFamily::Macos;
         let memory = if is_macos { 16_384 } else { 8_192 };
         set_input(&editor.cpu, "4", window, cx);
         set_input(&editor.memory_gb, &(memory / 1024).to_string(), window, cx);
@@ -800,15 +880,16 @@ impl Workbench {
         set_input(&editor.bridge, "", window, cx);
         set_input(&editor.display_width, "1280", window, cx);
         set_input(&editor.display_height, "800", window, cx);
-        editor.network = NetworkMode::Nat;
-        // 恢复推荐配置会切换回 NAT；非 NAT 下的转发本就不合法，旧条目保留下来
-        // 只会让下一次保存悄悄失败，所以这里显式清空并让用户重新确认转发。
+        editor.network = recommended_network_for(editor.base_spec.guest);
+        // 推荐配置不保留旧转发；Linux 使用断开网络，macOS/Windows 使用 NAT，
+        // 旧规则都需要用户根据新网络重新确认，避免保存时才发现跨字段冲突。
         editor.forwards.clear();
         editor.clipboard = ClipboardPolicy::Bidirectional;
         editor.clipboard_images = false;
         editor.display_auto = true;
         editor.guest_tools = MachineSpec::default_guest_tools(editor.base_spec.guest);
         editor.ubuntu_tools_network = false;
+        editor.subscribe_editor_inputs(window, cx);
         cx.notify();
     }
 
@@ -975,7 +1056,9 @@ impl Workbench {
         }
     }
 
-    /// 展开/收起“热更新限制”详情。首屏只留一行状态摘要，逐项分类按需展开。
+    /// Toggle only the concrete pending-value comparison. The old generic
+    /// hot-update banner is intentionally gone; this disclosure exists solely
+    /// when real pending records need progressive disclosure.
     fn toggle_config_limits(&mut self, cx: &mut Context<Self>) {
         self.config_limits_open = !self.config_limits_open;
         cx.notify();
@@ -1489,7 +1572,38 @@ fn set_input(
 mod tests {
     use super::*;
 
-    /// 配置分类指向统一互通页的真实共享区，并说明移除配置不会撤销已确认授权。
+    /// Build a complete snapshot so equality checks cover the same ownership
+    /// boundary as the asynchronous save path, including image clipboard state.
+    fn snapshot(clipboard_images: bool) -> ConfigDraftSnapshot {
+        ConfigDraftSnapshot {
+            name: "测试虚拟机".to_owned(),
+            description: String::new(),
+            cpu: "4".to_owned(),
+            memory_gb: "8".to_owned(),
+            disk_gb: "64".to_owned(),
+            bridge: String::new(),
+            display_width: "1280".to_owned(),
+            display_height: "800".to_owned(),
+            network: NetworkMode::Nat,
+            forwards: Vec::new(),
+            clipboard: ClipboardPolicy::Bidirectional,
+            clipboard_images,
+            display_auto: true,
+            shares: Vec::new(),
+            guest_tools: true,
+            ubuntu_tools_network: false,
+        }
+    }
+
+    /// Apply the same key reconciliation as the editor with fake handles. The
+    /// markers verify that unchanged inputs keep their original subscription.
+    fn sync_fake(subscriptions: &mut HashMap<u32, &'static str>, active: &[u32]) {
+        for id in reconcile_subscription_keys(subscriptions, active.iter().copied()) {
+            subscriptions.insert(id, "live");
+        }
+    }
+
+    /// The quiet shares link must point to the real interop ownership page.
     #[test]
     fn shares_config_help_points_to_the_live_interop_page() {
         let help = FieldId::Shares.help();
@@ -1498,5 +1612,116 @@ mod tests {
         assert!(help.contains("不会撤销"));
         assert!(!help.contains("暂不可用"));
         assert!(!help.contains("目录选择器"));
+    }
+
+    /// Image clipboard state participates in snapshot equality and both merges.
+    #[test]
+    fn clipboard_images_round_trips_through_rebase_and_inflight_save() {
+        let base = snapshot(false);
+        let mut old = base.clone();
+        old.clipboard_images = true;
+        assert_ne!(old, base, "the snapshot must detect image-clipboard edits");
+
+        let mut rebased = snapshot(false);
+        rebase_draft_flag(
+            old.clipboard_images,
+            base.clipboard_images,
+            &mut rebased.clipboard_images,
+        );
+        assert!(rebased.clipboard_images);
+
+        // An unchanged old flag must not overwrite a newer authoritative value.
+        let mut authoritative = snapshot(true);
+        rebase_draft_flag(
+            base.clipboard_images,
+            base.clipboard_images,
+            &mut authoritative.clipboard_images,
+        );
+        assert!(authoritative.clipboard_images);
+
+        let submitted = snapshot(false);
+        let mut current = submitted.clone();
+        current.clipboard_images = true;
+        assert_ne!(
+            current, submitted,
+            "in-flight detection must include this flag"
+        );
+        let mut merged = snapshot(false);
+        preserve_inflight_flag(
+            current.clipboard_images,
+            submitted.clipboard_images,
+            &mut merged.clipboard_images,
+        );
+        assert!(merged.clipboard_images);
+
+        // No new edit during save leaves the fresh authoritative value alone.
+        let mut authoritative = snapshot(true);
+        preserve_inflight_flag(
+            submitted.clipboard_images,
+            submitted.clipboard_images,
+            &mut authoritative.clipboard_images,
+        );
+        assert!(authoritative.clipboard_images);
+    }
+
+    /// Recommended networking must be valid for Ubuntu as well as macOS/Windows.
+    #[test]
+    fn recommended_network_is_valid_for_each_guest_family() {
+        assert_eq!(
+            recommended_network_for(GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64)),
+            NetworkMode::Disconnected,
+            "Ubuntu x86_64 must not receive the invalid NAT recommendation"
+        );
+        assert_eq!(
+            recommended_network_for(GuestProfile::new(GuestFamily::Linux, GuestArch::Aarch64)),
+            NetworkMode::Disconnected
+        );
+        assert_eq!(
+            recommended_network_for(GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64)),
+            NetworkMode::Nat
+        );
+        assert_eq!(
+            recommended_network_for(GuestProfile::new(GuestFamily::Windows, GuestArch::X86_64)),
+            NetworkMode::Nat
+        );
+    }
+
+    /// All four construction paths reconcile handles without duplicates or leaks.
+    #[test]
+    fn subscription_bookkeeping_covers_all_reconstruction_paths_and_row_removal() {
+        let mut subscriptions = HashMap::new();
+
+        // ConfigEditor::new: regular inputs plus the initial forward row.
+        sync_fake(&mut subscriptions, &[1, 2, 10, 11]);
+        subscriptions.insert(1, "original");
+        assert_eq!(subscriptions.len(), 4);
+
+        // rebase_preserving_draft: replacement row inputs are added and stale
+        // handles from the discarded fresh row are released.
+        sync_fake(&mut subscriptions, &[1, 2, 20, 21]);
+        assert_eq!(subscriptions.get(&1), Some(&"original"));
+        assert!(!subscriptions.contains_key(&10));
+        assert!(subscriptions.contains_key(&20));
+
+        // new_preserving_inflight_edits reconciles another replacement row.
+        sync_fake(&mut subscriptions, &[1, 2, 30, 31]);
+        assert_eq!(subscriptions.get(&1), Some(&"original"));
+        assert!(!subscriptions.contains_key(&20));
+        assert!(subscriptions.contains_key(&30));
+
+        // add_config_forward adds both inputs; removing the row drops both.
+        sync_fake(&mut subscriptions, &[1, 2, 30, 31, 40, 41]);
+        assert_eq!(subscriptions.len(), 6);
+        sync_fake(&mut subscriptions, &[1, 2, 30, 31]);
+        assert!(!subscriptions.contains_key(&40));
+        assert!(!subscriptions.contains_key(&41));
+        assert_eq!(subscriptions.len(), 4);
+
+        assert!(is_input_change(&InputEvent::Change));
+        assert!(!is_input_change(&InputEvent::Focus));
+        assert!(!is_input_change(&InputEvent::PressEnter {
+            secondary: false,
+            shift: false,
+        }));
     }
 }

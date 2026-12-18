@@ -5,13 +5,13 @@
 
 use super::{
     CheckLevel, FAMILY_LABELS, GuestArch, GuestFamily, ImageSource, MachineSpec, NetworkMode,
-    WizardView, network_label,
+    PreflightResult, WizardView, network_label,
 };
 use crate::components;
 use crate::workbench::images::{format_image_bytes, trust_label};
 use ::gpui::{
-    AnyElement, App, Context, Div, ElementId, IntoElement, ParentElement as _, SharedString,
-    Styled as _, WeakEntity, Window, div, px,
+    AnyElement, App, Context, Div, IntoElement, ParentElement as _, SharedString, Styled as _,
+    WeakEntity, Window, div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -22,13 +22,13 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
 use taovm_application::OFFICIAL_IMAGE_SOURCES;
 use taovm_domain::{ClipboardPolicy, GuestProfile};
 
 impl WizardView {
-    /// One family card. Selected uses the soft accent fill and a 1px border;
-    /// unavailable combinations stay visible with a reason.
+    /// A real Kit button owns stable keyed focus, calls `track_focus`, and
+    /// activates on Enter/Space as well as pointer click. Styling the button
+    /// itself makes its full padded area clickable—there is no outer dead zone.
     fn family_card(&self, family: GuestFamily, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.family == family;
         let subtitle = match family {
@@ -36,18 +36,15 @@ impl WizardView {
             GuestFamily::Windows | GuestFamily::Linux => "x64；ARM64 未验证",
         };
         let detail = match family {
-            GuestFamily::Windows => {
-                "Windows 11 x64：支持只读 ISO 识别、建机配置与预检；安装组件未接入，仅保存配置不等于可安装。"
-            }
+            GuestFamily::Windows => "Windows 11 x64；安装组件尚未接入。",
             GuestFamily::Macos => "仅提供 ARM64；Windows 宿主上的安装仍属实验性。",
             GuestFamily::Linux => "适用于常见发行版；ARM64 目标尚未验证。",
         };
-        div()
-            .id(::gpui::ElementId::Name(
-                format!("wizard-family-{}", family.as_str()).into(),
-            ))
+        Button::new(format!("wizard-family-{}", family.as_str()))
+            .ghost()
             .flex_1()
             .min_w_0()
+            .h_auto()
             .p_4()
             .rounded(px(11.))
             .border_1()
@@ -59,15 +56,17 @@ impl WizardView {
             .bg(if selected {
                 cx.theme().accent
             } else {
-                cx.theme().popover
+                cx.theme().group_box
             })
             .cursor_pointer()
-            .when(!selected, |this| {
-                this.hover(|this| this.bg(cx.theme().list_hover))
-            })
+            .selected(selected)
+            .toggled(selected)
+            .accessibility_label(format!("{}，{}", family.label(), subtitle))
             .on_click(cx.listener(move |this, _, window, cx| this.set_family(family, window, cx)))
             .child(
                 v_flex()
+                    .w_full()
+                    .whitespace_normal()
                     .gap_3()
                     .child(
                         h_flex()
@@ -87,22 +86,22 @@ impl WizardView {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(16.))
+                                    .text_size(px(components::TEXT_SECTION))
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
                                     .child(family.label()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().accent_foreground)
                                     .child(subtitle),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
+                            .text_size(px(components::TEXT_CAPTION))
+                            .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(detail),
                     ),
@@ -115,6 +114,7 @@ impl WizardView {
         for family in FAMILY_LABELS {
             cards = cards.child(self.family_card(family, cx));
         }
+        let guest = GuestProfile::new(self.family, self.arch);
         v_flex()
             .w_full()
             .gap_5()
@@ -123,15 +123,15 @@ impl WizardView {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(components::TEXT_TITLE))
                             .font_semibold()
                             .child("选择操作系统"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
-                            .child("先选择系统家族；具体镜像版本在下一步处理。"),
+                            .child("先选择系统，再选择镜像与硬件。"),
                     ),
             )
             .child(cards)
@@ -140,7 +140,12 @@ impl WizardView {
                     h_flex()
                         .items_center()
                         .gap_3()
-                        .child(div().text_size(px(12.)).font_medium().child("架构"))
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CONTROL))
+                                .font_medium()
+                                .child("架构"),
+                        )
                         .child(
                             Button::new("wizard-arch-x64")
                                 .small()
@@ -166,11 +171,12 @@ impl WizardView {
             })
             .child(components::notice_panel(
                 cx,
-                "本机可用性",
+                "当前选择",
                 format!(
-                    "在 {} 上可以保存 {} 配置；安装和启动前需要先配置运行环境。",
+                    "{} · {} · {}",
+                    guest,
                     self.host.label(),
-                    GuestProfile::new(self.family, self.arch)
+                    self.host.support_level(guest).label()
                 ),
             ))
             .into_any_element()
@@ -192,7 +198,7 @@ impl WizardView {
             ImageSource::Later,
             self.image_source == ImageSource::Later,
             cx,
-            "保存一份可编辑的虚拟机配置。不会下载镜像、写入磁盘或启动系统。",
+            "稍后在镜像库或本地文件中选择。",
         );
 
         let mut library_body = v_flex().w_full().gap_2();
@@ -208,7 +214,7 @@ impl WizardView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child("正在读取镜像库…"),
                     ),
@@ -219,7 +225,7 @@ impl WizardView {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().danger)
                             .child(format!("镜像库不可用：{}", error.message)),
                     )
@@ -233,23 +239,12 @@ impl WizardView {
             );
         } else if applicable.is_empty() {
             library_body = library_body.child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "镜像库还没有适用于 {guest} 的镜像。可先在镜像库导入本地 IPSW 或 ISO，\
-                                 或改为“稍后安装”。"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("TaoVM 不会用示例或伪造的版本填充这一步。"),
-                    ),
+                div()
+                    .text_size(px(components::TEXT_CAPTION))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "镜像库还没有适用于 {guest} 的镜像。可导入本地文件或稍后选择。"
+                    )),
             );
         } else {
             for record in applicable {
@@ -262,12 +257,10 @@ impl WizardView {
                 });
                 let binding_for_click = binding.clone();
                 library_body = library_body.child(
-                    h_flex()
+                    Button::new(format!("wizard-image-choose-{}", record.reference_id))
+                        .ghost()
                         .w_full()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .h_auto()
                         .p_3()
                         .rounded(px(7.))
                         .border_1()
@@ -279,62 +272,75 @@ impl WizardView {
                         .bg(if selected {
                             cx.theme().accent
                         } else {
-                            cx.theme().popover
+                            cx.theme().group_box
                         })
+                        .cursor_pointer()
+                        .selected(selected)
+                        .toggled(selected)
+                        .accessibility_label(format!("选择镜像 {}", record.display_name))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.select_library_image(binding_for_click.clone(), cx)
+                        }))
                         .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(200.))
-                                .gap_0p5()
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .whitespace_normal()
+                                .gap_2()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(200.))
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(components::TEXT_CONTROL))
+                                                .font_medium()
+                                                .truncate()
+                                                .child(record.display_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(components::TEXT_CAPTION))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!(
+                                                    "{} · {} · {} · {}{}",
+                                                    record.version_label(),
+                                                    record.architecture_label(),
+                                                    format_image_bytes(record.size_bytes),
+                                                    trust_label(record),
+                                                    record
+                                                        .boot_label()
+                                                        .map(|boot| format!(" · {boot}"))
+                                                        .unwrap_or_default()
+                                                )),
+                                        )
+                                        .when_some(record.windows_label(), |this, label| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(components::TEXT_CAPTION))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(label),
+                                            )
+                                        })
+                                        .when_some(record.efi_evidence_label(), |this, label| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(components::TEXT_CAPTION))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(label),
+                                            )
+                                        }),
+                                )
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .font_medium()
-                                        .truncate()
-                                        .child(record.display_name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "{} · {} · {} · {}{}",
-                                            record.version_label(),
-                                            record.architecture_label(),
-                                            format_image_bytes(record.size_bytes),
-                                            trust_label(record),
-                                            record
-                                                .boot_label()
-                                                .map(|boot| format!(" · {boot}"))
-                                                .unwrap_or_default()
-                                        )),
-                                )
-                                .when_some(record.windows_label(), |this, label| {
-                                    this.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(record.efi_evidence_label(), |this, label| {
-                                    this.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(label),
-                                    )
-                                }),
-                        )
-                        .child(
-                            Button::new(format!("wizard-image-choose-{}", record.reference_id))
-                                .small()
-                                .compact()
-                                .selected(selected)
-                                .label(if selected { "已选择" } else { "选择" })
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.select_library_image(binding_for_click.clone(), cx)
-                                })),
+                                        .text_color(cx.theme().ring)
+                                        .child(if selected { "已选择" } else { "选择" }),
+                                ),
                         ),
                 );
             }
@@ -351,7 +357,7 @@ impl WizardView {
                 .on_click(cx.listener(|this, _, _window, cx| this.reload_images(cx))),
         );
 
-        let library_card = div()
+        let library_card = v_flex()
             .w_full()
             .rounded(px(11.))
             .border_1()
@@ -363,93 +369,80 @@ impl WizardView {
             .bg(if self.image_source == ImageSource::Library {
                 cx.theme().accent
             } else {
-                cx.theme().popover
+                cx.theme().group_box
             })
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_3()
-                    .p_4()
-                    .child(source_header(
-                        weak.clone(),
-                        ImageSource::Library,
-                        self.image_source == ImageSource::Library,
-                        cx,
-                        "只列出镜像库中已识别、文件存在且与当前系统架构匹配的镜像。",
-                    ))
-                    .when(self.image_source == ImageSource::Library, |this| {
-                        this.child(library_body)
-                    }),
-            );
+            .child(source_header(
+                weak.clone(),
+                ImageSource::Library,
+                self.image_source == ImageSource::Library,
+                cx,
+                "只列出已识别、文件存在且架构匹配的镜像。",
+            ))
+            .when(self.image_source == ImageSource::Library, |this| {
+                this.child(div().w_full().px_4().pb_4().child(library_body))
+            });
 
         let mut local_body = v_flex().w_full().gap_2();
-        local_body = local_body
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(Input::new(&self.local_path).small().w(px(340.)))
-                    .child(
-                        Button::new("wizard-image-pick")
-                            .secondary()
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label("选择文件…")
-                            .disabled(self.importing())
-                            .when(self.importing(), |this| {
-                                this.tooltip("正在导入当前文件；完成或取消后再选择")
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
+        local_body =
+            local_body
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(Input::new(&self.local_path).small().w(px(340.)))
+                        .child(
+                            Button::new("wizard-image-pick")
+                                .secondary()
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .label("选择文件…")
+                                .disabled(self.importing())
+                                .when(self.importing(), |this| {
+                                    this.tooltip("正在导入当前文件；完成或取消后再选择")
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.pick_local_image(window, cx)
-                                }),
-                            ),
-                    )
-                    .child(
-                        Button::new("wizard-image-start")
-                            .primary()
-                            .small()
-                            .label(if self.importing() {
-                                "正在导入…"
-                            } else {
-                                "导入并选择"
-                            })
-                            .disabled(self.importing())
-                            .on_click(
-                                cx.listener(|this, _, _window, cx| this.start_local_import(cx)),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("wizard-image-managed")
-                            .small()
-                            .compact()
-                            .selected(self.managed_copy)
-                            .label("复制到托管目录（可选）")
-                            .disabled(self.importing())
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.managed_copy = !this.managed_copy;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("复制后引用托管副本；原文件保留，内容相同会复用，不覆盖。"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("文件留在原位；默认不复制；勾选托管复制后才写入数据根下的托管目录。"),
-            );
+                                })),
+                        )
+                        .child(
+                            Button::new("wizard-image-start")
+                                .primary()
+                                .small()
+                                .label(if self.importing() {
+                                    "正在导入…"
+                                } else {
+                                    "导入并选择"
+                                })
+                                .disabled(self.importing())
+                                .on_click(
+                                    cx.listener(|this, _, _window, cx| this.start_local_import(cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("wizard-image-managed")
+                                .small()
+                                .compact()
+                                .selected(self.managed_copy)
+                                .label("复制到托管目录（可选）")
+                                .disabled(self.importing())
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.managed_copy = !this.managed_copy;
+                                    this.notify_draft_changed(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("默认不复制；启用后引用托管副本，原文件保留且不覆盖。"),
+                        ),
+                );
         if let Some(task) = &self.import_task {
             let mut task_body = v_flex()
                 .w_full()
@@ -483,7 +476,7 @@ impl WizardView {
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("{} · {}", task.phase_label(), task.amount_label())),
                         )
@@ -524,7 +517,7 @@ impl WizardView {
                 .when_some(task.summary.clone(), |this, summary| {
                     this.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child(summary),
                     )
@@ -532,7 +525,7 @@ impl WizardView {
                 .when_some(task.error.clone(), |this, error| {
                     this.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().danger)
                             .child(error.message),
                     )
@@ -540,7 +533,7 @@ impl WizardView {
             local_body = local_body.child(task_body);
         }
 
-        let local_card = div()
+        let local_card = v_flex()
             .w_full()
             .rounded(px(11.))
             .border_1()
@@ -552,24 +545,18 @@ impl WizardView {
             .bg(if self.image_source == ImageSource::LocalFile {
                 cx.theme().accent
             } else {
-                cx.theme().popover
+                cx.theme().group_box
             })
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_3()
-                    .p_4()
-                    .child(source_header(
-                        weak,
-                        ImageSource::LocalFile,
-                        self.image_source == ImageSource::LocalFile,
-                        cx,
-                        "选择一个本地 IPSW、Ubuntu 或 Windows 11 ISO；识别、哈希、取消与失败重试都在后台执行。",
-                    ))
-                    .when(self.image_source == ImageSource::LocalFile, |this| {
-                        this.child(local_body)
-                    }),
-            );
+            .child(source_header(
+                weak,
+                ImageSource::LocalFile,
+                self.image_source == ImageSource::LocalFile,
+                cx,
+                "选择本地 IPSW、Ubuntu 或 Windows 11 ISO，后台完成识别与哈希。",
+            ))
+            .when(self.image_source == ImageSource::LocalFile, |this| {
+                this.child(div().w_full().px_4().pb_4().child(local_body))
+            });
 
         v_flex()
             .w_full()
@@ -579,19 +566,15 @@ impl WizardView {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(components::TEXT_TITLE))
                             .font_semibold()
-                            .child("选择安装镜像与版本"),
+                            .child("选择安装镜像"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
-                            .child(
-                                "系统家族与具体版本分开。版本、Build、架构与 SHA-256 只来自镜像内容；\
-                                 不会按文件名猜测，也不会显示未实际导入的版本。Windows 11 ISO 展示\
-                                 WIM/ESD 版本、架构与 EFI 启动证据；只读解析，不挂载、不执行介质。",
-                            ),
+                            .child("版本、架构与校验信息只来自已导入文件的实际内容。"),
                     ),
             )
             .when_some(self.image_notice.clone(), |this, notice| {
@@ -607,37 +590,51 @@ impl WizardView {
                     .copied(),
                 |this, source| {
                     this.child(
-                        h_flex()
+                        Button::new("wizard-official")
+                            .ghost()
                             .w_full()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
+                            .h_auto()
+                            .p_3()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().group_box)
+                            .cursor_pointer()
+                            .accessibility_label(format!("打开{}官方页面", source.label))
+                            .on_click(move |_, _window, cx| {
+                                cx.open_url(source.url);
+                            })
                             .child(
-                                Button::new("wizard-official")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ExternalLink)
-                                    .label(format!("打开{}官方页面", source.label))
-                                    .on_click(move |_, _window, cx| {
-                                        cx.open_url(source.url);
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("向导不下载镜像；可在镜像库“下载镜像”取得文件后在这里导入，或直接选择本地文件。"),
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        Icon::new(IconName::ExternalLink)
+                                            .size(px(16.))
+                                            .text_color(cx.theme().ring),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_size(px(components::TEXT_CONTROL))
+                                                    .font_medium()
+                                                    .child(format!("打开{}官方页面", source.label)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(components::TEXT_CAPTION))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("获取镜像后可导入镜像库或直接选择本地文件。"),
+                                            ),
+                                    ),
                             ),
                     )
                 },
             )
-            .child(components::notice_panel(
-                cx,
-                "这一步不会安装系统",
-                "保存后虚拟机保持已关机，并记录所选的镜像引用。Windows 11 还要求 UEFI、\
-                 Secure Boot、TPM 2.0 的已核验组件与显式授权；缺少组件时预检会列出缺口与下一步，\
-                 不会把仅保存配置称为可安装。本阶段不会写入磁盘、读取或执行镜像。",
-            ))
             .into_any_element()
     }
 
@@ -651,7 +648,7 @@ impl WizardView {
         let name = field_block(
             cx,
             "虚拟机名称",
-            "重名、空白和控制字符会在本步就地拒绝。",
+            "必填，继续前检查重名。",
             Input::new(&self.name).small().w_full().into_any_element(),
         );
         let system = field_block(
@@ -664,7 +661,7 @@ impl WizardView {
                 .py_2()
                 .rounded(px(7.))
                 .bg(cx.theme().muted)
-                .text_size(px(12.))
+                .text_size(px(components::TEXT_CONTROL))
                 .text_color(cx.theme().muted_foreground)
                 .child(format!("{} {}", self.family.label(), self.arch.label()))
                 .into_any_element(),
@@ -672,7 +669,7 @@ impl WizardView {
         let cpu = field_block(
             cx,
             "处理器",
-            format!("1 至 {} 核；不会默认占满宿主。", MachineSpec::MAX_CPU),
+            format!("1 至 {} 核。", MachineSpec::MAX_CPU),
             h_flex()
                 .items_center()
                 .gap_2()
@@ -684,9 +681,9 @@ impl WizardView {
             cx,
             "内存",
             if self.family == GuestFamily::Macos {
-                "macOS ARM 至少 12 GiB；分配内存不等于来宾可用内存。"
+                "macOS ARM 至少 12 GiB。"
             } else {
-                "按 256 MiB 步进保存；不会占满宿主。"
+                "按 256 MiB 步进保存。"
             },
             h_flex()
                 .items_center()
@@ -699,15 +696,58 @@ impl WizardView {
             cx,
             "磁盘容量",
             if self.family == GuestFamily::Macos {
-                "macOS ARM 建议 100 GB；仅记录配置，当前不会创建或改写虚拟磁盘。"
+                "macOS ARM 建议 100 GB。"
             } else {
-                "仅记录配置；当前不会创建或改写虚拟磁盘。"
+                "按需设置虚拟磁盘容量。"
             },
             h_flex()
                 .items_center()
                 .gap_2()
                 .child(Input::new(&self.disk_gb).small().w(px(110.)))
                 .child(suffix(cx, "GB"))
+                .into_any_element(),
+        );
+
+        let display = field_block(
+            cx,
+            "显示",
+            "自动适配窗口，或设置固定分辨率。",
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("wizard-display-auto")
+                                .small()
+                                .compact()
+                                .selected(self.display_auto)
+                                .label("自动适配")
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.select_display_auto(true, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("wizard-display-fixed")
+                                .small()
+                                .compact()
+                                .selected(!self.display_auto)
+                                .label("固定分辨率")
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.select_display_auto(false, cx);
+                                })),
+                        ),
+                )
+                .when(!self.display_auto, |this| {
+                    this.child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Input::new(&self.display_width).small().w(px(96.)))
+                            .child(suffix(cx, "×"))
+                            .child(Input::new(&self.display_height).small().w(px(96.))),
+                    )
+                })
                 .into_any_element(),
         );
 
@@ -745,12 +785,10 @@ impl WizardView {
             let preferred = network_scope.preferred_mode().label();
             network_body = network_body.child(
                 div()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(px(components::TEXT_CAPTION))
+                    .line_height(px(18.))
                     .text_color(cx.theme().danger)
-                    .child(format!(
-                        "当前网络模式不被该系统支持；请改为「{preferred}」。已有磁盘/安装无需重建。"
-                    )),
+                    .child(format!("当前模式不受支持，请改为「{preferred}」。")),
             );
         }
         if matches!(self.network, NetworkMode::Bridged { .. }) {
@@ -759,7 +797,7 @@ impl WizardView {
         let network = field_block(
             cx,
             "网络",
-            "桥接必须选择具体网卡；当前不会静默回退或验证实际连通。",
+            "桥接需填写具体网卡名称。",
             network_body.into_any_element(),
         );
 
@@ -778,7 +816,7 @@ impl WizardView {
                     .label(label)
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.clipboard = choice;
-                        cx.notify();
+                        this.notify_draft_changed(cx);
                     })),
             );
         }
@@ -789,7 +827,7 @@ impl WizardView {
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child("图片剪贴板（默认关闭）"),
                 )
@@ -805,21 +843,21 @@ impl WizardView {
                         })
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.clipboard_images = !this.clipboard_images;
-                            cx.notify();
+                            this.notify_draft_changed(cx);
                         })),
                 ),
         );
         let clipboard = field_block(
             cx,
             "剪贴板",
-            "保存策略；实际同步需要 Tools、双方能力与就绪的平台适配器。",
+            "实际同步需要 Tools 与来宾能力。",
             clipboard_body.into_any_element(),
         );
 
         let tools = field_block(
             cx,
             "TaoVM Tools",
-            "保存安装引导意图；Ubuntu 从系统盘启动时只有主动启用才建立受限 Tools 通道。",
+            "保存引导意向；Ubuntu 受限网络需主动启用。",
             Button::new("wizard-tools")
                 .small()
                 .compact()
@@ -837,7 +875,7 @@ impl WizardView {
                     if this.family == GuestFamily::Linux && this.arch == GuestArch::X86_64 {
                         this.ubuntu_tools_network = this.guest_tools;
                     }
-                    cx.notify();
+                    this.notify_draft_changed(cx);
                 }))
                 .into_any_element(),
         );
@@ -857,7 +895,7 @@ impl WizardView {
                     cx,
                     "安装镜像",
                     match (&self.image_source, &self.selected_image) {
-                        (ImageSource::Later, _) => "未选择；仅保存配置".to_owned(),
+                        (ImageSource::Later, _) => "未选择镜像".to_owned(),
                         (_, Some(binding)) => format!(
                             "{} · {} ({})",
                             binding.display_name, binding.product_version, binding.product_build
@@ -886,12 +924,17 @@ impl WizardView {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_size(px(18.)).font_semibold().child("配置虚拟机"))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_TITLE))
+                            .font_semibold()
+                            .child("配置虚拟机"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
-                            .child("资源范围与名称会先校验，再允许进入确认步骤。"),
+                            .child("检查名称与资源，然后确认创建。"),
                     ),
             )
             .child(name)
@@ -905,13 +948,15 @@ impl WizardView {
                     .child(div().flex_1().min_w(px(180.)).child(memory))
                     .child(div().flex_1().min_w(px(180.)).child(disk)),
             )
+            .child(display)
             .child(network)
             .child(clipboard)
             .child(tools)
             .child(
                 Button::new("wizard-advanced")
                     .ghost()
-                    .compact()
+                    .small()
+                    .aria_expanded(self.advanced_open)
                     .icon(if self.advanced_open {
                         IconName::ChevronDown
                     } else {
@@ -923,25 +968,22 @@ impl WizardView {
                         cx.notify();
                     })),
             )
-            .when(self.advanced_open, |this| this.child(advanced))
-            .child(components::notice_panel(
-                cx,
-                "名称与目录",
-                "目标目录由 TaoVM 管理；已有但非 TaoVM 的目录不会被接管或覆盖。",
-            ))
+            .when(self.advanced_open, |this| {
+                this.child(components::card(cx).child(v_flex().p_3().child(advanced)))
+            })
             .into_any_element()
     }
 
-    /// Step 4: summary and preflight. Saving is direct because this operation only
-    /// writes configuration; license and destructive-risk confirmation belongs to
-    /// the future installation flow.
-    pub(super) fn render_confirm_step(&self, cx: &mut Context<Self>) -> AnyElement {
-        let checks = self.preflight(cx);
-        let fatal = checks.iter().any(|check| check.level == CheckLevel::Fail);
-        let spec = self.build_spec(cx).ok();
-
+    /// Step 4 consumes the same cached result as the footer: no second preflight
+    /// or candidate-spec build is performed while rendering the summary.
+    pub(super) fn render_confirm_step(
+        &self,
+        cx: &mut Context<Self>,
+        preflight: &PreflightResult,
+    ) -> AnyElement {
+        let fatal = !preflight.can_advance[3];
         let mut summary = v_flex().w_full().gap_1();
-        if let Some(spec) = &spec {
+        if let Some(spec) = preflight.spec.as_ref() {
             summary = summary
                 .child(components::info_row(cx, "名称", spec.name.as_str(), false))
                 .child(components::info_row(
@@ -964,6 +1006,17 @@ impl WizardView {
                     cx,
                     "磁盘",
                     format!("{} GB", spec.disk_gib),
+                    false,
+                ))
+                .child(components::info_row(
+                    cx,
+                    "显示",
+                    match &spec.display {
+                        taovm_domain::DisplayMode::Auto => "自动适配".to_owned(),
+                        taovm_domain::DisplayMode::Fixed { width, height } => {
+                            format!("{width} × {height}")
+                        }
+                    },
                     false,
                 ))
                 .child(components::info_row(
@@ -992,7 +1045,7 @@ impl WizardView {
                     cx,
                     "镜像来源",
                     match (&self.image_source, &self.selected_image) {
-                        (ImageSource::Later, _) => "未选择；仅保存配置".to_owned(),
+                        (ImageSource::Later, _) => "未选择镜像".to_owned(),
                         (_, Some(binding)) => format!(
                             "{} · {} ({}) · {}{}",
                             binding.display_name,
@@ -1003,7 +1056,7 @@ impl WizardView {
                                 .map(|boot| format!(" · {boot} 启动"))
                                 .unwrap_or_default()
                         ),
-                        _ => "未选择；仅保存配置".to_owned(),
+                        _ => "未选择镜像".to_owned(),
                     },
                     true,
                 ))
@@ -1019,7 +1072,7 @@ impl WizardView {
         }
 
         let mut check_list = v_flex().w_full().gap_2();
-        for check in checks {
+        for check in &preflight.checks {
             let color = match check.level {
                 CheckLevel::Pass => cx.theme().success,
                 CheckLevel::Warn => cx.theme().warning,
@@ -1046,21 +1099,24 @@ impl WizardView {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        div().text_size(px(12.)).font_medium().child(check.label),
+                                        div()
+                                            .text_size(px(components::TEXT_CONTROL))
+                                            .font_medium()
+                                            .child(check.label),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(components::TEXT_CAPTION))
                                             .text_color(color)
                                             .child(check.level.label()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(17.))
+                                    .text_size(px(components::TEXT_CAPTION))
+                                    .line_height(px(18.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(check.detail),
+                                    .child(check.detail.clone()),
                             ),
                     ),
             );
@@ -1072,19 +1128,25 @@ impl WizardView {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_size(px(18.)).font_semibold().child("确认并保存"))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_TITLE))
+                            .font_semibold()
+                            .child("创建虚拟机"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_BODY))
+                            .line_height(px(22.))
                             .text_color(cx.theme().muted_foreground)
-                            .child("只保存配置。不会安装系统、创建磁盘或启动虚拟机。"),
+                            .child("将保存配置，不会安装系统、创建磁盘或启动虚拟机。"),
                     ),
             )
             .when(fatal, |this| {
                 this.child(components::notice_panel(
                     cx,
                     "预检未通过",
-                    "返回上一步修改标记为失败的项；当前不能保存。",
+                    "返回上一步修改失败项；当前不能创建。",
                 ))
             })
             .child(components::card(cx).child(v_flex().p_4().gap_1().child(summary)))
@@ -1092,21 +1154,14 @@ impl WizardView {
                 v_flex()
                     .w_full()
                     .gap_2()
-                    .child(div().text_size(px(12.)).font_semibold().child("预检"))
+                    .child(components::section_heading(cx, "预检"))
                     .child(check_list),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(11.5))
-                    .line_height(px(17.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("点击保存只会创建这台虚拟机的配置；安装系统时会再确认许可与风险。"),
             )
             .into_any_element()
     }
 
-    /// Shared error panel for the wizard body.
+    /// Show actionable message/hint text while keeping internal TAOVM_* codes
+    /// out of the primary UI; structured codes remain available to diagnostics.
     pub(super) fn render_error(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(error) = self.error.as_ref() else {
             return div().into_any_element();
@@ -1131,7 +1186,7 @@ impl WizardView {
                     .gap_0p5()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CONTROL))
                             .font_medium()
                             .text_color(cx.theme().danger)
                             .child(error.message.clone()),
@@ -1139,97 +1194,100 @@ impl WizardView {
                     .when_some(error.hint.clone(), |this, hint| {
                         this.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(hint),
                         )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_family("Cascadia Mono")
-                            .text_color(cx.theme().muted_foreground)
-                            .child(error.code.clone()),
-                    ),
+                    }),
             )
             .into_any_element()
     }
 }
 
-/// Header row for one image-source card. The click target is the whole header,
-/// including the title and subtitle, so a narrow window does not rely on a small
-/// radio control.
+/// Presentational content shared by source buttons. Interactive semantics stay
+/// on the outer Kit button rather than on a mouse-only div.
+fn source_header_content(source: ImageSource, selected: bool, cx: &App, body: &'static str) -> Div {
+    h_flex()
+        .w_full()
+        .items_start()
+        .whitespace_normal()
+        .gap_3()
+        .child(
+            div()
+                .size(px(14.))
+                .flex_shrink_0()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if selected {
+                    cx.theme().ring
+                } else {
+                    cx.theme().border
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |this| {
+                    this.child(div().size(px(6.)).rounded(px(3.)).bg(cx.theme().ring))
+                }),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(components::TEXT_CONTROL))
+                        .font_semibold()
+                        .child(source.label()),
+                )
+                .child(
+                    div()
+                        .text_size(px(components::TEXT_CAPTION))
+                        .line_height(px(18.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(body),
+                ),
+        )
+}
+
+/// Expanded library/local cards use this full-width header button. It owns
+/// keyed focus and Enter/Space activation; its padding is inside the click target.
 fn source_header(
     weak: WeakEntity<WizardView>,
     source: ImageSource,
     selected: bool,
     cx: &App,
     body: &'static str,
-) -> impl IntoElement {
-    div()
-        .id(ElementId::Name(
-            format!("wizard-source-{}", source.label()).into(),
-        ))
+) -> Button {
+    Button::new(format!("wizard-source-{}", source.label()))
+        .ghost()
         .w_full()
+        .h_auto()
+        .p_4()
+        .rounded(px(11.))
         .cursor_pointer()
+        .selected(selected)
+        .toggled(selected)
+        .accessibility_label(source.label())
         .on_click(move |_, _window, cx| {
             let _ = weak.update(cx, |this, cx| this.select_image_source(source, cx));
         })
-        .child(
-            h_flex()
-                .items_start()
-                .gap_3()
-                .child(
-                    div()
-                        .size(px(14.))
-                        .flex_shrink_0()
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(if selected {
-                            cx.theme().ring
-                        } else {
-                            cx.theme().border
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(selected, |this| {
-                            this.child(div().size(px(6.)).rounded(px(3.)).bg(cx.theme().ring))
-                        }),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_semibold()
-                                .child(source.label()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .line_height(px(17.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(body),
-                        ),
-                ),
-        )
+        .child(source_header_content(source, selected, cx, body))
 }
 
-/// One complete source card. Only the header needs to be interactive; the body is
-/// added separately when the source is selected.
+/// The collapsed Later choice is one complete button, including all 16px padding.
 fn source_card(
     weak: WeakEntity<WizardView>,
     source: ImageSource,
     selected: bool,
     cx: &App,
     body: &'static str,
-) -> Div {
-    div()
+) -> Button {
+    Button::new(format!("wizard-source-card-{}", source.label()))
+        .ghost()
         .w_full()
+        .h_auto()
         .p_4()
         .rounded(px(11.))
         .border_1()
@@ -1241,9 +1299,16 @@ fn source_card(
         .bg(if selected {
             cx.theme().accent
         } else {
-            cx.theme().popover
+            cx.theme().group_box
         })
-        .child(source_header(weak, source, selected, cx, body))
+        .cursor_pointer()
+        .selected(selected)
+        .toggled(selected)
+        .accessibility_label(source.label())
+        .on_click(move |_, _window, cx| {
+            let _ = weak.update(cx, |this, cx| this.select_image_source(source, cx));
+        })
+        .child(source_header_content(source, selected, cx, body))
 }
 
 /// Keep long paths inside the wizard summary; the settings page offers the full
@@ -1258,7 +1323,8 @@ fn short_path(value: &str) -> String {
     format!("{head}…{tail}")
 }
 
-/// Small label/help/control block used by the hardware step.
+/// Hardware fields share one quiet group-box treatment and readable caption
+/// scale; advanced diagnostics stay behind the separate disclosure.
 fn field_block(
     cx: &App,
     label: &'static str,
@@ -1269,19 +1335,24 @@ fn field_block(
     v_flex()
         .w_full()
         .gap_2()
-        .p_3()
+        .p_4()
         .rounded(px(9.))
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().popover)
+        .bg(cx.theme().group_box)
         .child(
             v_flex()
                 .gap_0p5()
-                .child(div().text_size(px(12.)).font_semibold().child(label))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .line_height(px(17.))
+                        .text_size(px(components::TEXT_CONTROL))
+                        .font_semibold()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(components::TEXT_CAPTION))
+                        .line_height(px(18.))
                         .text_color(cx.theme().muted_foreground)
                         .child(help),
                 ),
@@ -1289,10 +1360,10 @@ fn field_block(
         .child(control)
 }
 
-/// Small suffix label.
+/// Units use the shared 12px caption token rather than hardcoded small text.
 fn suffix(cx: &App, text: &'static str) -> impl IntoElement {
     div()
-        .text_size(px(11.5))
+        .text_size(px(components::TEXT_CAPTION))
         .text_color(cx.theme().muted_foreground)
         .child(text)
 }

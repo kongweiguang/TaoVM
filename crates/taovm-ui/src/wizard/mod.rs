@@ -39,18 +39,22 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use taovm_application::{NetworkScope, NewMachineDefaults, WorkbenchBackend};
 use taovm_domain::{
-    ClipboardPolicy, GuestArch, GuestFamily, GuestProfile, HostPlatform, ImageBinding, MachineSpec,
-    NetworkMode, SupportLevel,
+    ClipboardPolicy, DisplayMode, GuestArch, GuestFamily, GuestProfile, HostPlatform, ImageBinding,
+    MachineSpec, NetworkMode, SupportLevel,
 };
 
 mod steps;
 
 /// Suggested names are deterministic and unique within the current list.
 const FAMILY_LABELS: [GuestFamily; 3] =
-    [GuestFamily::Windows, GuestFamily::Macos, GuestFamily::Linux];
+    [GuestFamily::Macos, GuestFamily::Windows, GuestFamily::Linux];
+const DEFAULT_FAMILY: GuestFamily = GuestFamily::Macos;
+const DEFAULT_ARCH: GuestArch = GuestArch::Aarch64;
 
 /// Preflight severity. Only `Fail` blocks saving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,9 +106,78 @@ impl ImageSource {
         match self {
             Self::Library => "从镜像库选择",
             Self::LocalFile => "选择本地文件",
-            Self::Later => "稍后安装（仅保存配置）",
+            Self::Later => "稍后选择镜像",
         }
     }
+}
+
+/// Complete input identity for cached validation. Raw strings are intentional:
+/// even an invalid intermediate value must invalidate the previous result.
+#[derive(Clone, PartialEq, Eq)]
+struct WizardPreflightKey {
+    step: usize,
+    family: GuestFamily,
+    arch: GuestArch,
+    name: String,
+    cpu: String,
+    memory_gb: String,
+    disk_gb: String,
+    bridge: String,
+    local_path: String,
+    display_auto: bool,
+    display_width: String,
+    display_height: String,
+    network: NetworkMode,
+    clipboard: ClipboardPolicy,
+    clipboard_images: bool,
+    guest_tools: bool,
+    ubuntu_tools_network: bool,
+    image_source: ImageSource,
+    selected_image: Option<ImageBinding>,
+    selected_image_boot: Option<String>,
+    selected_image_windows_media: Option<String>,
+    importing: bool,
+}
+
+/// One computation shares the summary, footer and current-step button state.
+/// `can_advance` is step-specific so an invalid image choice on Step 2 cannot
+/// trap the user on Step 1 after changing families.
+struct PreflightResult {
+    checks: Vec<Check>,
+    spec: Option<MachineSpec>,
+    can_advance: [bool; 4],
+    step_errors: [Option<String>; 4],
+}
+
+struct KeyedCache<K, V> {
+    key: K,
+    value: V,
+}
+
+/// Return the cached value unless the complete draft key changed. Keeping this
+/// small mechanism independent of GPUI lets the regression test count actual
+/// computations across repeated frames and changed revisions.
+fn get_or_compute<K: PartialEq, V>(
+    cache: &mut Option<KeyedCache<K, V>>,
+    key: K,
+    compute: impl FnOnce() -> V,
+) -> &V {
+    if cache.as_ref().is_none_or(|cached| cached.key != key) {
+        *cache = Some(KeyedCache {
+            key,
+            value: compute(),
+        });
+    }
+    &cache
+        .as_ref()
+        .expect("the cache was initialized above")
+        .value
+}
+
+/// A second Esc must leave an existing dialog alone rather than stack another
+/// discard confirmation on top of it. Busy/importing guards remain independent.
+fn can_open_discard_dialog(busy: bool, importing: bool, dialog_active: bool) -> bool {
+    !dialog_active && !busy && !importing
 }
 
 /// The wizard view and its editable draft.
@@ -130,6 +203,9 @@ pub struct WizardView {
     memory_gb: Entity<InputState>,
     disk_gb: Entity<InputState>,
     bridge: Entity<InputState>,
+    display_auto: bool,
+    display_width: Entity<InputState>,
+    display_height: Entity<InputState>,
     network: NetworkMode,
     clipboard: ClipboardPolicy,
     clipboard_images: bool,
@@ -158,6 +234,10 @@ pub struct WizardView {
     image_notice: Option<::gpui::SharedString>,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
+    /// The key contains every raw value that can affect validation or preflight.
+    /// Render frames reuse the computed result until one of those values or the
+    /// current step changes, rather than rebuilding the candidate spec per frame.
+    preflight_cache: RefCell<Option<KeyedCache<WizardPreflightKey, Rc<PreflightResult>>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -180,8 +260,10 @@ impl WizardView {
         mut defaults: NewMachineDefaults,
         existing_names: Vec<String>,
     ) -> Self {
-        let family = GuestFamily::Windows;
-        let arch = GuestArch::X86_64;
+        // macOS ARM64 is the verified flagship path and therefore the safe,
+        // useful default; Windows remains available as an explicit choice.
+        let family = DEFAULT_FAMILY;
+        let arch = DEFAULT_ARCH;
         let suggested = suggest_name(family, &existing_names);
         let name = text_input(window, cx, "虚拟机名称", &suggested);
         // The persisted global defaults are resolved through host/guest/backend
@@ -198,6 +280,10 @@ impl WizardView {
         let memory_gb = text_input(window, cx, "GiB", &memory_value);
         let disk_gb = text_input(window, cx, "GB", &disk_value);
         let bridge = text_input(window, cx, "网卡名称", "");
+        // Keep the same display draft shape as the config editor so fixed
+        // resolutions are validated by the domain rather than a UI-only table.
+        let display_width = text_input(window, cx, "宽", "1280");
+        let display_height = text_input(window, cx, "高", "800");
         let network = resolved.network.clone();
         let local_path = text_input(
             window,
@@ -216,7 +302,7 @@ impl WizardView {
                     if value != this.last_suggested {
                         this.name_user_edited = true;
                     }
-                    cx.notify();
+                    this.notify_draft_changed(cx);
                 }
             },
         );
@@ -228,7 +314,7 @@ impl WizardView {
                     if this.cpu.read(cx).value() != this.last_auto_cpu {
                         this.cpu_edited = true;
                     }
-                    cx.notify();
+                    this.notify_draft_changed(cx);
                 }
             },
         );
@@ -240,7 +326,7 @@ impl WizardView {
                     if this.memory_gb.read(cx).value() != this.last_auto_memory {
                         this.memory_edited = true;
                     }
-                    cx.notify();
+                    this.notify_draft_changed(cx);
                 }
             },
         );
@@ -252,7 +338,46 @@ impl WizardView {
                     if this.disk_gb.read(cx).value() != this.last_auto_disk {
                         this.disk_edited = true;
                     }
-                    cx.notify();
+                    this.notify_draft_changed(cx);
+                }
+            },
+        );
+        // Bridge and local path participate in the same cached validation key as
+        // the other raw inputs. Without these subscriptions typing would leave
+        // Next/Create and preflight stale until an unrelated event caused a render.
+        let bridge_subscription = cx.subscribe_in(
+            &bridge,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.notify_draft_changed(cx);
+                }
+            },
+        );
+        let local_path_subscription = cx.subscribe_in(
+            &local_path,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.notify_draft_changed(cx);
+                }
+            },
+        );
+        let display_width_subscription = cx.subscribe_in(
+            &display_width,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.notify_draft_changed(cx);
+                }
+            },
+        );
+        let display_height_subscription = cx.subscribe_in(
+            &display_height,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.notify_draft_changed(cx);
                 }
             },
         );
@@ -290,6 +415,9 @@ impl WizardView {
             memory_gb,
             disk_gb,
             bridge,
+            display_auto: true,
+            display_width,
+            display_height,
             network,
             clipboard: ClipboardPolicy::Bidirectional,
             clipboard_images: false,
@@ -314,11 +442,16 @@ impl WizardView {
             image_notice: None,
             focus_handle,
             scroll: ScrollHandle::new(),
+            preflight_cache: RefCell::new(None),
             _subscriptions: vec![
                 subscription,
                 cpu_subscription,
                 memory_subscription,
                 disk_subscription,
+                bridge_subscription,
+                local_path_subscription,
+                display_width_subscription,
+                display_height_subscription,
             ],
         };
         // The catalog is read after the entity exists, so a slow or broken library
@@ -330,6 +463,11 @@ impl WizardView {
     /// Ask before discarding a draft. The OS close button is intercepted through
     /// `on_window_should_close`; Esc and the Cancel button call the same path.
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // CloseOverlay and the native close button share this entry. An existing
+        // dialog owns Esc first; never open a second confirmation beneath it.
+        if window.has_active_dialog(cx) {
+            return false;
+        }
         if self.saved {
             let _ = self
                 .parent_window
@@ -358,9 +496,11 @@ impl WizardView {
         false
     }
 
-    /// Show the discard confirmation. "Continue editing" is the safe default.
+    /// Show one discard confirmation only when no dialog already owns the window.
+    /// "Continue editing" remains the safe default action.
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.importing() {
+        let dialog_active = window.has_active_dialog(cx);
+        if !can_open_discard_dialog(self.busy, self.importing(), dialog_active) {
             return;
         }
         let parent_window = self.parent_window;
@@ -371,7 +511,7 @@ impl WizardView {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child("当前步骤的输入还没有保存。放弃后不会保存这台虚拟机。"),
@@ -419,8 +559,7 @@ impl WizardView {
         }
         self.reconcile_resources_for_guest(window, cx);
         self.reconcile_image_selection();
-        self.error = None;
-        cx.notify();
+        self.notify_draft_changed(cx);
     }
 
     /// Switch the architecture for non-macOS families. macOS never exposes this.
@@ -429,9 +568,23 @@ impl WizardView {
             self.arch = arch;
             self.reconcile_resources_for_guest(window, cx);
             self.reconcile_image_selection();
-            self.error = None;
-            cx.notify();
+            self.notify_draft_changed(cx);
         }
+    }
+
+    /// Clear stale validation and schedule a render after any draft edit. The
+    /// preflight key is compared on that render, so programmatic and typed edits
+    /// share one invalidation path without recomputing in the event callback.
+    fn notify_draft_changed(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Select automatic or fixed display sizing without discarding the remembered
+    /// dimensions, matching the config editor's non-destructive toggle behavior.
+    fn select_display_auto(&mut self, auto: bool, cx: &mut Context<Self>) {
+        self.display_auto = auto;
+        self.notify_draft_changed(cx);
     }
 
     /// Choose a network mode explicitly in step 3. This marks the field as
@@ -440,8 +593,7 @@ impl WizardView {
     fn select_network(&mut self, network: NetworkMode, cx: &mut Context<Self>) {
         self.network = network;
         self.network_edited = true;
-        self.error = None;
-        cx.notify();
+        self.notify_draft_changed(cx);
     }
 
     /// Reconcile the wizard draft after a family/arch change. Unedited fields
@@ -568,8 +720,7 @@ impl WizardView {
         self.selected_image = None;
         self.image_source = source;
         self.image_notice = None;
-        self.error = None;
-        cx.notify();
+        self.notify_draft_changed(cx);
     }
 
     /// Select a specific library image. Only callable for an applicable record.
@@ -577,8 +728,7 @@ impl WizardView {
         self.selected_image = Some(binding);
         self.image_source = ImageSource::Library;
         self.image_notice = None;
-        self.error = None;
-        cx.notify();
+        self.notify_draft_changed(cx);
     }
 
     /// Images that can install the currently selected guest.
@@ -640,7 +790,7 @@ impl WizardView {
                     _ => Some(UiError::new(
                         "TAOVM_WIZARD_IMAGE_REQUIRED",
                         "从镜像库选择一个与系统匹配的镜像",
-                        Some("也可以改为“稍后安装（仅保存配置）”"),
+                        Some("也可以改为“稍后选择镜像”"),
                     )),
                 }
             }
@@ -682,8 +832,10 @@ impl WizardView {
                             .update(cx, |state, cx| state.set_value(path, window, cx));
                         this.image_notice =
                             Some("已选择文件；点击“导入并选择”读取内容并计算 SHA-256".into());
+                        this.notify_draft_changed(cx);
+                    } else {
+                        cx.notify();
                     }
-                    cx.notify();
                 }
                 Ok(Ok(None)) => {}
                 Ok(Err(error)) => {
@@ -988,7 +1140,21 @@ impl WizardView {
             .with_clipboard_images(self.clipboard_images)
             .with_guest_tools(self.guest_tools)
             .with_ubuntu_tools_network(self.ubuntu_tools_network);
-        spec.display = taovm_domain::DisplayMode::Auto;
+        spec.display = if self.display_auto {
+            DisplayMode::Auto
+        } else {
+            let width =
+                parse_number::<u32>(self.display_width.read(cx).value().as_str(), "显示宽度")?;
+            let height =
+                parse_number::<u32>(self.display_height.read(cx).value().as_str(), "显示高度")?;
+            DisplayMode::fixed(width, height).map_err(|error| {
+                UiError::new(
+                    "TAOVM_WIZARD_DISPLAY",
+                    error.message().to_owned(),
+                    error.hint().map(str::to_owned),
+                )
+            })?
+        };
         // Only a real, applicable selection becomes a binding. "Later" leaves the
         // spec image-free, which the domain accepts and the store persists as an
         // absent field (compatible with P04 records).
@@ -1020,19 +1186,62 @@ impl WizardView {
         Ok(spec)
     }
 
-    /// Preflight is derived from the same candidate spec. The runtime and image
-    /// rows are warnings because this operation saves configuration only; they do
-    /// not turn into a fake install.
-    fn preflight(&self, cx: &App) -> Vec<Check> {
+    /// Snapshot every raw value that can change validation or the displayed
+    /// checks. This is cheap compared with candidate construction and ensures
+    /// programmatic and typed edits follow the same invalidation path.
+    fn preflight_key(&self, cx: &App) -> WizardPreflightKey {
+        WizardPreflightKey {
+            step: self.step,
+            family: self.family,
+            arch: self.arch,
+            name: self.name.read(cx).value().to_string(),
+            cpu: self.cpu.read(cx).value().to_string(),
+            memory_gb: self.memory_gb.read(cx).value().to_string(),
+            disk_gb: self.disk_gb.read(cx).value().to_string(),
+            bridge: self.bridge.read(cx).value().to_string(),
+            local_path: self.local_path.read(cx).value().to_string(),
+            display_auto: self.display_auto,
+            display_width: self.display_width.read(cx).value().to_string(),
+            display_height: self.display_height.read(cx).value().to_string(),
+            network: self.network.clone(),
+            clipboard: self.clipboard,
+            clipboard_images: self.clipboard_images,
+            guest_tools: self.guest_tools,
+            ubuntu_tools_network: self.ubuntu_tools_network,
+            image_source: self.image_source,
+            selected_image: self.selected_image.clone(),
+            selected_image_boot: self.selected_image_boot(),
+            selected_image_windows_media: self.selected_image_windows_media(),
+            importing: self.importing(),
+        }
+    }
+
+    /// Reuse one result across render frames and across the Step 4 body/footer.
+    /// Only a changed draft key or step invokes `compute_preflight` again.
+    fn preflight(&self, cx: &App) -> Rc<PreflightResult> {
+        let key = self.preflight_key(cx);
+        let mut cache = self.preflight_cache.borrow_mut();
+        Rc::clone(get_or_compute(&mut cache, key, || {
+            Rc::new(self.compute_preflight(cx))
+        }))
+    }
+
+    /// Build the candidate once and derive checks, summary data and all four
+    /// step gates from that same result. Runtime/image limitations remain warnings
+    /// unless they truly block the configuration operation.
+    fn compute_preflight(&self, cx: &App) -> PreflightResult {
         let mut checks = Vec::new();
+        let mut config_error = None;
         let spec = match self.build_spec(cx) {
             Ok(spec) => Some(spec),
             Err(error) => {
+                let message = error.message.to_string();
                 checks.push(Check {
                     label: "配置",
                     level: CheckLevel::Fail,
-                    detail: error.message.to_string(),
+                    detail: message.clone(),
                 });
+                config_error = Some(message);
                 None
             }
         };
@@ -1086,7 +1295,7 @@ impl WizardView {
                 _ => CheckLevel::Fail,
             },
             detail: match (&self.image_source, &self.selected_image) {
-                (ImageSource::Later, _) => "未选择镜像；本次只保存配置，不安装系统".to_owned(),
+                (ImageSource::Later, _) => "尚未选择镜像".to_owned(),
                 (_, Some(binding)) => format!(
                     "{} · {} · {} · {}{}{}",
                     binding.display_name,
@@ -1107,22 +1316,15 @@ impl WizardView {
             checks.push(Check {
                 label: "Windows 11 安装前置",
                 level: CheckLevel::Warn,
-                detail: "仅保存配置，不安装系统；Windows 11 x64 需要经核验的 UEFI 固件、Secure Boot 与 TPM 2.0 组件。当前 preview.3 仅含 Ubuntu EDK2，不能冒用为 Windows 固件；概览预检会列出缺口与下一步，不会把仅配置称可安装"
-                    .to_owned(),
+                detail: "安装前需核验 UEFI、Secure Boot 与 TPM 2.0。".to_owned(),
             });
         } else {
             checks.push(Check {
                 label: "运行环境",
                 level: CheckLevel::Warn,
-                detail: "尚未配置；保存后虚拟机保持已关机，安装或启动前需要先配置运行环境"
-                    .to_owned(),
+                detail: "安装或启动前需要配置运行环境".to_owned(),
             });
         }
-        checks.push(Check {
-            label: "目标磁盘",
-            level: CheckLevel::Pass,
-            detail: "不会创建或删除虚拟磁盘；已有目录不会被覆盖".to_owned(),
-        });
         if self.family == GuestFamily::Macos {
             checks.push(Check {
                 label: "许可与实验性",
@@ -1131,7 +1333,32 @@ impl WizardView {
                     .to_owned(),
             });
         }
-        checks
+        let image_error = self
+            .image_step_error()
+            .map(|error| error.message.to_string());
+        let final_error = checks
+            .iter()
+            .find(|check| check.level == CheckLevel::Fail)
+            .map(|check| check.detail.clone());
+        let can_advance = [
+            support != SupportLevel::Unsupported,
+            image_error.is_none(),
+            spec.is_some(),
+            final_error.is_none(),
+        ];
+        let step_errors = [
+            (support == SupportLevel::Unsupported)
+                .then(|| "当前宿主不支持所选系统与架构".to_owned()),
+            image_error,
+            config_error,
+            final_error,
+        ];
+        PreflightResult {
+            checks,
+            spec,
+            can_advance,
+            step_errors,
+        }
     }
 
     /// Persist the configuration. Success closes the wizard; failure keeps every
@@ -1209,7 +1436,12 @@ impl WizardView {
             .items_center()
             .gap_2()
             .child(components::themed_brand_mark(::gpui::rems(1.5), cx))
-            .child(div().text_size(px(13.)).font_semibold().child("新建虚拟机"))
+            .child(
+                div()
+                    .text_size(px(components::TEXT_CONTROL))
+                    .font_semibold()
+                    .child("新建虚拟机"),
+            )
             .into_any_element();
         titlebar::window_title_bar("wizard-titlebar", left, None, window, cx)
     }
@@ -1238,7 +1470,7 @@ impl WizardView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .font_semibold()
                             .text_color(if active || done {
                                 cx.theme().primary_foreground
@@ -1254,7 +1486,7 @@ impl WizardView {
                     .when(!narrow, |this| {
                         this.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .when(active, |this| this.font_semibold())
                                 .text_color(if active {
                                     cx.theme().foreground
@@ -1285,17 +1517,20 @@ impl Render for WizardView {
     /// the footer never moves off-screen.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = window.bounds().size.width < px(760.);
+        // Compute once per frame at most; the keyed cache usually makes this a
+        // cheap clone. Step 4 and its footer share this exact result.
+        let preflight = self.preflight(cx);
         let body = match self.step {
             0 => self.render_family_step(cx),
             1 => self.render_source_step(cx),
             2 => self.render_hardware_step(window, cx),
-            _ => self.render_confirm_step(cx),
+            _ => self.render_confirm_step(cx, &preflight),
         };
         let error = self.render_error(cx);
-        let fatal = self
-            .preflight(cx)
-            .iter()
-            .any(|check| check.level == CheckLevel::Fail);
+        let fatal = !preflight.can_advance[3];
+        let current_step = self.step.min(3);
+        let step_enabled = preflight.can_advance[current_step];
+        let step_error = preflight.step_errors[current_step].clone();
 
         let footer = h_flex()
             .w_full()
@@ -1331,14 +1566,14 @@ impl Render for WizardView {
                     .child(if self.step == 3 {
                         Button::new("wizard-save")
                             .primary()
-                            .label("保存配置")
-                            .disabled(self.busy || fatal)
+                            .label("创建虚拟机")
+                            .disabled(self.busy || self.importing() || fatal)
                             .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)))
                     } else {
                         Button::new("wizard-next")
                             .primary()
                             .label("下一步")
-                            .disabled(self.busy)
+                            .disabled(self.busy || self.importing() || !step_enabled)
                             .on_click(cx.listener(|this, _, window, cx| this.next(window, cx)))
                     }),
             );
@@ -1382,6 +1617,16 @@ impl Render for WizardView {
                             .pb_4()
                             .gap_4()
                             .when(self.error.is_some(), |this| this.child(error))
+                            .when(
+                                self.error.is_none() && !step_enabled && self.step < 3,
+                                |this| {
+                                    this.child(components::notice_panel(
+                                        cx,
+                                        "请检查当前步骤",
+                                        step_error.unwrap_or_else(|| "请检查当前输入。".to_owned()),
+                                    ))
+                                },
+                            )
                             .child(body),
                     ),
             )
@@ -1514,9 +1759,105 @@ fn text_input(
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestFamily, NetworkMode, NetworkScope, NewMachineDefaults, WizardEditedResources,
-        WizardResources, parse_number, reconcile_wizard_resources, suggest_name,
+        ClipboardPolicy, DEFAULT_ARCH, DEFAULT_FAMILY, GuestArch, GuestFamily, ImageSource,
+        KeyedCache, NetworkMode, NetworkScope, NewMachineDefaults, WizardEditedResources,
+        WizardPreflightKey, WizardResources, can_open_discard_dialog, get_or_compute, parse_number,
+        reconcile_wizard_resources, suggest_name,
     };
+    use std::cell::Cell;
+
+    /// The initial family/architecture must be the verified flagship path.
+    #[test]
+    fn wizard_defaults_to_the_verified_macos_arm64_path() {
+        assert_eq!(DEFAULT_FAMILY, GuestFamily::Macos);
+        assert_eq!(DEFAULT_ARCH, GuestArch::Aarch64);
+    }
+
+    /// Build the real cache key so bridge/local-path invalidation is tested,
+    /// not just an abstract integer standing in for those inputs.
+    fn preflight_key(bridge: &str, local_path: &str) -> WizardPreflightKey {
+        WizardPreflightKey {
+            step: 2,
+            family: DEFAULT_FAMILY,
+            arch: DEFAULT_ARCH,
+            name: "macOS 虚拟机".to_owned(),
+            cpu: "4".to_owned(),
+            memory_gb: "16".to_owned(),
+            disk_gb: "100".to_owned(),
+            bridge: bridge.to_owned(),
+            local_path: local_path.to_owned(),
+            display_auto: true,
+            display_width: "1280".to_owned(),
+            display_height: "800".to_owned(),
+            network: NetworkMode::Nat,
+            clipboard: ClipboardPolicy::Bidirectional,
+            clipboard_images: false,
+            guest_tools: true,
+            ubuntu_tools_network: false,
+            image_source: ImageSource::Later,
+            selected_image: None,
+            selected_image_boot: None,
+            selected_image_windows_media: None,
+            importing: false,
+        }
+    }
+
+    /// Identical keys share one computation; bridge, local path and step edits
+    /// each invalidate the cached result exactly once.
+    #[test]
+    fn preflight_cache_recomputes_only_when_the_draft_key_changes() {
+        let computations = Cell::new(0);
+        let mut cache: Option<KeyedCache<WizardPreflightKey, Vec<&str>>> = None;
+        let initial = preflight_key("Ethernet", "");
+
+        let first = get_or_compute(&mut cache, initial.clone(), || {
+            computations.set(computations.get() + 1);
+            vec!["first"]
+        });
+        assert_eq!(first, &vec!["first"]);
+        let second = get_or_compute(&mut cache, initial.clone(), || {
+            computations.set(computations.get() + 1);
+            vec!["stale"]
+        });
+        assert_eq!(second, &vec!["first"]);
+        assert_eq!(computations.get(), 1);
+
+        let bridge_changed = get_or_compute(&mut cache, preflight_key("Ethernet 2", ""), || {
+            computations.set(computations.get() + 1);
+            vec!["bridge"]
+        });
+        assert_eq!(bridge_changed, &vec!["bridge"]);
+        assert_eq!(computations.get(), 2);
+
+        let path_changed = get_or_compute(
+            &mut cache,
+            preflight_key("Ethernet 2", "C:\\images\\macos.ipsw"),
+            || {
+                computations.set(computations.get() + 1);
+                vec!["path"]
+            },
+        );
+        assert_eq!(path_changed, &vec!["path"]);
+        assert_eq!(computations.get(), 3);
+
+        let mut next_step = preflight_key("Ethernet 2", "C:\\images\\macos.ipsw");
+        next_step.step = 3;
+        let step_changed = get_or_compute(&mut cache, next_step, || {
+            computations.set(computations.get() + 1);
+            vec!["step"]
+        });
+        assert_eq!(step_changed, &vec!["step"]);
+        assert_eq!(computations.get(), 4);
+    }
+
+    /// Escape is idempotent while any dialog is active, including busy states.
+    #[test]
+    fn escape_never_stacks_a_second_discard_dialog() {
+        assert!(can_open_discard_dialog(false, false, false));
+        assert!(!can_open_discard_dialog(false, false, true));
+        assert!(!can_open_discard_dialog(true, false, false));
+        assert!(!can_open_discard_dialog(false, true, false));
+    }
 
     /// A family/arch change updates untouched fields from the resolved defaults,
     /// while explicit fields stay put unless a hard availability rule applies.

@@ -19,10 +19,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use taovm_domain::{
-    ClipboardPolicy, ConfigField, GuestFamily, LifecycleState, Machine, NetworkMode,
+    ChangeEffect, ClipboardPolicy, ConfigField, GuestFamily, LifecycleState, Machine, NetworkMode,
 };
 
 impl Workbench {
+    /// Render the four task-oriented groups with one dirty-state action bar.
+    /// Field applicability and effect badges come from the machine/domain state,
+    /// not from separate UI-only capability tables.
     pub(crate) fn render_config(
         &self,
         machine: &Machine,
@@ -35,24 +38,24 @@ impl Workbench {
                 .p_6()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child("正在准备配置…"),
                 )
                 .into_any_element();
         };
         let query = editor.search.read(cx).value().trim().to_lowercase();
-        let fields: Vec<FieldId> = if query.is_empty() {
-            FieldId::ALL
-                .into_iter()
-                .filter(|field| field.category() == editor.category)
-                .collect()
-        } else {
-            FieldId::ALL
-                .into_iter()
-                .filter(|field| field.matches(&query))
-                .collect()
-        };
+        let fields: Vec<FieldId> = FieldId::ALL
+            .into_iter()
+            .filter(|field| field.is_applicable(machine.spec().guest))
+            .filter(|field| {
+                if query.is_empty() {
+                    field.category() == editor.category
+                } else {
+                    field.matches(&query)
+                }
+            })
+            .collect();
 
         let narrow = metrics.narrow;
         // 三个派生值都直接来自 P04 状态：dirty 来自草稿与已提交 spec 的对比，
@@ -63,13 +66,12 @@ impl Workbench {
         let has_pending_records = !machine.pending().is_empty();
         let nav = self.render_config_nav(editor, &query, narrow, &pending_fields, cx);
 
-        let mut form = v_flex().flex_1().min_w_0().gap_3();
-        // 待应用对照与热更新限制放在字段之前：先看清“现在是什么、关机/重启后
-        // 会变成什么”，再看具体控件。两者都只展示已持久化或由领域推导的事实。
+        let mut form = v_flex().flex_1().min_w_0().gap_4();
+        // Pending values remain visible when present, but the old generic
+        // hot-update banner is gone; only constrained running fields get badges.
         if has_pending_records {
             form = form.child(self.render_pending_panel(machine, &pending, cx));
         }
-        form = form.child(self.render_effect_limits(machine, cx));
         form = form.child(
             h_flex()
                 .items_center()
@@ -79,7 +81,8 @@ impl Workbench {
                     v_flex()
                         .min_w_0()
                         .gap_1()
-                        .child(div().text_size(px(16.)).font_semibold().child(
+                        .child(components::section_heading(
+                            cx,
                             if query.is_empty() {
                                 editor.category.label().to_owned()
                             } else {
@@ -88,46 +91,25 @@ impl Workbench {
                         ))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    "保存时只提交实际变化的字段；运行中的延迟项会进入待生效列表。",
-                                ),
+                                .child("只提交实际变化；运行中的延迟项会单独标记。"),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_2()
-                        .when(dirty, |this| {
-                            this.child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(9999.))
-                                    .bg(cx.theme().warning.alpha(0.14))
-                                    .text_size(px(11.5))
-                                    .font_medium()
-                                    .text_color(cx.theme().warning)
-                                    .child("未保存"),
-                            )
-                        })
-                        .child(
-                            Button::new("config-save")
-                                .primary()
-                                .small()
-                                .label("保存")
-                                .disabled(self.busy.is_some() || !dirty)
-                                .when(!dirty, |this| this.tooltip("没有未保存的更改"))
-                                .when(self.busy.is_some(), |this| {
-                                    this.tooltip("请等待当前操作完成")
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.save_config(window, cx)),
-                                ),
-                        ),
-                ),
+                .when(dirty, |this| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(9999.))
+                            .bg(cx.theme().warning.alpha(0.14))
+                            .text_size(px(components::TEXT_CAPTION))
+                            .font_medium()
+                            .text_color(cx.theme().warning)
+                            .child("未保存"),
+                    )
+                }),
         );
         form = form.child(
             h_flex()
@@ -166,7 +148,7 @@ impl Workbench {
             if !query.is_empty() {
                 form = form.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .font_semibold()
                         .text_color(cx.theme().muted_foreground)
                         .child(field.category().label()),
@@ -175,39 +157,78 @@ impl Workbench {
             form = form.child(self.render_config_field(editor, field, &pending, cx));
         }
 
+        // The action bar stays visually anchored at the end of the form. The
+        // primary action and discard action appear together only for a dirty draft;
+        // recommendation remains a quiet, always-available secondary action.
         form = form.child(
             h_flex()
+                .w_full()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .pt_2()
+                .gap_3()
+                .mt_2()
+                .px_3()
+                .py_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().group_box)
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("config-recommended")
-                                .secondary()
-                                .small()
-                                .label("恢复推荐配置")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.restore_recommended_config(window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("config-reset")
-                                .ghost()
-                                .small()
-                                .label("放弃更改")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.reset_config_draft(window, cx)
-                                })),
-                        ),
+                    Button::new("config-recommended")
+                        .ghost()
+                        .small()
+                        .label("恢复推荐配置")
+                        .disabled(self.busy.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.restore_recommended_config(window, cx)
+                        })),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().muted_foreground)
-                        .child("变更保存到本机数据；运行中的延迟项在下次启动生效"),
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
+                                .text_color(if dirty {
+                                    cx.theme().warning
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(if dirty {
+                                    "有未保存的更改"
+                                } else {
+                                    "所有更改已保存"
+                                }),
+                        )
+                        .when(dirty, |this| {
+                            this.child(
+                                Button::new("config-reset")
+                                    .ghost()
+                                    .small()
+                                    .label("放弃更改")
+                                    .disabled(self.busy.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_config_draft(window, cx)
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("config-save")
+                                .primary()
+                                .small()
+                                .label("保存更改")
+                                .disabled(self.busy.is_some() || !dirty)
+                                .when(!dirty, |this| this.tooltip("没有未保存的更改"))
+                                .when(self.busy.is_some(), |this| {
+                                    this.tooltip("请等待当前操作完成")
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.save_config(window, cx)),
+                                ),
+                        ),
                 ),
         );
 
@@ -283,7 +304,7 @@ impl Workbench {
                 .rounded(px(10.))
                 .border_1()
                 .border_color(cx.theme().border)
-                .bg(cx.theme().popover)
+                .bg(cx.theme().group_box)
                 .children(buttons)
                 .into_any_element()
         }
@@ -302,8 +323,9 @@ impl Workbench {
         pending: &[model::PendingRow],
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let details_open = self.config_limits_open;
         let mut rows = v_flex().w_full().gap_1();
-        if !pending.is_empty() {
+        if !pending.is_empty() && details_open {
             rows = rows.child(
                 h_flex()
                     .w_full()
@@ -312,7 +334,7 @@ impl Workbench {
                         div()
                             .w(px(96.))
                             .flex_shrink_0()
-                            .text_size(px(11.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
                             .child("配置项"),
@@ -321,7 +343,7 @@ impl Workbench {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
                             .child("当前值"),
@@ -330,7 +352,7 @@ impl Workbench {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
                             .child("待应用（下次启动）"),
@@ -349,7 +371,7 @@ impl Workbench {
                             div()
                                 .w(px(96.))
                                 .flex_shrink_0()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
                                 .child(row.field.label()),
@@ -359,7 +381,7 @@ impl Workbench {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(row.current.clone()),
                         )
@@ -368,7 +390,7 @@ impl Workbench {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .font_medium()
                                 .text_color(cx.theme().ring)
                                 .child(row.pending.clone()),
@@ -458,6 +480,19 @@ impl Workbench {
             LifecycleState::Starting | LifecycleState::Stopping
         );
         let mut actions = h_flex().items_center().gap_2();
+        if !pending.is_empty() {
+            actions = actions.child(
+                Button::new("config-limits-toggle")
+                    .ghost()
+                    .small()
+                    .label(if details_open {
+                        "收起对照"
+                    } else {
+                        "查看对照"
+                    })
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_config_limits(cx))),
+            );
+        }
         if applying {
             actions = actions.child(
                 Button::new("config-cancel-pending-restart")
@@ -509,7 +544,7 @@ impl Workbench {
             );
         }
         let panel = components::notice_panel(cx, title, body)
-            .when(!pending.is_empty(), |this| this.child(rows))
+            .when(!pending.is_empty() && details_open, |this| this.child(rows))
             .child(
                 v_flex()
                     .w_full()
@@ -517,8 +552,8 @@ impl Workbench {
                     .child(
                         div()
                             .min_w_0()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
+                            .text_size(px(components::TEXT_CAPTION))
+                            .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(status_text),
                     )
@@ -527,101 +562,26 @@ impl Workbench {
         panel.into_any_element()
     }
 
-    /// 热更新限制：首屏只放一行贴合当前状态的摘要，逐项分类收进可展开的详情。
-    ///
-    /// 这段说明长期独占首屏高度，会把手头的配置控件挤到折叠线以下。摘要只讲
-    /// 数量与当前状态，逐项字段标识（生效时机徽标）仍在每个字段行上；详情里
-    /// 才按领域 `ConfigField::effect()` 分组列出字段名，不再重复大段说明。
-    fn render_effect_limits(&self, machine: &Machine, cx: &mut Context<Self>) -> AnyElement {
-        let groups = model::effect_groups();
-        let summary = model::effect_summary(machine.state().is_active());
-        let open = self.config_limits_open;
-        let mut details = v_flex().w_full().gap_1();
-        for (effect, labels) in &groups {
-            details = details.child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(components::effect_badge(cx, *effect))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(labels.join("、")),
-                    ),
-            );
-        }
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(summary),
-                    )
-                    .child(
-                        Button::new("config-limits-toggle")
-                            .ghost()
-                            .small()
-                            .label(if open { "收起详情" } else { "详情" })
-                            .tooltip("按生效时机列出各项配置")
-                            .on_click(
-                                cx.listener(|this, _, _window, cx| this.toggle_config_limits(cx)),
-                            ),
-                    ),
-            )
-            .when(open, |this| {
-                this.child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .p_2()
-                        .rounded(px(8.))
-                        .bg(cx.theme().muted)
-                        .child(details)
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .line_height(px(16.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    "“立即生效”仅指写入当前配置；实际剪贴板同步仍需来宾 Tools 与会话。",
-                                ),
-                        ),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// One field row with the domain effect badge and the appropriate control.
-    ///
-    /// A field with a deferred value also shows its own current → pending pair, so a
-    /// user editing memory does not have to scroll up to the summary table to see
-    /// which value is currently active.
+    /// Render one field, or the quiet shares link without a card wrapper.
+    /// Effect badges are limited to constraints that apply to a running VM;
+    /// stopped machines see the controls without a wall of timing badges.
     fn render_config_field(
         &self,
         editor: &ConfigEditor,
         field: FieldId,
         pending: &[model::PendingRow],
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let label = field.label();
         let effect = field.effect();
         let help = field.help();
         let locked = self.config_field_locked(field.config_field());
         let deferred = pending.iter().find(|row| row.field == field.config_field());
+        let running = self
+            .selected_machine()
+            .is_some_and(|machine| machine.state().is_active());
+        let show_effect =
+            running && (locked || deferred.is_some() || effect != ChangeEffect::Immediate);
 
         let control: AnyElement = match field {
             FieldId::Name => Input::new(&editor.name).small().w_full().into_any_element(),
@@ -743,13 +703,10 @@ impl Workbench {
                     let preferred = network_scope.preferred_mode().label();
                     controls = controls.child(
                         div()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
+                            .text_size(px(components::TEXT_CAPTION))
+                            .line_height(px(18.))
                             .text_color(cx.theme().danger)
-                            .child(format!(
-                                "当前网络模式不被该系统的运行引擎支持；请改为「{preferred}」。\
-                                 其它字段仍可保存，已有磁盘/安装无需重建。"
-                            )),
+                            .child(format!("当前模式不受支持，请改为「{preferred}」。")),
                     );
                 }
                 if matches!(editor.network, NetworkMode::Bridged { .. }) {
@@ -801,9 +758,9 @@ impl Workbench {
                 if editor.forwards.is_empty() {
                     controls = controls.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
-                            .child("未配置端口转发；默认不开放任何入站端口"),
+                            .child("未配置端口转发。"),
                     );
                 }
                 for (index, forward) in editor.forwards.iter().enumerate() {
@@ -818,7 +775,7 @@ impl Workbench {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
                                     .child("127.0.0.1 :"),
                             )
@@ -843,8 +800,8 @@ impl Workbench {
                                     .icon(IconName::Delete)
                                     .tooltip("移除端口转发")
                                     .disabled(locked)
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.remove_config_forward(index, cx)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.remove_config_forward(index, window, cx)
                                     })),
                             ),
                     );
@@ -867,12 +824,12 @@ impl Workbench {
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(if matches!(editor.network, NetworkMode::Nat) {
-                                    "宿主端口固定且不能重复；启动前会真实绑定检查冲突"
+                                    "仅回环地址；启动前检查端口冲突"
                                 } else {
-                                    "当前网络模式不支持转发；改回 NAT 后再配置"
+                                    "仅 NAT 支持端口转发"
                                 }),
                         ),
                 );
@@ -880,83 +837,48 @@ impl Workbench {
             }
             FieldId::Shares => {
                 let machine_id = editor.machine_id;
-                let mut shares = v_flex().w_full().max_w(px(420.)).items_end().gap_2();
-                if editor.shares.is_empty() {
-                    shares = shares.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("未配置共享目录"),
-                    );
-                }
-                for (index, share) in editor.shares.iter().enumerate() {
-                    shares = shares.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .p_2()
-                            .rounded(px(7.))
-                            .bg(cx.theme().muted)
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .py_1()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap_0p5()
                             .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_medium()
-                                            .child(share.guest_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.5))
-                                            .font_family("Cascadia Mono")
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(share.host_path.clone()),
-                                    ),
+                                div()
+                                    .text_size(px(components::TEXT_CONTROL))
+                                    .font_medium()
+                                    .child("共享文件夹"),
                             )
                             .child(
-                                Button::new(format!("share-remove-{index}"))
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::Delete)
-                                    .tooltip("移除共享目录")
-                                    .accessibility_label("移除共享目录")
-                                    .disabled(locked)
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.remove_config_share(index, cx)
-                                    })),
+                                div()
+                                    .text_size(px(components::TEXT_CAPTION))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("目录、权限与撤销访问都在「互通」页管理"),
                             ),
-                    );
-                }
-                shares = shares.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child("移除这里只改配置，不会撤销已确认的共享。"),
-                );
-                shares = shares.child(
-                    Button::new("share-open-page")
-                        .secondary()
-                        .small()
-                        .label("前往「互通」页添加")
-                        .tooltip("在「互通」页的共享文件夹区选择目录并确认；检查目录不等于授权")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.select_machine_for_destination(
-                                machine_id,
-                                WorkspacePage::Machines,
-                                DetailTab::Interop,
-                                window,
-                                cx,
-                            ) {
-                                this.set_tab(DetailTab::Interop, window, cx);
-                            }
-                        })),
-                );
-                shares.into_any_element()
+                    )
+                    .child(
+                        Button::new("share-open-page")
+                            .ghost()
+                            .small()
+                            .label("管理共享文件夹")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.select_machine_for_destination(
+                                    machine_id,
+                                    WorkspacePage::Machines,
+                                    DetailTab::Interop,
+                                    window,
+                                    cx,
+                                ) {
+                                    this.set_tab(DetailTab::Interop, window, cx);
+                                }
+                            })),
+                    )
+                    .into_any_element()
             }
             FieldId::Tools => {
                 let enabled = editor.guest_tools;
@@ -979,7 +901,8 @@ impl Workbench {
                         && machine.spec().guest.arch == taovm_domain::GuestArch::X86_64
                 });
                 if !supported {
-                    readonly_value(cx, "不适用（仅 Ubuntu x86_64）".to_owned())
+                    // The field filter normally removes this row entirely.
+                    div().into_any_element()
                 } else if !editor.guest_tools {
                     // 领域不变量要求受限通道位必须与 Tools 同时启用；关闭 Tools
                     // 时禁止仅打开网络位，避免以后重新开启 Tools 自动带入网络。
@@ -1002,12 +925,7 @@ impl Workbench {
                 let text = self
                     .selected_machine()
                     .map(|machine| {
-                        if machine.spec().guest.family != GuestFamily::Macos {
-                            // Firmware/runtime locks are the macOS IPSW chain;
-                            // Linux/Windows must not be offered a Stambha or
-                            // EFI binding they cannot use.
-                            "不适用（当前系统安装尚未接入）".to_owned()
-                        } else if machine.runtime().is_some() {
+                        if machine.runtime().is_some() {
                             "由运行环境管理".to_owned()
                         } else {
                             "尚未绑定运行时".to_owned()
@@ -1018,14 +936,19 @@ impl Workbench {
             }
         };
 
+        // Shares is a navigation link, not another dead-end settings card.
+        if field == FieldId::Shares {
+            return control;
+        }
+
         v_flex()
             .w_full()
             .gap_2()
-            .p_3()
+            .p_4()
             .rounded(px(10.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
+            .bg(cx.theme().group_box)
             .child(
                 h_flex()
                     .flex_wrap()
@@ -1040,13 +963,20 @@ impl Workbench {
                                 h_flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(div().text_size(px(12.)).font_semibold().child(label))
-                                    .child(components::effect_badge(cx, effect)),
+                                    .child(
+                                        div()
+                                            .text_size(px(components::TEXT_CONTROL))
+                                            .font_semibold()
+                                            .child(label),
+                                    )
+                                    .when(show_effect, |this| {
+                                        this.child(components::effect_badge(cx, effect))
+                                    }),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(17.))
+                                    .text_size(px(components::TEXT_CAPTION))
+                                    .line_height(px(18.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(help),
                             ),
@@ -1057,8 +987,8 @@ impl Workbench {
                 this.child(
                     div()
                         .w_full()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .text_size(px(components::TEXT_CAPTION))
+                        .line_height(px(18.))
                         .text_color(cx.theme().warning)
                         .child("运行中不可修改：当前引擎不会在下次启动应用此项；请先正常关机后再编辑。"),
                 )
@@ -1071,8 +1001,8 @@ impl Workbench {
                         .py_1()
                         .rounded(px(6.))
                         .bg(cx.theme().muted)
-                        .text_size(px(11.5))
-                        .line_height(px(17.))
+                        .text_size(px(components::TEXT_CAPTION))
+                        .line_height(px(18.))
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
                             "当前 {} · 待应用（下次启动） {}",
@@ -1080,6 +1010,7 @@ impl Workbench {
                         )),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -1094,6 +1025,8 @@ pub(super) fn category_has_pending(category: ConfigCategory, pending: &[ConfigFi
         .any(|field| field.category() == category && pending.contains(&field.config_field()))
 }
 
+/// Read-only values use the same control typography as editable fields so the
+/// form does not imply that an immutable value is a disabled input.
 fn readonly_value(cx: &App, text: String) -> AnyElement {
     div()
         .w_full()
@@ -1104,16 +1037,16 @@ fn readonly_value(cx: &App, text: String) -> AnyElement {
         .bg(cx.theme().muted)
         .border_1()
         .border_color(cx.theme().border)
-        .text_size(px(12.))
+        .text_size(px(components::TEXT_CONTROL))
         .text_color(cx.theme().muted_foreground)
         .child(text)
         .into_any_element()
 }
 
-/// Small unit/suffix label.
+/// Units stay at the readable caption size instead of shrinking below 12px.
 fn suffix(cx: &App, text: &'static str) -> impl IntoElement {
     div()
-        .text_size(px(11.5))
+        .text_size(px(components::TEXT_CAPTION))
         .text_color(cx.theme().muted_foreground)
         .child(text)
 }
@@ -1128,10 +1061,15 @@ mod tests {
     #[test]
     fn pending_dot_follows_the_field_category_mapping() {
         let pending = [ConfigField::MemoryMib, ConfigField::CpuCount];
-        assert!(category_has_pending(ConfigCategory::Memory, &pending));
-        assert!(category_has_pending(ConfigCategory::Cpu, &pending));
-        assert!(!category_has_pending(ConfigCategory::Network, &pending));
-        assert!(!category_has_pending(ConfigCategory::Advanced, &pending));
-        assert!(!category_has_pending(ConfigCategory::Memory, &[]));
+        assert!(category_has_pending(ConfigCategory::Hardware, &pending));
+        assert!(!category_has_pending(
+            ConfigCategory::DisplayAndNetwork,
+            &pending
+        ));
+        assert!(!category_has_pending(
+            ConfigCategory::IntegrationAndAdvanced,
+            &pending
+        ));
+        assert!(!category_has_pending(ConfigCategory::Hardware, &[]));
     }
 }
