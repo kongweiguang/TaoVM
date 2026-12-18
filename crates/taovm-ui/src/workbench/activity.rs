@@ -8,7 +8,7 @@
 //!   错误，不清空成“没有记录”误导用户；
 //! - 页面不自己拼接任何数据库 detail，只展示应用层封闭类型的中文文案和稳定码。
 
-use super::Workbench;
+use super::{Workbench, dialog_surface};
 use crate::components;
 use crate::error::UiError;
 use ::gpui::{
@@ -401,6 +401,7 @@ impl Workbench {
         let width = super::dialog_width(window.bounds().size.width, 720.);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             // Dialog builders receive &mut App. Updating through the weak entity
             // gives the existing renderer its proper Context<Workbench> without
             // making the dialog a second owner of activity state.
@@ -461,6 +462,7 @@ impl Workbench {
         let width = super::dialog_width(window.bounds().size.width, 620.);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let (entries, loading, error) = weak
                 .upgrade()
                 .map(|entity| {

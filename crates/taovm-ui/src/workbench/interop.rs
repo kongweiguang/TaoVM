@@ -321,26 +321,32 @@ impl InteropPanel {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// 失去授权后立即丢弃配对码。
+    /// 失去授权后立即丢弃配对码和旧授权状态。
     ///
     /// 虚拟机停止或 Tools 被关闭时，配对窗口已经不可能完成：继续显示倒计时
     /// 等于宣称一个仍然有效的授权。这里不等适配器超时，也不要求用户刷新。
-    /// 返回是否真的清掉了配对码，供调用方决定是否重绘。
+    /// 刚读到的、与当前停止状态一致的快照只是展示事实，必须保留，否则每一帧
+    /// 都会清空它并重新发起读取。返回是否真的失效了旧状态，供调用方决定是否重绘。
     pub(super) fn drop_code_without_authority(&mut self, machine: &Machine) -> bool {
         if pairing_authorized(machine.state(), machine.spec().guest_tools) {
             // 已确认的凭据消失会由刷新后的快照（can_begin_pairing=false）
             // 处理；这里只看不需要远端事实的两个开关。
             return false;
         }
-        let had_credentials = self.code.is_some()
-            || self.snapshot.is_some()
+        let has_live_credentials = self.code.is_some()
             || self.confirm.is_some()
             || self.exec_risk_ack.is_some()
             || self.pending_poll_started.is_some();
-        if had_credentials {
+        let has_stale_snapshot = self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.lifecycle != machine.state()
+                || snapshot.channel.listening
+                || snapshot.can_begin_pairing
+        });
+        let should_invalidate = has_live_credentials || has_stale_snapshot;
+        if should_invalidate {
             self.invalidate_stale();
         }
-        had_credentials
+        should_invalidate
     }
 
     /// Temporary focus refresh uses stale-while-revalidate: retain the last
@@ -2251,6 +2257,61 @@ mod tests {
         let generation = panel.begin();
         assert!(!panel.apply_snapshot_read(generation, Ok(running), old_stamp, Some(&cached)));
         assert!(panel.needs_refresh(&cached));
+    }
+
+    /// A freshly read stopped snapshot is display state, not a live credential.
+    /// Repeated render-time authority checks must retain it so the ensure path
+    /// neither blanks the calm stopped UI nor starts another fetch every frame.
+    #[test]
+    fn stopped_snapshot_survives_authority_checks_without_refetch() {
+        let machine = stopped_machine();
+        let mut panel = InteropPanel::default();
+        panel.select_machine(machine.id());
+        let mut stopped = snapshot_for(machine.id());
+        stopped.lifecycle = LifecycleState::Stopped;
+        stopped.can_begin_pairing = false;
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(stopped), None));
+        let settled_generation = panel.generation;
+
+        for _ in 0..3 {
+            assert!(!panel.drop_code_without_authority(&machine));
+            assert!(!panel.needs_refresh(&machine));
+            assert!(!panel.refresh_requested());
+            assert!(panel.snapshot.is_some());
+            assert!(!panel.loading);
+            assert_eq!(panel.generation, settled_generation);
+        }
+    }
+
+    /// Keeping a calm stopped snapshot must not weaken revocation: a stale
+    /// running/authorized snapshot or a real pairing code is still destroyed.
+    #[test]
+    fn stopped_machine_still_invalidates_live_or_stale_authority() {
+        let machine = stopped_machine();
+        let mut stale = InteropPanel::default();
+        stale.select_machine(machine.id());
+        let generation = stale.begin();
+        assert!(stale.apply(generation, Ok(snapshot_for(machine.id())), None));
+        assert!(stale.drop_code_without_authority(&machine));
+        assert!(stale.snapshot.is_none());
+
+        let mut credentialed = InteropPanel::default();
+        credentialed.select_machine(machine.id());
+        let mut stopped = snapshot_for(machine.id());
+        stopped.lifecycle = LifecycleState::Stopped;
+        stopped.can_begin_pairing = false;
+        let generation = credentialed.begin();
+        assert!(credentialed.apply(generation, Ok(stopped), None));
+        credentialed.code = Some(GuestPairingCode {
+            hex: "ab".repeat(32),
+            grouped: "abab".to_owned(),
+            expires_in_ms: 60_000,
+            attempts_left: 3,
+        });
+        assert!(credentialed.drop_code_without_authority(&machine));
+        assert!(credentialed.snapshot.is_none());
+        assert!(credentialed.code.is_none());
     }
 
     /// 虚拟机生命周期变了，旧快照必须被标记为需要重新读取。

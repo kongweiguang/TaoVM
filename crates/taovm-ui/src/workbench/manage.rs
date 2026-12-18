@@ -9,7 +9,7 @@
 //!   用户输入完整机器名称并确认后，才把一次性令牌交给后端执行；
 //! - 控制通道/MCP 不经过本模块，也不能自动确认。
 
-use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench};
+use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench, dialog_surface};
 use crate::components;
 use ::gpui::{App, Context, IntoElement, ParentElement as _, Styled as _, Window, div, px};
 use gpui_kit::component::{
@@ -298,6 +298,7 @@ impl Workbench {
         let plan_for_button = plan.clone();
         let expected_for_button = expected_name.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let _ = &_validation_subscription;
             let mut body = v_flex().gap_3().w_full();
             if !can_delete {

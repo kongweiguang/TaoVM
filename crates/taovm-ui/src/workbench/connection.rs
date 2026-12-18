@@ -840,11 +840,8 @@ pub(super) fn relative_time(at: Timestamp) -> String {
 
 impl Workbench {
     /// 渲染连接页。所有事实来自应用快照；任何未确认状态都显示原因。
-    pub(super) fn render_connection(
-        &self,
-        machine: &Machine,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// 页面只保留用户相关的连接状态与操作，不追加机器身份或运行代次页脚。
+    pub(super) fn render_connection(&self, cx: &mut Context<Self>) -> AnyElement {
         let error = self.connection.error.clone();
         let failed = matches!(&self.connection.load.state, LoadState::Failed(_));
         let Some(form) = self.connection.form.as_ref() else {
@@ -1451,25 +1448,7 @@ impl Workbench {
             page = page.child(notes);
         }
 
-        // 机器信息：让用户确认本页对应哪台机器、哪一代运行。
-        page.child(
-            div()
-                .text_size(px(components::TEXT_CAPTION))
-                .text_color(cx.theme().muted_foreground)
-                .child(format!(
-                    "{} · {} · 运行代次 {}",
-                    machine.name().as_str(),
-                    machine.spec().guest,
-                    machine
-                        .session()
-                        .filter(|session| session.is_verified())
-                        .map_or_else(
-                            || "未验证".to_owned(),
-                            |session| session.generation().to_string()
-                        )
-                )),
-        )
-        .into_any_element()
+        page.into_any_element()
     }
 }
 

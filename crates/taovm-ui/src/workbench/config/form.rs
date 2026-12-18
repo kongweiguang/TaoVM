@@ -10,6 +10,7 @@ use crate::{
     model::{self, LayoutMetrics},
 };
 use ::gpui::{AnyElement, App, Context, IntoElement, ParentElement as _, Styled as _, div, px};
+use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -77,25 +78,14 @@ impl Workbench {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap_1()
-                        .child(components::section_heading(
-                            cx,
-                            if query.is_empty() {
-                                editor.category.label().to_owned()
-                            } else {
-                                format!("搜索结果 · {}", machine.name().as_str())
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(components::TEXT_CAPTION))
-                                .text_color(cx.theme().muted_foreground)
-                                .child("只提交实际变化；运行中的延迟项会单独标记。"),
-                        ),
-                )
+                .child(components::section_heading(
+                    cx,
+                    if query.is_empty() {
+                        editor.category.label().to_owned()
+                    } else {
+                        format!("搜索结果 · {}", machine.name().as_str())
+                    },
+                ))
                 .when(dirty, |this| {
                     this.child(
                         div()
@@ -252,8 +242,8 @@ impl Workbench {
         }
     }
 
-    /// 配置分类导航。宽窗竖排、窄窗横向换行，两者共用同一组按钮、选中态与
-    /// 同一份分类表，避免分叉出两套导航行为。
+    /// 配置分类导航。宽窗竖排、窄窗横向换行，两者复用 Settings 的左对齐
+    /// 图标行、选中态与同一份分类表，避免分叉出两套导航行为或居中标签。
     fn render_config_nav(
         &self,
         editor: &ConfigEditor,
@@ -269,23 +259,25 @@ impl Workbench {
             // 不会出现“导航上有圆点、列表里找不到对应项”。
             let deferred = category_has_pending(category, pending);
             buttons.push(
-                Button::new(format!("config-cat-{}", category.label()))
-                    .ghost()
-                    .small()
-                    .when(!narrow, |this| this.w_full().justify_start())
-                    .label(category.label())
-                    .accessibility_label(if deferred {
-                        format!("{}，有待应用更改", category.label())
-                    } else {
-                        category.label().to_owned()
-                    })
-                    .when(deferred, |this| {
-                        this.child(div().size(px(5.)).rounded(px(2.5)).bg(cx.theme().warning))
-                    })
-                    .selected(selected(category))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_config_category(category, window, cx)
-                    })),
+                components::navigation_row(
+                    format!("config-cat-{}", category.label()),
+                    config_category_icon(category),
+                    category.label(),
+                    selected(category),
+                    cx,
+                )
+                .when(narrow, |this| this.w_auto())
+                .accessibility_label(if deferred {
+                    format!("{}，有待应用更改", category.label())
+                } else {
+                    category.label().to_owned()
+                })
+                .when(deferred, |this| {
+                    this.child(div().size(px(5.)).rounded(px(2.5)).bg(cx.theme().warning))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_config_category(category, window, cx)
+                })),
             );
         }
         if narrow {
@@ -1014,6 +1006,18 @@ impl Workbench {
     }
 }
 
+/// Give each Config category the same fixed leading icon lane as Settings.
+/// Keeping the mapping beside the shared navigation row prevents a return to
+/// Kit Button's centered label-only content during future form edits.
+fn config_category_icon(category: ConfigCategory) -> AssetIconName {
+    match category {
+        ConfigCategory::General => AssetIconName::Settings2,
+        ConfigCategory::Hardware => AssetIconName::Cpu,
+        ConfigCategory::DisplayAndNetwork => AssetIconName::Monitor,
+        ConfigCategory::IntegrationAndAdvanced => AssetIconName::Cable,
+    }
+}
+
 /// 分类是否含待生效字段。
 ///
 /// 导航圆点与字段行的“当前/待应用”提示都调用这里，避免两处各写一遍匹配逻辑后
@@ -1055,6 +1059,27 @@ fn suffix(cx: &App, text: &'static str) -> impl IntoElement {
 mod tests {
     use super::*;
     use taovm_domain::ConfigField;
+
+    /// Every category keeps a deliberate icon in the shared left-aligned row.
+    #[test]
+    fn config_categories_have_navigation_icons() {
+        assert!(matches!(
+            config_category_icon(ConfigCategory::General),
+            AssetIconName::Settings2
+        ));
+        assert!(matches!(
+            config_category_icon(ConfigCategory::Hardware),
+            AssetIconName::Cpu
+        ));
+        assert!(matches!(
+            config_category_icon(ConfigCategory::DisplayAndNetwork),
+            AssetIconName::Monitor
+        ));
+        assert!(matches!(
+            config_category_icon(ConfigCategory::IntegrationAndAdvanced),
+            AssetIconName::Cable
+        ));
+    }
 
     /// 待应用圆点只能出现在真正含有待生效字段的分类上，而且字段必须能对应到
     /// 它是哪个分类的——这条映射错一位，导航就会提示错误的分类。

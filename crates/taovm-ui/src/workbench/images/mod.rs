@@ -16,7 +16,9 @@
 
 mod worker;
 
-use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench, dialog_width};
+use super::{
+    BusyKind, RetryAction, ShownError, ToastKind, Workbench, dialog_surface, dialog_width,
+};
 use crate::components;
 use crate::error::UiError;
 use crate::model;
@@ -979,6 +981,7 @@ impl Workbench {
             .map_or("不限速", |preset| preset.label);
         let max_gb = IMAGE_DOWNLOAD_MAX_BYTES / (1024 * 1024 * 1024);
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             let request_for_confirm = request.clone();
             dialog.title("下载镜像").width(width).child(
@@ -1058,6 +1061,7 @@ impl Workbench {
         let width = dialog_width(window.bounds().size.width, 460.);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             dialog.title("取消下载").width(width).child(
                 v_flex()
@@ -1127,6 +1131,7 @@ impl Workbench {
         let width = dialog_width(window.bounds().size.width, 460.);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             let request = request.clone();
             dialog.title("删除未完成的下载").width(width).child(
@@ -1384,6 +1389,7 @@ impl Workbench {
         let weak = cx.entity().downgrade();
         let name = request.file_name.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             let request = request.clone();
             dialog.title("删除未完成的下载").width(width).child(
@@ -1442,6 +1448,7 @@ impl Workbench {
         let weak = cx.entity().downgrade();
         let name = request.file_name.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             let request = request.clone();
             dialog.title("保留未完成的下载").width(width).child(
@@ -1668,6 +1675,7 @@ impl Workbench {
         let width = dialog_width(window.bounds().size.width, 460.);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             dialog.title("移除安装镜像绑定").width(width).child(
                 v_flex()
@@ -2097,6 +2105,7 @@ impl Workbench {
         let expected_for_confirm = expected.clone();
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             let expected_for_button = expected_for_confirm.clone();
             dialog.title("重新校验镜像").width(width).child(
@@ -2246,6 +2255,7 @@ impl Workbench {
         let in_use = !machines.is_empty();
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             let body = if in_use {
                 format!(
@@ -2304,6 +2314,7 @@ impl Workbench {
         let width = dialog_width(window.bounds().size.width, 480.);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             dialog.title("移除损坏的镜像引用").width(width).child(
                 v_flex()
@@ -2378,6 +2389,7 @@ impl Workbench {
     pub(super) fn open_official_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = dialog_width(window.bounds().size.width, 560.);
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let mut body = v_flex().gap_2();
             for source in OFFICIAL_IMAGE_SOURCES {
                 body = body.child(

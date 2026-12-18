@@ -7,7 +7,10 @@
 //! storage diagnostics use real backend facts. Placeholder categories and
 //! decorative controls are deliberately absent.
 
-use crate::{actions::CloseOverlay, components, error::UiError, shortcuts, titlebar};
+use crate::{
+    actions::CloseOverlay, components, error::UiError, shortcuts, titlebar,
+    workbench::dialog_surface,
+};
 use ::gpui::{
     AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, px,
@@ -810,6 +813,7 @@ impl SettingsView {
         let can_save = self.parsed_defaults(cx).is_ok();
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let save_weak = weak.clone();
             let discard_weak = weak.clone();
             dialog.title("保存默认配置更改？").width(px(440.)).child(

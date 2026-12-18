@@ -23,10 +23,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use taovm_domain::{Machine, Timestamp};
+use taovm_domain::{GuestArch, GuestFamily, Machine, Timestamp};
 
 mod installation;
 mod pages;
+
+use installation::{ReadyInstallationPresentation, ready_installation_presentation};
 
 impl Workbench {
     /// Compose the page header, optional tabs, and the only scrolling container.
@@ -283,11 +285,12 @@ impl Workbench {
             _ if install_running => cx.theme().primary,
             _ => components::status_color(cx, state),
         };
-        let description = if machine.spec().description.is_empty() {
-            format!("{} · {}", family.label(), machine.spec().guest.arch.label())
-        } else {
-            machine.spec().description.clone()
-        };
+        let metadata = machine_header_metadata(
+            status_label,
+            family,
+            machine.spec().guest.arch,
+            &machine.spec().description,
+        );
 
         // Select exactly one primary action. In particular, a running VM does
         // not get a second desktop button beside a second lifecycle button.
@@ -407,23 +410,19 @@ impl Workbench {
                             )
                             .child(
                                 h_flex()
+                                    .min_w_0()
                                     .items_center()
                                     .gap_1p5()
                                     .child(components::status_dot(status_color))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .max_w(px(620.))
+                                            .truncate()
                                             .text_size(px(components::TEXT_CAPTION))
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(status_label),
+                                            .child(metadata),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(620.))
-                                    .truncate()
-                                    .text_size(px(components::TEXT_CAPTION))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(description),
                             ),
                     ),
             )
@@ -642,7 +641,7 @@ impl Workbench {
             .child(self.render_shares(machine, cx))
             .child(components::hairline(cx))
             .child(components::section_heading(cx, "SSH / Kerminal"))
-            .child(self.render_connection(machine, cx))
+            .child(self.render_connection(cx))
             .into_any_element()
     }
 
@@ -965,7 +964,18 @@ SHA-256：{}
                     )),
             );
 
-        let preview = if machine.spec().guest.family == taovm_domain::GuestFamily::Linux {
+        let ready_presentation = if spec.guest.family == GuestFamily::Macos {
+            ready_installation_presentation(&self.installation, machine.state())
+        } else {
+            None
+        };
+        let compact_ready_stopped = matches!(
+            ready_presentation,
+            Some(ReadyInstallationPresentation::Summary | ReadyInstallationPresentation::Details)
+        );
+        let preview = if compact_ready_stopped {
+            div().into_any_element()
+        } else if machine.spec().guest.family == taovm_domain::GuestFamily::Linux {
             self.render_ubuntu_preview(machine, cx)
         } else {
             // A real session gets a compact action strip, never a fabricated
@@ -1493,6 +1503,23 @@ SHA-256：{}
     }
 }
 
+/// Build the single metadata line beneath a machine title. Status, OS/architecture
+/// and an optional description share one truncation boundary instead of stacking
+/// redundant rows; the caller supplies the already-resolved status label.
+fn machine_header_metadata(
+    status_label: &str,
+    family: GuestFamily,
+    arch: GuestArch,
+    description: &str,
+) -> String {
+    let mut metadata = format!("{status_label} · {} {}", family.label(), arch.label());
+    if !description.trim().is_empty() {
+        metadata.push_str(" · ");
+        metadata.push_str(description.trim());
+    }
+    metadata
+}
+
 /// Format the current domain session's uptime without inventing a guest-side
 /// metric. Ubuntu sessions without a domain timestamp honestly show a dash.
 fn uptime_label(machine: &Machine, now: Timestamp) -> String {
@@ -1724,4 +1751,24 @@ pub(super) fn now() -> Timestamp {
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or_default();
     Timestamp::from_millis(millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::machine_header_metadata;
+    use taovm_domain::{GuestArch, GuestFamily};
+
+    /// The header keeps status and platform on one line and appends only a real
+    /// description, rather than recreating the old second metadata row.
+    #[test]
+    fn machine_header_combines_status_platform_and_optional_description() {
+        assert_eq!(
+            machine_header_metadata("已关机", GuestFamily::Macos, GuestArch::Aarch64, ""),
+            "已关机 · macOS ARM64"
+        );
+        assert_eq!(
+            machine_header_metadata("已关机", GuestFamily::Macos, GuestArch::Aarch64, "开发机",),
+            "已关机 · macOS ARM64 · 开发机"
+        );
+    }
 }

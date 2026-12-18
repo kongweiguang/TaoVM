@@ -18,7 +18,7 @@ use crate::{
     error::UiError,
     shortcuts, titlebar,
     workbench::{
-        Workbench, dialog_width,
+        Workbench, dialog_surface, dialog_width,
         images::{
             ImageRetryJob, ImageTask, TaskPhase, TaskProgress, TaskProgressSnapshot,
             applicable_images, binding_still_selectable, image_task_running, spawn_image_worker,
@@ -506,6 +506,7 @@ impl WizardView {
         let parent_window = self.parent_window;
         let width = dialog_width(window.bounds().size.width, 420.);
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             dialog.title("放弃新建虚拟机？").width(width).child(
                 v_flex()
                     .gap_3()

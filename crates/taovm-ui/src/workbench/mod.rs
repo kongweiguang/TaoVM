@@ -56,6 +56,7 @@ use ::gpui::{
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::{Dialog, DialogEntrance},
     h_flex,
     input::{InputEvent, InputState},
     menu::PopupMenuItem,
@@ -1902,6 +1903,7 @@ impl Workbench {
         let weak = cx.entity().downgrade();
         let close_weak = weak.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let (busy, error) = weak
                 .upgrade()
                 .map(|entity| {
@@ -3016,6 +3018,7 @@ impl Workbench {
         // before quitting instead of trusting the state at which the dialog opened.
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             let keep_weak = weak.clone();
             dialog.title("退出 TaoVM？").width(width).child(
@@ -3396,6 +3399,17 @@ pub(crate) fn disabled_menu_item(
     reason: impl Into<SharedString>,
 ) -> PopupMenuItem {
     PopupMenuItem::new(format!("{}（{}）", label.into(), reason.into())).disabled(true)
+}
+
+/// Keep every modal opaque from its first painted frame. Kit 0.11 defaults to
+/// the canvas surface and a SlideDown entrance that animates surface opacity;
+/// TaoVM modals instead use the elevated popover color without an opacity
+/// transition, while retaining Kit's border, backdrop, focus and close behavior.
+pub(crate) fn dialog_surface(dialog: Dialog, cx: &App) -> Dialog {
+    dialog
+        .bg(cx.theme().popover)
+        .border_color(cx.theme().border)
+        .entrance(DialogEntrance::None)
 }
 
 /// Dialog width inside the current window, with a readable floor for small

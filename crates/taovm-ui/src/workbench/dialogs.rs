@@ -7,7 +7,9 @@
 //! diagnostics are modal dialogs because they are short and must return focus to
 //! the action that opened them.
 
-use super::{ToastKind, Workbench, about_scroll_height, dialog_width, shortcut_row};
+use super::{
+    ToastKind, Workbench, about_scroll_height, dialog_surface, dialog_width, shortcut_row,
+};
 use crate::{
     PRODUCT_NAME, components, desktop::DesktopView, settings, shortcuts, wizard::WizardView,
 };
@@ -263,6 +265,7 @@ impl Workbench {
         let shortcuts_max_height = about_scroll_height(window.bounds().size.height);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let close_weak = weak.clone();
             dialog
                 .title(format!("关于 {PRODUCT_NAME}"))
@@ -329,6 +332,7 @@ impl Workbench {
         let width = dialog_width(window.bounds().size.width, 520.);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let close_weak = weak.clone();
             dialog.title(title.clone()).width(width).child(
                 v_flex()
@@ -375,6 +379,7 @@ impl Workbench {
         let weak = cx.entity().downgrade();
         let on_confirm = std::rc::Rc::new(on_confirm);
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let weak = weak.clone();
             let on_confirm = on_confirm.clone();
             dialog.title(title.clone()).width(width).child(
@@ -460,6 +465,7 @@ impl Workbench {
         // tied to a modal that can be dismissed mid-run.
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let mut body = v_flex().w_full().gap_2();
             let close_weak = weak.clone();
             body = body.child(row(cx, "数据目录", data_root.clone(), true));

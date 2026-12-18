@@ -30,7 +30,7 @@ use taovm_application::restore::{
     RestoreCheckStatus, RestoreMode, RestorePreflightResult, RestorePreparationState,
 };
 use taovm_application::runtime::MachineRuntimeStatus;
-use taovm_domain::Machine;
+use taovm_domain::{LifecycleState, Machine};
 
 /// Friendly runtime name for the compact view. Full identity and digest are in
 /// the diagnostics section.
@@ -144,6 +144,61 @@ fn next_step(panel: &InstallationPanel, status: &MachineRuntimeStatus) -> Option
         return Some("下一步：处理预检未满足项。");
     }
     Some("下一步：准备恢复目录。")
+}
+
+/// How a completed macOS installation participates in the Overview layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadyInstallationPresentation {
+    /// One calm stopped-system card replaces both installation and desktop cards.
+    Summary,
+    /// The existing restore/runtime card remains available on explicit request.
+    Details,
+    /// A running session needs only its desktop strip and resource metrics.
+    Hidden,
+}
+
+/// Select one Ready presentation for both the installation renderer and its parent.
+/// Only a completed, current `ready` read qualifies; active tasks, runtime errors,
+/// reconciliation warnings and changed preparation state keep the full card so the
+/// compact layout can never hide a blocker or stale success.
+pub(super) fn ready_installation_presentation(
+    panel: &InstallationPanel,
+    lifecycle: LifecycleState,
+) -> Option<ReadyInstallationPresentation> {
+    let task = panel
+        .current_status()
+        .filter(|task| task.status == TaskStatus::Ready)?;
+    let status = task.value.as_ref()?;
+    if !status.recovery_exists || status.stage.as_deref() != Some("ready") || status.active {
+        return None;
+    }
+    let needs_attention = panel.runtime_loading
+        || panel.runtime_error.is_some()
+        || panel
+            .runtime_status
+            .as_ref()
+            .is_some_and(|runtime| !runtime.ready)
+        || status.preparation_state != RestorePreparationState::Current
+        || status.retry.is_some()
+        || status.pending_launch.is_some()
+        || status.reconciliation.blocks_launch()
+        || !status.changes.is_empty();
+    if needs_attention {
+        return None;
+    }
+    if lifecycle == LifecycleState::Stopped {
+        Some(if panel.show_details {
+            ReadyInstallationPresentation::Details
+        } else {
+            ReadyInstallationPresentation::Summary
+        })
+    } else if lifecycle.is_active() {
+        Some(ReadyInstallationPresentation::Hidden)
+    } else {
+        // Crashed and other non-active states still need their full explanation;
+        // only an explicitly Stopped machine gets the calm Ready summary.
+        None
+    }
 }
 
 /// Compact view of the launch gate. Grouping the facts keeps the display helper
@@ -556,6 +611,61 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// Render the single calm card for a stopped Ready macOS system. Historical
+    /// restore and runtime evidence stays behind the quiet details toggle instead
+    /// of being repeated beside an empty desktop card.
+    fn render_ready_installation_summary(&self, cx: &mut Context<Self>) -> AnyElement {
+        components::card(cx)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_start()
+                            .gap_2()
+                            .child(components::status_dot(cx.theme().success))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child("系统已就绪"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(18.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("点击右上角「启动」后即可打开桌面"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("installation-details")
+                            .ghost()
+                            .compact()
+                            .label("安装详情")
+                            .tooltip("查看历史恢复与运行环境详情")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.installation.show_details = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Render the "安装与恢复" card. Normal view is deliberately short; one
     /// details toggle reveals hashes and backend diagnostics.
     /// 按来宾路径呈现安装状态，并把同机桌面入口传入恢复卡片。
@@ -577,10 +687,16 @@ impl Workbench {
             None => return self.render_family_installation(machine, cx),
         }
         let panel = &self.installation;
+        let ready_presentation = ready_installation_presentation(panel, machine.state());
         let post_install = panel
             .current_view()
             .is_some_and(|view| view.shows_restored_system());
-        let title = if post_install {
+        let title = if matches!(
+            ready_presentation,
+            Some(ReadyInstallationPresentation::Details)
+        ) {
+            "安装详情"
+        } else if post_install {
             "系统启动与设置"
         } else {
             "安装与恢复"
@@ -656,6 +772,20 @@ impl Workbench {
                 .child(v_flex().w_full().min_w_0().p_4().gap_3().child(body))
                 .into_any_element();
         };
+        // Do not claim a calm Ready state before the runtime read has settled.
+        // The full card above owns loading, errors and missing runtime evidence.
+        if matches!(
+            ready_presentation,
+            Some(ReadyInstallationPresentation::Hidden)
+        ) {
+            return div().into_any_element();
+        }
+        if matches!(
+            ready_presentation,
+            Some(ReadyInstallationPresentation::Summary)
+        ) {
+            return self.render_ready_installation_summary(cx);
+        }
 
         if !post_install || !status.ready || panel.show_details {
             if !post_install && let Some(step) = next_step(panel, status) {
@@ -2380,6 +2510,76 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a settled Ready read without inventing runtime or reconciliation
+    /// warnings; each presentation test can then add one explicit exception.
+    fn ready_installation_panel() -> InstallationPanel {
+        let id = taovm_domain::MachineId::new_v4();
+        let mut status = taovm_application::RestoreInstallStatus::absent(id);
+        status.recovery_exists = true;
+        status.stage = Some("ready".to_owned());
+        status.stage_label = "已就绪".to_owned();
+        status.installation_label = "已安装就绪".to_owned();
+        let mut panel = InstallationPanel {
+            selected: Some(id),
+            ..Default::default()
+        };
+        let view = panel.ensure_view(id);
+        view.status.status = TaskStatus::Ready;
+        view.status.value = Some(status);
+        panel
+    }
+
+    /// Ready stopped and running sessions share one layout decision: one calm
+    /// card or on-demand details when stopped, and no redundant install card when
+    /// running. Stale reads and warnings retain the full safety-visible card.
+    #[test]
+    fn ready_presentation_collapses_only_calm_states() {
+        let mut panel = ready_installation_panel();
+        assert_eq!(
+            ready_installation_presentation(&panel, LifecycleState::Stopped),
+            Some(ReadyInstallationPresentation::Summary)
+        );
+        assert_eq!(
+            ready_installation_presentation(&panel, LifecycleState::Running),
+            Some(ReadyInstallationPresentation::Hidden)
+        );
+        assert_eq!(
+            ready_installation_presentation(&panel, LifecycleState::Crashed),
+            None
+        );
+
+        panel.show_details = true;
+        assert_eq!(
+            ready_installation_presentation(&panel, LifecycleState::Stopped),
+            Some(ReadyInstallationPresentation::Details)
+        );
+        assert_eq!(
+            ready_installation_presentation(&panel, LifecycleState::Running),
+            Some(ReadyInstallationPresentation::Hidden)
+        );
+
+        panel.show_details = false;
+        let id = panel.selected.expect("selected test machine");
+        panel.ensure_view(id).status.status = TaskStatus::Running;
+        assert_eq!(
+            ready_installation_presentation(&panel, LifecycleState::Stopped),
+            None
+        );
+        panel.ensure_view(id).status.status = TaskStatus::Ready;
+        panel
+            .ensure_view(id)
+            .status
+            .value
+            .as_mut()
+            .expect("ready status")
+            .changes
+            .push("机器配置已变化".to_owned());
+        assert_eq!(
+            ready_installation_presentation(&panel, LifecycleState::Stopped),
+            None
+        );
+    }
 
     /// The compact header must not expose the internal build hash.
     #[test]

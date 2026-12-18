@@ -16,8 +16,8 @@ use crate::components;
 use crate::shortcuts;
 use crate::titlebar;
 use crate::window_images::WindowImages;
-use crate::workbench::disabled_menu_item;
 use crate::workbench::drop::{self, GuestDropUi};
+use crate::workbench::{dialog_surface, disabled_menu_item};
 use ::gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, DevicePixels, ExternalPaths, FocusHandle,
     Focusable, ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
@@ -1242,6 +1242,7 @@ impl DesktopView {
         let width = crate::workbench::dialog_width(window.bounds().size.width, 460.);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             dialog.title("停止虚拟机？").width(width).child(
                 v_flex()
                     .gap_3()
@@ -1339,6 +1340,7 @@ impl DesktopView {
         let input_for_button = input.clone();
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = dialog_surface(dialog, cx);
             let confirm_weak = weak.clone();
             let cancel_weak = weak.clone();
             let confirm_input = input_for_button.clone();

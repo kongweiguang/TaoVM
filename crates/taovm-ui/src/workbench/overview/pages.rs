@@ -1808,6 +1808,7 @@ impl Workbench {
         let width = super::super::dialog_width(window.bounds().size.width, 720.);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let dialog = super::super::dialog_surface(dialog, cx);
             let content = weak
                 .upgrade()
                 .map(|entity| entity.update(cx, |this, cx| this.render_tasks_dialog(cx)))
