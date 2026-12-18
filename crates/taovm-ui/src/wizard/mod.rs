@@ -16,6 +16,7 @@
 use crate::{
     components,
     error::UiError,
+    shortcuts, titlebar,
     workbench::{
         Workbench, dialog_width,
         images::{
@@ -25,11 +26,12 @@ use crate::{
     },
 };
 use ::gpui::{
-    AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement as _,
-    Render, ScrollHandle, Styled as _, Subscription, WeakEntity, Window, div, point, px,
+    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement,
+    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, WeakEntity, Window, div,
+    point, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, StyledExt as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState},
@@ -1200,18 +1202,16 @@ impl WizardView {
         cx.notify();
     }
 
-    /// Title bar for the child window.
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        TitleBar::new().child(
-            h_flex()
-                .w_full()
-                .h_full()
-                .items_center()
-                .gap_2()
-                .pr_2()
-                .child(components::themed_brand_mark(::gpui::rems(1.5), cx))
-                .child(div().text_size(px(13.)).font_semibold().child("新建虚拟机")),
-        )
+    /// Title bar for the child window. Uses the shared Windows-safe bar so the
+    /// drag region never swallows clicks on interactive controls.
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let left = h_flex()
+            .items_center()
+            .gap_2()
+            .child(components::themed_brand_mark(::gpui::rems(1.5), cx))
+            .child(div().text_size(px(13.)).font_semibold().child("新建虚拟机"))
+            .into_any_element();
+        titlebar::window_title_bar("wizard-titlebar", left, None, window, cx)
     }
 
     /// Step header with numbered circles. Labels collapse to numbers in a narrow
@@ -1345,6 +1345,7 @@ impl Render for WizardView {
 
         v_flex()
             .id("taovm-wizard")
+            .key_context(shortcuts::CONTEXT_WIZARD)
             .size_full()
             .track_focus(&self.focus_handle)
             .on_action(
@@ -1354,7 +1355,7 @@ impl Render for WizardView {
             )
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(window, cx))
             .child(
                 v_flex()
                     .w_full()

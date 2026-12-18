@@ -71,6 +71,25 @@ pub const CLOSE_OVERLAY_LABEL: &str = "Esc";
 /// input-only Ctrl/Cmd+F and Escape bindings.
 pub const INPUT_CONTEXT: &str = "Input";
 
+/// Key context attached to the Workbench root. Workbench-scoped shortcuts
+/// (sidebar toggle, search focus, new machine, rename, about) only fire when
+/// this context is on the focus stack, so they never intercept keys typed into
+/// a guest console or app-proxy window.
+pub const CONTEXT_WORKBENCH: &str = "TaoVMWorkbench";
+
+/// Key context attached to the Settings window root. Escape and appearance
+/// cycling work here without leaking into guest input surfaces.
+pub const CONTEXT_SETTINGS: &str = "TaoVMSettings";
+
+/// Key context attached to the Wizard window root. Escape closes the wizard
+/// only while the wizard owns focus.
+pub const CONTEXT_WIZARD: &str = "TaoVMWizard";
+
+/// Key context attached to guest-input windows (DesktopView, AppsWindowView).
+/// No host shortcut is bound at this context, so every key — including Escape
+/// and Ctrl/Cmd+Shift+L — passes straight through to the guest VM.
+pub const CONTEXT_GUEST_INPUT: &str = "TaoVMGuestInput";
+
 /// One line per shortcut for the headless `--check` output.
 ///
 /// Keep the headless and in-app shortcut labels in sync, including list actions.
@@ -115,5 +134,43 @@ mod tests {
         assert!(TOGGLE_SIDEBAR_LABEL.starts_with('⌘'));
         #[cfg(not(target_os = "macos"))]
         assert!(TOGGLE_SIDEBAR_LABEL.starts_with("Ctrl+"));
+    }
+
+    #[test]
+    /// No host shortcut may be registered with a `None` context. A global
+    /// binding would intercept keys — Escape, Ctrl/Cmd+Shift+L, Ctrl/Cmd+F —
+    /// while the user types inside a guest console, because GPUI matches
+    /// context-free bindings at every focus depth. Every binding must name an
+    /// explicit window context so guest-input surfaces receive keys natively.
+    fn no_binding_uses_a_global_context() {
+        let bindings = crate::workbench::Workbench::key_bindings();
+        assert!(
+            !bindings.is_empty(),
+            "key_bindings must return at least one binding"
+        );
+        for binding in &bindings {
+            assert!(
+                binding.predicate().is_some(),
+                "binding for '{}' must declare an explicit context, not None",
+                binding.action().name()
+            );
+        }
+    }
+
+    #[test]
+    /// The four window contexts are distinct so a binding scoped to one window
+    /// can never accidentally match another window's focus stack.
+    fn window_contexts_are_distinct() {
+        let contexts = [
+            CONTEXT_WORKBENCH,
+            CONTEXT_SETTINGS,
+            CONTEXT_WIZARD,
+            CONTEXT_GUEST_INPUT,
+        ];
+        for (i, a) in contexts.iter().enumerate() {
+            for b in contexts.iter().skip(i + 1) {
+                assert_ne!(a, b, "contexts must be unique: {a} == {b}");
+            }
+        }
     }
 }

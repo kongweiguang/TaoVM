@@ -2640,15 +2640,15 @@ fn open_mode(kind: GroupKind) -> OpenMode {
 }
 
 /// Segmented option. The rule-layer label is passed in so the view adds no
-/// second vocabulary for the same modes.
+/// second vocabulary for the same modes. The explicit `id` keeps each segment's
+/// ElementId unique even when two groups share a visible label.
 fn segment_button(
     id: impl Into<::gpui::ElementId>,
     label: &'static str,
     selected: bool,
     on_click: impl Fn(&::gpui::ClickEvent, &mut Window, &mut ::gpui::App) + 'static,
 ) -> Button {
-    let _ = id;
-    components::segment(label, selected).on_click(move |event, window, cx| {
+    components::segment(id, label, selected).on_click(move |event, window, cx| {
         on_click(event, window, cx);
     })
 }

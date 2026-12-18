@@ -22,6 +22,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use taovm_domain::{ChangeEffect, GuestFamily, LifecycleState};
 
+/// Named typography scale. Every text size in the workbench, wizard and
+/// settings resolves through these constants so a future density adjustment
+/// changes one place instead of dozens of inline `px(...)` literals.
+pub const TEXT_CAPTION: f32 = 12.0;
+pub const TEXT_CONTROL: f32 = 13.0;
+pub const TEXT_BODY: f32 = 14.0;
+pub const TEXT_SECTION: f32 = 15.0;
+pub const TEXT_TITLE: f32 = 20.0;
+
 /// Embed the authored mark independently of Kit's icon catalogue. GPUI uses
 /// the SVG's alpha mask with the current celadon ink when the theme changes.
 pub fn themed_brand_mark(size: impl Into<Length>, cx: &App) -> Div {
@@ -190,7 +199,9 @@ pub fn info_row(
                 .text_size(px(12.))
                 .font_medium()
                 .text_color(cx.theme().foreground)
-                .when(mono, |this| this.font_family("Cascadia Mono"))
+                .when(mono, |this| {
+                    this.font_family(cx.theme().mono_font_family.clone())
+                })
                 .child(value),
         )
 }
@@ -316,23 +327,48 @@ pub fn icon_button(
 /// One option in a hand-built segmented control. `Selectable` supplies the
 /// selected styling; the caller supplies the action.
 ///
-/// The label is written to three places on purpose: the visible text, the
-/// accessible name and the element id. Building only the id left a segmented
-/// control that rendered as an empty button, so this helper — not the caller —
-/// owns all three and a reuse cannot silently lose the visible label again.
-///
-/// The id is derived from the label **without** the selected state: including it
-/// would hand the button a new focus handle on every toggle, and a keyboard user
-/// pressing Enter on a segment would lose focus. Labels must therefore be unique
-/// within one segmented group, which is also what a user sees.
-pub fn segment(label: impl Into<SharedString>, selected: bool) -> Button {
+/// The caller must pass a stable `id` that is unique within the segmented
+/// group. Deriving the id from the label caused two segments with the same
+/// visible text in different groups to share one `ElementId`, which made GPUI
+/// conflate their focus and hover state. The id is independent of the selected
+/// state so toggling never hands the button a new focus handle.
+pub fn segment(
+    id: impl Into<::gpui::ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Button {
     let label = label.into();
-    Button::new(format!("segment-{label}"))
+    Button::new(id)
         .small()
         .compact()
         .selected(selected)
         .label(label.clone())
         .accessibility_label(label)
+}
+
+/// A panel that fully occludes pointer events directed at the views beneath
+/// it. Drawers and modal overlays use this so a click on the panel never
+/// leaks through to an underlying list row or button; the explicit
+/// `stop_propagation` on mouse-down complements GPUI's `.occlude()` hit-test
+/// blocking for platforms where the event still bubbles.
+pub fn occluding_panel(id: impl Into<::gpui::ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .on_mouse_down(::gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+}
+
+/// A consistent 15px semibold section header without a heavy card wrapper.
+/// Section headings sit directly on the canvas so the page keeps a flat,
+/// native hierarchy instead of nesting every group inside a bordered card.
+pub fn section_heading(cx: &App, title: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(TEXT_SECTION))
+        .font_semibold()
+        .text_color(cx.theme().foreground)
+        .child(title.into())
 }
 
 /// A compact inline informational panel. It never auto-dismisses: the reason for

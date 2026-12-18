@@ -22,6 +22,7 @@
 
 use super::geometry;
 use super::input::{HeldModifiers, ImeComposition, utf16_len};
+use crate::shortcuts;
 use crate::window_images::WindowImages;
 use crate::workbench::drop::{self, GuestDropUi};
 use crate::{components, error::UiError};
@@ -2247,6 +2248,7 @@ impl Render for AppsWindowView {
         let notice = self.notice.clone();
         let guest_drop_panel = drop::render_guest_drop_panel(&self.guest_drop, cx);
         v_flex()
+            .key_context(shortcuts::CONTEXT_GUEST_INPUT)
             .size_full()
             .bg(cx.theme().background)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {

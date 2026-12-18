@@ -7,13 +7,13 @@
 //! either shows a real read-only fact (data root, shortcuts, host) or names the
 //! missing backend. There are no decorative switches that do nothing.
 
-use crate::{actions::CloseOverlay, components, error::UiError};
+use crate::{actions::CloseOverlay, components, error::UiError, shortcuts, titlebar};
 use ::gpui::{
     AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -869,18 +869,17 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Title bar for the independent settings window.
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        TitleBar::new().child(
-            h_flex()
-                .w_full()
-                .h_full()
-                .items_center()
-                .gap_2()
-                .pr_2()
-                .child(components::themed_brand_mark(px(20.), cx))
-                .child(div().text_size(px(13.)).font_semibold().child("设置")),
-        )
+    /// Title bar for the independent settings window. Uses the shared
+    /// Windows-safe bar so interactive controls are never inside the drag
+    /// region.
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let left = h_flex()
+            .items_center()
+            .gap_2()
+            .child(components::themed_brand_mark(px(20.), cx))
+            .child(div().text_size(px(13.)).font_semibold().child("设置"))
+            .into_any_element();
+        titlebar::window_title_bar("settings-titlebar", left, None, window, cx)
     }
 
     /// Left navigation with a search field at the top. At narrow widths the nav
@@ -1047,6 +1046,7 @@ impl Render for SettingsView {
         // the constructor, so render never spawns a task.
         v_flex()
             .id("taovm-settings")
+            .key_context(shortcuts::CONTEXT_SETTINGS)
             .size_full()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
@@ -1061,7 +1061,7 @@ impl Render for SettingsView {
             }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(window, cx))
             .child(
                 h_flex()
                     .flex_1()

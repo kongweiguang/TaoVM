@@ -1556,25 +1556,33 @@ impl Workbench {
     }
 
     /// Bindings are registered by the desktop entry before opening the window.
-    /// Input-context duplicates keep TaoVM's search and Esc authoritative while
-    /// the text field is focused.
-    ///
-    /// Esc 故意保持一个无 context 的绑定（再加一个输入框变体）。GPUI 把“无 context”
-    /// 与“最深 context”视为同一深度、同深度后注册者胜出，所以它确实会赢过
-    /// gpui-kit 在 `Dialog`/`Popover`/`PopupMenu` 上注册的 `Cancel`。因此 Esc 的
-    /// 流转不能依赖库自己收到按键：`CloseOverlay` 必须按 `EscOwner` 把弹层那一层
-    /// 重新派发成 `Cancel`（见 `close_overlay`）。反过来，如果改成带上下文谓词的
-    /// 写法，焦点落在根元素（context 栈为空）时谓词无法匹配，Esc 会完全失效。
+    /// Every binding names an explicit window context: a context-free (`None`)
+    /// binding matches at every focus depth and would intercept Escape,
+    /// Ctrl/Cmd+F or Ctrl/Cmd+Shift+L while the user types inside a guest
+    /// console. Workbench-scoped shortcuts fire only when `CONTEXT_WORKBENCH`
+    /// is on the focus stack; Escape and appearance cycling additionally cover
+    /// the settings and wizard windows. The input-context duplicates keep
+    /// TaoVM's search and Esc authoritative over GPUI Kit's own input-only
+    /// bindings while a text field inside a host window is focused; guest
+    /// consoles do not mount Kit Input fields, so those duplicates never fire
+    /// there.
     pub fn key_bindings() -> Vec<KeyBinding> {
         let input_context = Some(shortcuts::INPUT_CONTEXT);
+        let workbench = Some(shortcuts::CONTEXT_WORKBENCH);
+        let settings = Some(shortcuts::CONTEXT_SETTINGS);
+        let wizard = Some(shortcuts::CONTEXT_WIZARD);
         vec![
-            KeyBinding::new(shortcuts::NEW_MACHINE, NewMachine, None),
-            KeyBinding::new(shortcuts::TOGGLE_SIDEBAR, ToggleSidebar, None),
-            KeyBinding::new(shortcuts::FOCUS_SEARCH, FocusSearch, None),
-            KeyBinding::new(shortcuts::CYCLE_APPEARANCE, CycleAppearance, None),
-            KeyBinding::new("f2", RenameSelected, None),
-            KeyBinding::new("f1", ShowAbout, None),
-            KeyBinding::new("escape", CloseOverlay, None),
+            KeyBinding::new(shortcuts::NEW_MACHINE, NewMachine, workbench),
+            KeyBinding::new(shortcuts::TOGGLE_SIDEBAR, ToggleSidebar, workbench),
+            KeyBinding::new(shortcuts::FOCUS_SEARCH, FocusSearch, workbench),
+            KeyBinding::new("f2", RenameSelected, workbench),
+            KeyBinding::new("f1", ShowAbout, workbench),
+            KeyBinding::new(shortcuts::CYCLE_APPEARANCE, CycleAppearance, workbench),
+            KeyBinding::new(shortcuts::CYCLE_APPEARANCE, CycleAppearance, settings),
+            KeyBinding::new(shortcuts::CYCLE_APPEARANCE, CycleAppearance, wizard),
+            KeyBinding::new("escape", CloseOverlay, workbench),
+            KeyBinding::new("escape", CloseOverlay, settings),
+            KeyBinding::new("escape", CloseOverlay, wizard),
             KeyBinding::new(shortcuts::FOCUS_SEARCH, FocusSearch, input_context),
             KeyBinding::new("escape", CloseOverlay, input_context),
         ]
@@ -3217,7 +3225,9 @@ mod tests {
 
     #[test]
     /// Ctrl/Cmd+F must resolve to the workbench search action while the input is
-    /// focused, not to the library's own search action.
+    /// focused, not to the library's own search action. The workbench keeps an
+    /// input-context duplicate so it wins the same-depth tie by registration
+    /// order; the workbench-context binding covers the root-focused case.
     fn focus_search_binding_has_precedence_over_input_search() {
         let keymap = keymap_with_input_defaults();
         let context = [KeyContext::parse(shortcuts::INPUT_CONTEXT).expect("valid context")];
@@ -3259,39 +3269,78 @@ mod tests {
         keymap
     }
 
-    /// Esc 优先落到 `CloseOverlay`，即使是右键菜单/下拉/对话框正在前台。
-    ///
-    /// 这条固定的就是真实 GPUI 行为：无 context 的绑定与最深 context 的绑定同深度，
-    /// 同深度后注册者胜出，所以库自己注册在 `PopupMenu`/`Popover`/`Dialog` 上的
-    /// `Cancel` 拿不到这次按键。因此「Esc 关闭右键菜单」不能靠库，`close_overlay`
-    /// 必须在弹层分支里重新派发 `Cancel`，否则菜单会开着而 Esc 看起来没反应。
+    /// When a library layer (popup menu, popover, dialog) is the deepest context
+    /// inside the workbench, the library's own `Cancel` binding matches at a
+    /// deeper depth than the workbench's `CloseOverlay` binding and therefore
+    /// wins. This is the intended new behavior: each layer closes itself through
+    /// the library, and the workbench's context-scoped Escape only fires when no
+    /// deeper layer owns the key. The old global (`None`) binding used to
+    /// intercept every Escape and re-dispatch `Cancel` manually; scoping the
+    /// binding to `CONTEXT_WORKBENCH` removes that interception so guest
+    /// consoles receive Escape natively.
     #[test]
-    fn escape_reaches_the_workbench_even_when_a_library_layer_is_focused() {
+    fn library_layer_escape_is_handled_by_the_library_inside_the_workbench() {
         let keymap = keymap_with_library_layers();
         for layer in ["PopupMenu", "Popover", "PopoverContent", "Dialog"] {
-            let context = [KeyContext::parse(layer).expect("valid context")];
+            // Context stack is ordered lowest (root) to highest (deepest):
+            // the workbench root first, then the focused library layer.
+            let context = [
+                KeyContext::parse(shortcuts::CONTEXT_WORKBENCH).expect("valid context"),
+                KeyContext::parse(layer).expect("valid context"),
+            ];
             let keystrokes = [Keystroke::parse("escape").expect("valid shortcut")];
             let (bindings, _) = keymap.bindings_for_input(&keystrokes, &context);
             assert_eq!(
                 bindings.first().map(|binding| binding.action().name()),
-                Some("taovm::CloseOverlay"),
-                "Esc inside {layer} must still dispatch the workbench action"
+                Some("ui::Cancel"),
+                "Esc inside {layer} should be handled by the library's own Cancel binding"
             );
         }
     }
 
-    /// 焦点落在根元素（没有任何 key context）时 Esc 仍然有绑定。
-    ///
-    /// 这是不能把 Esc 改成带上下文谓词的绑定的原因：谓词在空 context 栈上无法匹配，
-    /// 侧栏收起、抽屉关闭或右键图标栏后焦点回到根元素时，Esc 会彻底失效。
+    /// With no window context on the focus stack, Escape must NOT dispatch any
+    /// host action. This is the core guarantee that guest consoles receive
+    /// Escape natively: a context-free binding would match at every depth,
+    /// including inside DesktopView and AppsWindowView.
     #[test]
-    fn escape_still_matches_with_an_empty_context_stack() {
+    fn escape_does_not_match_with_an_empty_context_stack() {
         let keymap = keymap_with_library_layers();
         let keystrokes = [Keystroke::parse("escape").expect("valid shortcut")];
         let (bindings, _) = keymap.bindings_for_input(&keystrokes, &[]);
+        assert!(
+            bindings.is_empty(),
+            "no host Escape binding may match an empty context stack"
+        );
+    }
+
+    /// When the workbench root owns focus (context stack contains only
+    /// `CONTEXT_WORKBENCH`), Escape must still reach `CloseOverlay` so the
+    /// workbench can cancel renames, close the narrow drawer, clear search, or
+    /// dismiss a toast.
+    #[test]
+    fn escape_reaches_close_overlay_in_the_workbench_context() {
+        let keymap = keymap_with_library_layers();
+        let context = [KeyContext::parse(shortcuts::CONTEXT_WORKBENCH).expect("valid context")];
+        let keystrokes = [Keystroke::parse("escape").expect("valid shortcut")];
+        let (bindings, _) = keymap.bindings_for_input(&keystrokes, &context);
         assert_eq!(
             bindings.first().map(|binding| binding.action().name()),
             Some("taovm::CloseOverlay")
+        );
+    }
+
+    /// The guest-input context must not match any host Escape binding. This
+    /// pins the contract that DesktopView and AppsWindowView pass Escape
+    /// straight through to the guest VM.
+    #[test]
+    fn escape_passes_through_in_the_guest_input_context() {
+        let keymap = keymap_with_library_layers();
+        let context = [KeyContext::parse(shortcuts::CONTEXT_GUEST_INPUT).expect("valid context")];
+        let keystrokes = [Keystroke::parse("escape").expect("valid shortcut")];
+        let (bindings, _) = keymap.bindings_for_input(&keystrokes, &context);
+        assert!(
+            bindings.is_empty(),
+            "guest-input context must not match any host Escape binding"
         );
     }
 

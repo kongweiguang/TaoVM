@@ -17,13 +17,13 @@ use crate::{
     appearance::{self, AppearancePreference},
     components,
     model::LayoutMetrics,
-    shortcuts,
+    shortcuts, titlebar,
 };
 use ::gpui::{
     AnyElement, Context, IntoElement, MouseButton, ParentElement as _, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenu},
@@ -35,7 +35,14 @@ use taovm_application::ControlChannelState;
 
 impl Workbench {
     /// Give the brand a fixed leading position and keep global commands quiet.
-    fn render_title_bar(&self, cx: &mut Context<Self>, metrics: LayoutMetrics) -> impl IntoElement {
+    /// Interactive controls stay outside the drag region so Windows hit-testing
+    /// routes clicks to the buttons instead of the native caption bar.
+    fn render_title_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        metrics: LayoutMetrics,
+    ) -> AnyElement {
         let appearance = appearance::current(cx);
         let toggle_icon = if self.preferences.sidebar_collapsed {
             IconName::PanelLeftOpen
@@ -49,80 +56,63 @@ impl Workbench {
         };
         let new_label = "新建虚拟机";
 
-        TitleBar::new().child(
-            h_flex()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .pr_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(components::themed_brand_mark(px(23.), cx))
-                        .when(!metrics.narrow, |this| {
-                            this.child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child(PRODUCT_NAME),
-                            )
-                        })
-                        .child(
-                            components::icon_button(
-                                "toggle-sidebar",
-                                toggle_icon,
-                                toggle_label,
-                                toggle_label,
-                            )
-                            // 自己持有焦点句柄：收起侧栏/关闭抽屉后焦点回到开关，
-                            // 否则焦点停在已被隐藏的控件上。
-                            .track_focus(&self.sidebar_toggle_focus)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
-                            ),
-                        )
-                        .when(!metrics.tight, |this| {
-                            this.child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(self.page.label()),
-                            )
-                        }),
+        let left = h_flex()
+            .items_center()
+            .gap_2()
+            .child(components::themed_brand_mark(px(23.), cx))
+            .when(!metrics.narrow, |this| {
+                this.child(
+                    div()
+                        .text_size(px(13.))
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child(PRODUCT_NAME),
                 )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            components::icon_button(
-                                "appearance",
-                                appearance_icon(appearance),
-                                format!("外观：{}", appearance.label()),
-                                "外观",
-                            )
-                            .dropdown_menu(move |menu, _, _| appearance_menu(menu, appearance)),
-                        )
-                        .child(
-                            Button::new("new-machine")
-                                .secondary()
-                                .outline()
-                                .small()
-                                .icon(IconName::Plus)
-                                .when(metrics.narrow, |this| {
-                                    this.tooltip(new_label).accessibility_label(new_label)
-                                })
-                                .when(!metrics.narrow, |this| this.label(new_label))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.open_wizard(window, cx)),
-                                ),
-                        ),
-                ),
-        )
+            })
+            .child(
+                components::icon_button("toggle-sidebar", toggle_icon, toggle_label, toggle_label)
+                    // 自己持有焦点句柄：收起侧栏/关闭抽屉后焦点回到开关，
+                    // 否则焦点停在已被隐藏的控件上。
+                    .track_focus(&self.sidebar_toggle_focus)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
+            )
+            .when(!metrics.tight, |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.page.label()),
+                )
+            })
+            .into_any_element();
+
+        let right = h_flex()
+            .items_center()
+            .gap_1()
+            .child(
+                components::icon_button(
+                    "appearance",
+                    appearance_icon(appearance),
+                    format!("外观：{}", appearance.label()),
+                    "外观",
+                )
+                .dropdown_menu(move |menu, _, _| appearance_menu(menu, appearance)),
+            )
+            .child(
+                Button::new("new-machine")
+                    .secondary()
+                    .outline()
+                    .small()
+                    .icon(IconName::Plus)
+                    .when(metrics.narrow, |this| {
+                        this.tooltip(new_label).accessibility_label(new_label)
+                    })
+                    .when(!metrics.narrow, |this| this.label(new_label))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_wizard(window, cx))),
+            )
+            .into_any_element();
+
+        titlebar::window_title_bar("workbench-titlebar", left, Some(right), window, cx)
     }
 
     /// Status-bar tooltip: the exact reason when the channel is down, and the
@@ -444,6 +434,7 @@ impl Workbench {
             crate::workbench::drop::render_guest_drop_panel(&self.guest_drop, cx);
         v_flex()
             .id("taovm-workbench")
+            .key_context(shortcuts::CONTEXT_WORKBENCH)
             .relative()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -460,7 +451,7 @@ impl Workbench {
             )
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_title_bar(cx, metrics))
+            .child(self.render_title_bar(window, cx, metrics))
             .when_some(guest_drop_panel, |this, panel| this.child(panel))
             .child(body)
             .child(self.render_status_bar(cx, metrics))

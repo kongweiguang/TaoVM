@@ -13,6 +13,7 @@
 //! - 没有画面、通道断开、会话代次变化都显示原因与重试，不伪造“已就绪”。
 
 use crate::components;
+use crate::shortcuts;
 use crate::window_images::WindowImages;
 use crate::workbench::disabled_menu_item;
 use crate::workbench::drop::{self, GuestDropUi};
@@ -1628,6 +1629,7 @@ impl Render for DesktopView {
         let footer = self.render_footer(cx);
         let guest_drop_panel = drop::render_guest_drop_panel(&self.guest_drop, cx);
         v_flex()
+            .key_context(shortcuts::CONTEXT_GUEST_INPUT)
             .size_full()
             .bg(cx.theme().background)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {

@@ -2,11 +2,11 @@
 
 //! Appearance preference and TaoVM theme tokens.
 //!
-//! The porcelain palette defines one celadon accent, distinct surface levels and
-//! two explicit modes plus "follow system". The preference is a GPUI global
-//! because menus dispatch actions while their popup owns focus. Theme changes are
-//! written through the one function here so every window refreshes from the same
-//! tokens; components never read a second palette.
+//! The Apple HIG neutral palette defines one cobalt accent, distinct surface
+//! levels and two explicit modes plus "follow system". The preference is a GPUI
+//! global because menus dispatch actions while their popup owns focus. Theme
+//! changes are written through the one function here so every window refreshes
+//! from the same tokens; components never read a second palette.
 
 use crate::actions::{CycleAppearance, FollowSystem, SwitchToDark, SwitchToLight};
 use ::gpui::{App, Global, Hsla, WindowAppearance, px, rgb};
@@ -141,14 +141,22 @@ pub fn sync_system_appearance(system: WindowAppearance, cx: &mut App) {
 /// so token application must follow it rather than run once at startup.
 fn apply_mode(mode: ThemeMode, cx: &mut App) {
     Theme::change(mode, None, cx);
+    let dark = mode.is_dark();
     Theme::update(cx, |theme| {
-        apply_palette(theme, Palette::for_dark(mode.is_dark()))
+        apply_palette(theme, Palette::for_dark(dark), dark)
     });
 }
 
 /// Keep the semantic and component-specific colors in step. Kit buttons read
 /// `button_primary` and its state tokens, independently of `primary`.
-fn apply_palette(theme: &mut Theme, palette: Palette) {
+///
+/// The switch track uses `border_strong` so an off switch stays visible against
+/// a near-white panel; the thumb matches the accent foreground. Scrollbar
+/// tracks are fully transparent so they never paint an opaque strip, and text
+/// selection derives from the accent icon at a controlled alpha so it stays
+/// crisp without washing out the underlying glyphs. Radii follow a concentric
+/// 6/10/10 ladder so nested surfaces share a common center.
+fn apply_palette(theme: &mut Theme, palette: Palette, dark: bool) {
     theme.colors.background = palette.canvas;
     theme.colors.title_bar = palette.titlebar;
     theme.colors.title_bar_border = palette.border;
@@ -205,7 +213,7 @@ fn apply_palette(theme: &mut Theme, palette: Palette) {
     theme.colors.danger_foreground = palette.on_status;
     theme.colors.info = palette.accent_fill;
     theme.colors.info_foreground = palette.on_accent;
-    theme.colors.selection = palette.selected;
+    theme.colors.selection = palette.accent_icon.alpha(if dark { 0.28 } else { 0.22 });
     theme.colors.caret = palette.accent_icon;
     theme.colors.table = palette.card;
     theme.colors.table_head = palette.inset;
@@ -219,14 +227,23 @@ fn apply_palette(theme: &mut Theme, palette: Palette) {
     theme.colors.tab_active = palette.canvas;
     theme.colors.tab_foreground = palette.text_tertiary;
     theme.colors.tab_active_foreground = palette.text_primary;
-    theme.colors.scrollbar = palette.canvas;
+    theme.colors.scrollbar = palette.canvas.alpha(0.);
     theme.colors.scrollbar_thumb = palette.text_quaternary.alpha(0.45);
     theme.colors.scrollbar_thumb_hover = palette.text_tertiary.alpha(0.55);
+    theme.colors.switch = palette.border_strong;
+    theme.colors.switch_thumb = palette.on_accent;
     theme.colors.overlay = palette.overlay;
-    theme.radius = px(8.);
-    theme.radius_lg = px(11.);
-    theme.window_radius = px(12.);
+    theme.radius = px(6.);
+    theme.radius_lg = px(10.);
+    theme.window_radius = px(10.);
     theme.shadow = true;
+    #[cfg(target_os = "windows")]
+    {
+        // Segoe UI gives DirectWrite a crisp Latin face and lets it pick the
+        // matching Chinese fallback per glyph, instead of a single CJK font
+        // rendering Latin text with wrong metrics.
+        theme.font_family = "Segoe UI".into();
+    }
 }
 
 /// The product's two token sets. DESIGN.md documents their roles and the tests
@@ -267,73 +284,74 @@ struct Palette {
 
 impl Palette {
     /// Select the reviewed light or dark token set. Dark is a distinct surface
-    /// ladder, not an inversion of light.
+    /// ladder, not an inversion of light. Both follow the Apple HIG neutral
+    /// gray scale with a single cobalt accent; no warm beige or green tint.
     fn for_dark(dark: bool) -> Self {
         if dark {
             Self {
-                titlebar: c(0x192426),
-                sidebar: c(0x1A2527),
-                canvas: c(0x10191B),
-                card: c(0x202D30),
-                elevated: c(0x2A383B),
-                inset: c(0x162123),
-                border: c(0x334145),
-                border_strong: c(0x738686),
-                border_soft: c(0x283639),
-                text_primary: c(0xEAF1ED),
-                text_tertiary: c(0xAABAB8),
-                text_quaternary: c(0x839796),
-                accent_icon: c(0x83C1C5),
-                accent_text: c(0x9BCCD0),
-                accent_text_hover: c(0xB1DADD),
-                accent_on_soft: c(0xA4D2D3),
-                accent_fill: c(0x83C1C5),
-                accent_fill_hover: c(0x98CBCD),
-                accent_fill_pressed: c(0x72B2B6),
-                accent_soft: c(0x243C40),
-                on_accent: c(0x132D31),
-                on_status: c(0x172628),
-                hover: c(0xEAF1ED).alpha(0.065),
-                hover_fill: c(0x283639),
-                selected: c(0x2B4448),
-                selected_border: c(0x425A5D),
-                success: c(0x82CCAB),
-                warning: c(0xE6B477),
-                danger: c(0xF49A91),
-                overlay: c(0x090F11).alpha(0.60),
+                titlebar: c(0x161618),
+                sidebar: c(0x161618),
+                canvas: c(0x1C1C1E),
+                card: c(0x242426),
+                elevated: c(0x2C2C2E),
+                inset: c(0x202022),
+                border: c(0x38383A),
+                border_strong: c(0x5C5C60),
+                border_soft: c(0x2C2C2E),
+                text_primary: c(0xF5F5F7),
+                text_tertiary: c(0xA1A1A6),
+                text_quaternary: c(0x7C7C82),
+                accent_icon: c(0x64B5FF),
+                accent_text: c(0x78B8FF),
+                accent_text_hover: c(0x9ECEFF),
+                accent_on_soft: c(0x9ECEFF),
+                accent_fill: c(0x1166C2),
+                accent_fill_hover: c(0x1974D1),
+                accent_fill_pressed: c(0x0D57A8),
+                accent_soft: c(0x1B3250),
+                on_accent: c(0xFFFFFF),
+                on_status: c(0x111113),
+                hover: c(0xF5F5F7).alpha(0.065),
+                hover_fill: c(0x2E2E32),
+                selected: c(0x1E3554),
+                selected_border: c(0x2E4E78),
+                success: c(0x5CE08C),
+                warning: c(0xF8C456),
+                danger: c(0xFF8A80),
+                overlay: c(0x000000).alpha(0.56),
             }
         } else {
             Self {
-                titlebar: c(0xF4F3EF),
-                sidebar: c(0xEDEEEA),
-                canvas: c(0xF6F5F1),
-                card: c(0xFFFEFC),
+                titlebar: c(0xF5F5F7),
+                sidebar: c(0xF5F5F7),
+                canvas: c(0xFFFFFF),
+                card: c(0xF7F7FA),
                 elevated: c(0xFFFFFF),
-                inset: c(0xEFF1EE),
-                border: c(0xDDDCD5),
-                border_strong: c(0x7D8986),
-                border_soft: c(0xECEBE5),
-                text_primary: c(0x242F32),
-                text_tertiary: c(0x536363),
-                text_quaternary: c(0x718280),
-                accent_icon: c(0x296978),
-                accent_text: c(0x245D6A),
-                accent_text_hover: c(0x194D58),
-                accent_on_soft: c(0x245865),
-                accent_fill: c(0x286473),
-                accent_fill_hover: c(0x225966),
-                accent_fill_pressed: c(0x1A4D58),
-                accent_soft: c(0xE3EFEE),
+                inset: c(0xF0F0F5),
+                border: c(0xE5E5EA),
+                border_strong: c(0xC7C7CC),
+                border_soft: c(0xEFEFF4),
+                text_primary: c(0x1D1D1F),
+                text_tertiary: c(0x57575E),
+                text_quaternary: c(0x6E6E73),
+                accent_icon: c(0x0066CC),
+                accent_text: c(0x005BB7),
+                accent_text_hover: c(0x004494),
+                accent_on_soft: c(0x004D99),
+                accent_fill: c(0x0066CC),
+                accent_fill_hover: c(0x0055B3),
+                accent_fill_pressed: c(0x004494),
+                accent_soft: c(0xE8F2FF),
                 on_accent: c(0xFFFFFF),
                 on_status: c(0xFFFFFF),
-                hover: c(0x242F32).alpha(0.065),
-                hover_fill: c(0xE5E9E5),
-                selected: c(0xDCEAE8),
-                selected_border: c(0xC4D9D5),
-                success: c(0x156849),
-                warning: c(0x825218),
-                danger: c(0x9F3C37),
-                overlay: c(0x1A2729).alpha(0.36),
+                hover: c(0x1D1D1F).alpha(0.055),
+                hover_fill: c(0xE9E9EF),
+                selected: c(0xDCEBFF),
+                selected_border: c(0xB8D6FA),
+                success: c(0x16743A),
+                warning: c(0x925009),
+                danger: c(0xC41E22),
+                overlay: c(0x111113).alpha(0.32),
             }
         }
     }
@@ -405,42 +423,82 @@ mod tests {
     /// Pin the reviewed palette values and the actual Kit button mapping.
     fn palette_matches_the_reviewed_tokens() {
         let light = Palette::for_dark(false);
-        assert_eq!(light.accent_fill, c(0x286473));
-        assert_eq!(light.canvas, c(0xF6F5F1));
-        assert_eq!(light.selected, c(0xDCEAE8));
+        assert_eq!(light.accent_fill, c(0x0066CC));
+        assert_eq!(light.canvas, c(0xFFFFFF));
+        assert_eq!(light.selected, c(0xDCEBFF));
+        assert_eq!(light.titlebar, c(0xF5F5F7));
         let dark = Palette::for_dark(true);
-        assert_eq!(dark.canvas, c(0x10191B));
-        assert_eq!(dark.accent_icon, c(0x83C1C5));
-        for palette in [light, dark] {
+        assert_eq!(dark.canvas, c(0x1C1C1E));
+        assert_eq!(dark.accent_icon, c(0x64B5FF));
+        assert_eq!(dark.titlebar, c(0x161618));
+        for (palette, dark) in [(light, false), (dark, true)] {
             let mut theme = Theme::default();
-            apply_palette(&mut theme, palette);
+            apply_palette(&mut theme, palette, dark);
             assert_eq!(theme.button_primary, palette.accent_fill);
             assert_eq!(theme.button_primary_hover, palette.accent_fill_hover);
             assert_eq!(theme.button_primary_active, palette.accent_fill_pressed);
             assert_eq!(theme.button_primary_foreground, palette.on_accent);
             assert_eq!(theme.button_secondary, palette.inset);
+            assert_eq!(theme.colors.switch, palette.border_strong);
+            assert_eq!(theme.colors.switch_thumb, palette.on_accent);
+            assert_eq!(theme.colors.scrollbar, palette.canvas.alpha(0.));
+            assert_eq!(theme.radius, px(6.));
+            assert_eq!(theme.radius_lg, px(10.));
+            assert_eq!(theme.window_radius, px(10.));
         }
     }
 
     #[test]
     /// Guard readable text (4.5:1) and focus ink (3:1) on every revised surface.
-    fn porcelain_palette_contrast() {
+    /// Both modes use the Apple HIG neutral ladder with a cobalt accent; the
+    /// assertions cover every content-text, button and status pairing so a
+    /// future token tweak cannot silently drop a pair below WCAG AA.
+    fn apple_neutral_palette_contrast() {
         for dark in [false, true] {
             let p = Palette::for_dark(dark);
             for surface in [
                 p.canvas, p.sidebar, p.titlebar, p.card, p.elevated, p.inset, p.selected,
             ] {
-                assert!(contrast(p.text_primary, surface) >= 4.5);
-                assert!(contrast(p.text_tertiary, surface) >= 4.5);
-                assert!(contrast(p.accent_icon, surface) >= 3.);
+                assert!(
+                    contrast(p.text_primary, surface) >= 4.5,
+                    "text_primary on surface (dark={dark})"
+                );
+                assert!(
+                    contrast(p.text_tertiary, surface) >= 4.5,
+                    "text_tertiary on surface (dark={dark})"
+                );
+                assert!(
+                    contrast(p.accent_icon, surface) >= 3.,
+                    "accent_icon on surface (dark={dark})"
+                );
             }
             for fill in [p.accent_fill, p.accent_fill_hover, p.accent_fill_pressed] {
-                assert!(contrast(p.on_accent, fill) >= 4.5);
+                assert!(
+                    contrast(p.on_accent, fill) >= 4.5,
+                    "on_accent on accent fill (dark={dark})"
+                );
             }
-            assert!(contrast(p.accent_on_soft, p.accent_soft) >= 4.5);
+            assert!(
+                contrast(p.accent_on_soft, p.accent_soft) >= 4.5,
+                "accent_on_soft on accent_soft (dark={dark})"
+            );
+            assert!(
+                contrast(p.accent_text, p.canvas) >= 4.5,
+                "accent_text on canvas (dark={dark})"
+            );
+            assert!(
+                contrast(p.accent_text, p.elevated) >= 4.5,
+                "accent_text on elevated (dark={dark})"
+            );
             for status in [p.success, p.warning, p.danger] {
-                assert!(contrast(status, p.card) >= 4.5);
-                assert!(contrast(p.on_status, status) >= 4.5);
+                assert!(
+                    contrast(status, p.card) >= 4.5,
+                    "status on card (dark={dark})"
+                );
+                assert!(
+                    contrast(p.on_status, status) >= 4.5,
+                    "on_status on status (dark={dark})"
+                );
             }
         }
     }

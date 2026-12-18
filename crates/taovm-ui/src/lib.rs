@@ -17,6 +17,7 @@ pub mod error;
 pub mod model;
 pub mod settings;
 pub mod shortcuts;
+pub mod titlebar;
 mod window_images;
 pub mod wizard;
 pub mod workbench;

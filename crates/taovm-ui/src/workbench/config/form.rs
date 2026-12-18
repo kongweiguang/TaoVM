@@ -667,18 +667,26 @@ impl Workbench {
                     h_flex()
                         .gap_1()
                         .child(
-                            components::segment("自动适配", editor.display_auto)
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.set_config_display_auto(true, cx)
-                                })),
+                            components::segment(
+                                "config-display-auto",
+                                "自动适配",
+                                editor.display_auto,
+                            )
+                            .disabled(locked)
+                            .on_click(cx.listener(
+                                |this, _, _window, cx| this.set_config_display_auto(true, cx),
+                            )),
                         )
                         .child(
-                            components::segment("固定", !editor.display_auto)
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.set_config_display_auto(false, cx)
-                                })),
+                            components::segment(
+                                "config-display-fixed",
+                                "固定",
+                                !editor.display_auto,
+                            )
+                            .disabled(locked)
+                            .on_click(cx.listener(
+                                |this, _, _window, cx| this.set_config_display_auto(false, cx),
+                            )),
                         ),
                 );
                 if !editor.display_auto {
@@ -724,7 +732,8 @@ impl Workbench {
                     let selected =
                         std::mem::discriminant(&editor.network) == std::mem::discriminant(&choice);
                     let supported = network_scope.supports(&choice) && !locked;
-                    let segment = components::segment(label, selected);
+                    let segment =
+                        components::segment(format!("config-network-{label}"), label, selected);
                     segments = segments.child(segment.disabled(!supported).on_click(cx.listener(
                         move |this, _, _window, cx| this.set_config_network(choice.clone(), cx),
                     )));
@@ -763,11 +772,14 @@ impl Workbench {
                 let mut segments = h_flex().gap_1();
                 for (choice, label) in choices {
                     segments = segments.child(
-                        components::segment(label, editor.clipboard == choice).on_click(
-                            cx.listener(move |this, _, _window, cx| {
-                                this.set_config_clipboard(choice, cx)
-                            }),
-                        ),
+                        components::segment(
+                            format!("config-clipboard-{label}"),
+                            label,
+                            editor.clipboard == choice,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, _window, cx| this.set_config_clipboard(choice, cx),
+                        )),
                     );
                 }
                 segments.into_any_element()
