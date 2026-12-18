@@ -8,10 +8,10 @@
 //!   错误，不清空成“没有记录”误导用户；
 //! - 页面不自己拼接任何数据库 detail，只展示应用层封闭类型的中文文案和稳定码。
 
-use super::{DetailTab, Workbench};
+use super::Workbench;
 use crate::error::UiError;
 use ::gpui::{
-    AppContext as _, Context, InteractiveElement as _, ParentElement as _,
+    AppContext as _, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
@@ -361,28 +361,85 @@ impl Workbench {
         .detach();
     }
 
-    /// 显式刷新：保留已显示的旧列表，失败时只叠加错误与重试入口。
-    pub(super) fn refresh_activity(&mut self, cx: &mut Context<Self>) {
-        let Some(machine) = self.selected_machine() else {
-            return;
-        };
+    /// 显式刷新指定机器：保留已显示的旧列表，失败时只叠加错误与重试入口。
+    /// 不读取 selected，因此侧栏 B 的活动对话框不会刷新或重试 A。
+    pub(super) fn refresh_activity_for(&mut self, id: MachineId, cx: &mut Context<Self>) {
+        self.activity.select_machine(id);
         self.activity.mark_stale();
-        self.request_activity(machine.id(), cx);
+        self.request_activity(id, cx);
         cx.notify();
     }
 
-    /// 从侧栏菜单“查看日志”进入活动页并读取；不打开外部程序。
-    pub(super) fn open_activity_for(
+    /// 侧栏/页头菜单的统一入口；活动是按需模态框，不再占用 DetailTab。
+    pub(super) fn open_activity_for_machine(
         &mut self,
         id: MachineId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.select_machine(id, window, cx) {
+        self.open_activity_dialog(id, window, cx);
+    }
+
+    /// Open the selected-by-id machine's activity timeline in a modal. The
+    /// dialog reuses the existing timeline renderer inside a Workbench context,
+    /// while all refresh/log callbacks carry the explicit id rather than selected.
+    pub(super) fn open_activity_dialog(
+        &mut self,
+        machine_id: MachineId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(machine) = self.machine_by_id(machine_id) else {
+            self.show_toast("虚拟机不存在或已从列表移除", super::ToastKind::Info, cx);
             return;
-        }
-        self.set_tab(DetailTab::Activity, window, cx);
-        self.refresh_activity(cx);
+        };
+        self.activity.select_machine(machine_id);
+        self.activity.mark_stale();
+        self.ensure_activity_status(&machine, cx);
+        let title = format!("{} · 活动与日志", machine.name().as_str());
+        let width = super::dialog_width(window.bounds().size.width, 720.);
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            // Dialog builders receive &mut App. Updating through the weak entity
+            // gives the existing renderer its proper Context<Workbench> without
+            // making the dialog a second owner of activity state.
+            let content = weak
+                .upgrade()
+                .map(|entity| {
+                    entity.update(cx, |this, cx| {
+                        if let Some(machine) = this.machine_by_id(machine_id) {
+                            this.render_activity(&machine, cx)
+                        } else {
+                            div().into_any_element()
+                        }
+                    })
+                })
+                .unwrap_or_else(|| div().into_any_element());
+            let close_weak = weak.clone();
+            dialog.title(title.clone()).width(width).child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("activity-dialog-scroll")
+                            .w_full()
+                            .max_h(px(420.))
+                            .overflow_y_scroll()
+                            .child(content),
+                    )
+                    .child(
+                        h_flex().w_full().justify_end().child(
+                            Button::new("activity-dialog-close")
+                                .primary()
+                                .label("关闭")
+                                .on_click(move |_, window, cx| {
+                                    Workbench::close_dialog_with_focus(&close_weak, window, cx)
+                                }),
+                        ),
+                    ),
+            )
+        });
     }
 
     /// 打开由真实活动记录生成的日志对话框；不读取磁盘文件或任何原始错误文本。
@@ -390,13 +447,15 @@ impl Workbench {
     /// 弹窗每次重建时从活动取景器读取最新状态：空列表失败显示固定脱敏错误与
     /// “重试”按钮（触发同一后台读取），成功后自动切回日志行；不会把失败误报
     /// 成“正在读取”。
-    pub(super) fn open_activity_log_dialog(
+    pub(super) fn open_activity_log_dialog_for(
         &mut self,
-        machine: &taovm_domain::Machine,
+        machine_id: MachineId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let machine_id = machine.id();
+        let Some(machine) = self.machine_by_id(machine_id) else {
+            return;
+        };
         let title = format!("{} · 日志", machine.name().as_str());
         let width = super::dialog_width(window.bounds().size.width, 620.);
         let weak = cx.entity().downgrade();
@@ -492,7 +551,8 @@ impl Workbench {
                         .disabled(loading)
                         .label("重试")
                         .on_click(move |_, _window, cx| {
-                            let _ = retry_weak.update(cx, |this, cx| this.refresh_activity(cx));
+                            let _ = retry_weak
+                                .update(cx, |this, cx| this.refresh_activity_for(machine_id, cx));
                         }),
                 );
             }

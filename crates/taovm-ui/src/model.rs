@@ -6,6 +6,7 @@
 //! here so they can be tested without a window. The view still owns rendering,
 //! but it must not reimplement these rules in a callback.
 
+use crate::error::UiError;
 use ::gpui::{Pixels, Size, px};
 use std::{
     collections::{HashMap, HashSet},
@@ -21,6 +22,128 @@ use taovm_domain::{
     CapabilityId, ChangeEffect, ConfigChange, ConfigField, ConfigValue, DisplayMode,
     LifecycleState, Machine, MachineId, MachineSpec, NetworkMode, Timestamp,
 };
+
+/// A keyed asynchronous read's public state. `Failed` is deliberately a settled
+/// state: rendering the same key must not turn a permanent error into a render
+/// loop, while an explicit stale/retry transition can reopen the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadState<T> {
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(UiError),
+}
+
+/// Single-flight load state for one replaceable key (for example a MachineId).
+///
+/// The three public fields are the frozen Wave 2 contract. `refreshing` is
+/// private so callers cannot accidentally forge an in-flight state with a struct
+/// literal; use `begin_refresh` when the last Ready value must remain visible
+/// during stale-while-revalidate. Results for an old key are ignored by the
+/// finish methods, which prevents a slow A response from overwriting B.
+#[derive(Debug, Clone)]
+pub struct KeyedLoadState<K, T> {
+    pub key: Option<K>,
+    pub state: LoadState<T>,
+    pub stale: bool,
+    refreshing: bool,
+}
+
+impl<K, T> Default for KeyedLoadState<K, T> {
+    /// Start with no key and no request; no K/T Default bound is needed.
+    fn default() -> Self {
+        Self {
+            key: None,
+            state: LoadState::Idle,
+            stale: false,
+            refreshing: false,
+        }
+    }
+}
+
+impl<K: PartialEq, T> KeyedLoadState<K, T> {
+    /// Whether this key needs a new request. Loading and a settled error for the
+    /// same non-stale key are single-flight/closed respectively; Ready is also
+    /// served from cache until marked stale. A different key always starts clean.
+    pub fn should_fetch(&self, key: &K) -> bool {
+        // A new key is allowed to supersede an old key's refresh; only the
+        // same key is single-flight. This keeps A's slow request from blocking B.
+        if self.key.as_ref() != Some(key) {
+            return true;
+        }
+        if self.refreshing {
+            return false;
+        }
+        match &self.state {
+            LoadState::Loading => false,
+            LoadState::Ready(_) => self.stale,
+            LoadState::Failed(_) => self.stale,
+            LoadState::Idle => true,
+        }
+    }
+
+    /// Begin an ordinary fetch. This intentionally replaces the visible state
+    /// with Loading; callers that want to keep the last Ready value choose
+    /// begin_refresh instead, making the SWR decision explicit at the call site.
+    pub fn begin_fetch(&mut self, key: K) {
+        self.key = Some(key);
+        self.state = LoadState::Loading;
+        self.stale = false;
+        self.refreshing = false;
+    }
+
+    /// Begin stale-while-revalidate without discarding the last Ready value.
+    /// A key change or a non-Ready state falls back to an ordinary fetch because
+    /// there is no same-key value that would be honest to display for the new key.
+    pub fn begin_refresh(&mut self, key: K) {
+        if self.key.as_ref() == Some(&key) && matches!(self.state, LoadState::Ready(_)) {
+            self.stale = true;
+            self.refreshing = true;
+            return;
+        }
+        self.begin_fetch(key);
+    }
+
+    /// Accept a successful response only for the currently requested key.
+    pub fn finish_ok(&mut self, key: K, value: T) {
+        if self.key.as_ref() != Some(&key) {
+            return;
+        }
+        self.state = LoadState::Ready(value);
+        self.stale = false;
+        self.refreshing = false;
+    }
+
+    /// Accept an error only for the current key. The settled Failed state stops
+    /// automatic refetching; callers can use mark_stale for an explicit retry.
+    pub fn finish_err(&mut self, key: K, err: UiError) {
+        if self.key.as_ref() != Some(&key) {
+            return;
+        }
+        self.state = LoadState::Failed(err);
+        self.stale = false;
+        self.refreshing = false;
+    }
+
+    /// Invalidate the current key for an explicit retry or revalidation. The
+    /// last Ready value remains available until the caller begins the request.
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
+    /// Whether a same-key Ready value is currently being revalidated.
+    pub fn is_refreshing(&self) -> bool {
+        self.refreshing
+    }
+
+    /// Forget the key, value, error and in-flight marker together.
+    pub fn reset(&mut self) {
+        self.key = None;
+        self.state = LoadState::Idle;
+        self.stale = false;
+        self.refreshing = false;
+    }
+}
 
 /// 网络模式的唯一文案来源。总览与配置对照必须用同一种说法，否则同一台机器
 /// 会在两个页面显示不同的网络名称。
@@ -69,6 +192,70 @@ impl LayoutMetrics {
     }
 }
 
+/// Result of the titlebar/Ctrl+B sidebar action. Narrow drawer state is
+/// ephemeral and never writes the persisted wide-window preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarToggleState {
+    pub sidebar_collapsed: bool,
+    pub narrow_drawer_open: bool,
+    pub persist: bool,
+}
+
+/// Apply the Kerminal-style split: wide windows persist collapse; narrow
+/// windows toggle only the occluding drawer and leave disk state untouched.
+pub fn toggle_sidebar_state(
+    narrow: bool,
+    sidebar_collapsed: bool,
+    narrow_drawer_open: bool,
+) -> SidebarToggleState {
+    if narrow {
+        SidebarToggleState {
+            sidebar_collapsed,
+            narrow_drawer_open: !narrow_drawer_open,
+            persist: false,
+        }
+    } else {
+        SidebarToggleState {
+            sidebar_collapsed: !sidebar_collapsed,
+            narrow_drawer_open: false,
+            persist: true,
+        }
+    }
+}
+
+/// Apply a toggle to the real preference and ephemeral drawer values. The
+/// returned `persist` flag is the only permission to schedule a disk write;
+/// narrow transitions deliberately leave `preferences` byte-for-byte untouched.
+pub fn apply_sidebar_toggle(
+    narrow: bool,
+    preferences: &mut WorkbenchPreferences,
+    narrow_drawer_open: &mut bool,
+) -> SidebarToggleState {
+    let next = toggle_sidebar_state(narrow, preferences.sidebar_collapsed, *narrow_drawer_open);
+    if !narrow {
+        preferences.sidebar_collapsed = next.sidebar_collapsed;
+    }
+    *narrow_drawer_open = next.narrow_drawer_open;
+    next
+}
+
+/// Return the actual sidebar width, or None when it must be completely hidden.
+/// There is intentionally no collapsed rail width in this contract.
+pub fn visible_sidebar_width(
+    narrow: bool,
+    sidebar_collapsed: bool,
+    narrow_drawer_open: bool,
+    expanded_width: f32,
+) -> Option<f32> {
+    if narrow {
+        narrow_drawer_open.then_some(expanded_width)
+    } else if sidebar_collapsed {
+        None
+    } else {
+        Some(expanded_width)
+    }
+}
+
 /// 列表移除/永久删除在界面上可提前判断的阻断原因；真正的活动会话、写入、
 /// 路径归属与外部引用仍由后端在锁内复核，菜单只负责不给出明显无效的动作。
 /// 返回 `None` 表示界面允许发起（后端仍可能因更细的事实阻断）。
@@ -83,7 +270,7 @@ pub fn list_management_unavailable_reason(
         .operations()
         .any(|operation| !operation.status().is_terminal())
     {
-        return Some("有未结束的任务，先到任务中心处理".to_owned());
+        return Some("有未结束的任务，先在顶部任务面板处理".to_owned());
     }
     if console_active {
         return Some("有活动会话；先等待或停止".to_owned());
@@ -338,8 +525,9 @@ pub fn selection_after_create(
 
 /// 窄窗建机成功后是否收起遮罩式侧栏：只处理“窄窗且抽屉当前展开”这一
 /// 情形；宽窗的侧栏偏好、其它选择状态与未保存草稿保护都不在这里改动。
-pub fn collapse_narrow_sidebar_after_create(narrow: bool, already_collapsed: bool) -> bool {
-    narrow && !already_collapsed
+/// 抽屉状态是临时的，不能在这里读取或修改持久化的 sidebar_collapsed。
+pub fn collapse_narrow_sidebar_after_create(narrow: bool, drawer_open: bool) -> bool {
+    narrow && drawer_open
 }
 
 /// 键盘/菜单移动的插入下标（含被移动项的可见坐标，“放到哪一项之前”）。
@@ -755,7 +943,7 @@ pub struct OverlayState {
     pub modal_open: bool,
     /// 菜单、下拉等 deferred 浮层。由库自己的登记判定，不逐个菜单记账。
     pub popup_open: bool,
-    /// 工作台自己持有实体的右键菜单（侧栏行与 58px 图标栏共用）。
+    /// 工作台自己持有实体的右键菜单（侧栏行与页头共用）。
     ///
     /// 它单独一项，而不是并进 `popup_open`：库的 raw deferred 层不一定能把焦点
     /// 交给菜单，而工作台手上有菜单实体，可以不等焦点就直接关掉。
@@ -1202,6 +1390,90 @@ mod tests {
         .unwrap()
     }
 
+    /// Construct a stable error for load-state transitions without a backend.
+    fn load_error() -> UiError {
+        UiError::new("TAOVM_TEST_LOAD", "读取失败", Some("显式重试"))
+    }
+
+    /// A new key fetches once, then Loading and Ready are both single-flight.
+    #[test]
+    fn keyed_load_starts_and_finishes_without_duplicate_fetches() {
+        let mut state = KeyedLoadState::<&str, u32>::default();
+        assert!(state.should_fetch(&"machine-a"));
+        state.begin_fetch("machine-a");
+        assert_eq!(state.state, LoadState::Loading);
+        assert!(!state.should_fetch(&"machine-a"));
+        state.finish_ok("machine-a", 7);
+        assert_eq!(state.state, LoadState::Ready(7));
+        assert!(!state.should_fetch(&"machine-a"));
+        state.begin_fetch("machine-a");
+        assert_eq!(state.state, LoadState::Loading);
+        state.finish_ok("machine-a", 8);
+    }
+
+    /// A settled error cannot cause an infinite render/fetch loop, but an
+    /// explicit stale marker is a deliberate retry path.
+    #[test]
+    fn keyed_load_error_requires_explicit_retry() {
+        let mut state = KeyedLoadState::<&str, u32>::default();
+        state.begin_fetch("machine-a");
+        state.finish_err("machine-a", load_error());
+        assert!(matches!(state.state, LoadState::Failed(_)));
+        assert!(!state.should_fetch(&"machine-a"));
+        state.mark_stale();
+        assert!(state.should_fetch(&"machine-a"));
+        state.begin_fetch("machine-a");
+        assert_eq!(state.state, LoadState::Loading);
+        assert!(!state.should_fetch(&"machine-a"));
+    }
+
+    /// Changing keys invalidates the old request and late responses cannot
+    /// overwrite the new key's state.
+    #[test]
+    fn keyed_load_key_change_and_late_results_are_isolated() {
+        let mut state = KeyedLoadState::<&str, u32>::default();
+        state.begin_fetch("machine-a");
+        assert!(state.should_fetch(&"machine-b"));
+        state.begin_fetch("machine-b");
+        state.finish_ok("machine-a", 1);
+        assert_eq!(state.state, LoadState::Loading);
+        state.finish_err("machine-a", load_error());
+        assert_eq!(state.state, LoadState::Loading);
+        state.finish_ok("machine-b", 2);
+        assert_eq!(state.key, Some("machine-b"));
+        assert_eq!(state.state, LoadState::Ready(2));
+        assert!(state.should_fetch(&"machine-a"));
+    }
+
+    /// Stale-while-revalidate keeps the last Ready value visible and prevents a
+    /// second request until the refresh settles.
+    #[test]
+    fn keyed_load_refresh_preserves_ready_value() {
+        let mut state = KeyedLoadState::<&str, u32>::default();
+        state.begin_fetch("machine-a");
+        state.finish_ok("machine-a", 10);
+        state.mark_stale();
+        assert!(state.should_fetch(&"machine-a"));
+        state.begin_refresh("machine-a");
+        assert!(state.is_refreshing());
+        assert_eq!(state.state, LoadState::Ready(10));
+        assert!(!state.should_fetch(&"machine-a"));
+        assert!(state.should_fetch(&"machine-b"));
+        state.finish_ok("machine-a", 11);
+        assert!(!state.is_refreshing());
+        assert_eq!(state.state, LoadState::Ready(11));
+        assert!(!state.stale);
+        state.reset();
+        assert_eq!(state.key, None);
+        assert_eq!(state.state, LoadState::Idle);
+        state.begin_fetch("machine-a");
+        state.reset();
+        state.finish_ok("machine-a", 99);
+        state.finish_err("machine-a", load_error());
+        assert_eq!(state.key, None);
+        assert_eq!(state.state, LoadState::Idle);
+    }
+
     /// Search matches the displayed family/arch labels and the description.
     #[test]
     fn search_covers_name_family_arch_and_description() {
@@ -1376,11 +1648,11 @@ mod tests {
         );
     }
 
-    /// 窄窗建机成功才收起遮罩抽屉；宽窗侧栏偏好和已收起状态保持原样。
+    /// 窄窗建机成功只关闭临时抽屉；宽窗和已关闭抽屉都不产生副作用。
     #[test]
     fn narrow_creation_only_collapses_an_open_overlay_drawer() {
-        assert!(collapse_narrow_sidebar_after_create(true, false));
-        assert!(!collapse_narrow_sidebar_after_create(true, true));
+        assert!(!collapse_narrow_sidebar_after_create(true, false));
+        assert!(collapse_narrow_sidebar_after_create(true, true));
         assert!(!collapse_narrow_sidebar_after_create(false, false));
         assert!(!collapse_narrow_sidebar_after_create(false, true));
     }
@@ -1455,8 +1727,37 @@ mod tests {
         assert_eq!(both.describe(), Some("镜像下载或导入"));
     }
 
+    /// Narrow toggles never mutate the persisted preference; wide collapse
+    /// removes the sidebar entirely instead of leaving an icon rail.
+    #[test]
+    fn sidebar_toggle_separates_ephemeral_drawer_from_persisted_collapse() {
+        let mut preferences = WorkbenchPreferences::default();
+        let mut drawer_open = false;
+        let narrow = apply_sidebar_toggle(true, &mut preferences, &mut drawer_open);
+        assert!(!narrow.sidebar_collapsed);
+        assert!(narrow.narrow_drawer_open);
+        assert!(!narrow.persist);
+        assert!(!preferences.sidebar_collapsed);
+        assert!(drawer_open);
+        let narrow_closed = apply_sidebar_toggle(true, &mut preferences, &mut drawer_open);
+        assert!(!narrow_closed.sidebar_collapsed);
+        assert!(!narrow_closed.narrow_drawer_open);
+        assert!(!narrow_closed.persist);
+        assert!(!preferences.sidebar_collapsed);
+        assert!(!drawer_open);
+
+        let wide = apply_sidebar_toggle(false, &mut preferences, &mut drawer_open);
+        assert!(wide.sidebar_collapsed);
+        assert!(wide.persist);
+        assert!(preferences.sidebar_collapsed);
+        assert_eq!(visible_sidebar_width(false, true, false, 236.), None);
+        assert_eq!(visible_sidebar_width(false, false, false, 236.), Some(236.));
+        assert_eq!(visible_sidebar_width(true, false, true, 236.), Some(236.));
+        assert_eq!(visible_sidebar_width(true, false, false, 236.), None);
+    }
+
     /// The reviewed breakpoints must stack the information column below 1150 and
-    /// switch to the rail below 900.
+    /// switch to the occluding drawer below 900.
     #[test]
     fn layout_breakpoints_match_the_spec() {
         let desktop = LayoutMetrics::for_size(::gpui::size(px(1280.), px(800.)));
@@ -1474,7 +1775,7 @@ mod tests {
         assert!(narrow.compact_height);
         assert!(narrow.very_compact_height);
 
-        // 验收最小窗口 790×600 必须走图标轨 + 抽屉侧栏，且高度进入紧凑区；
+        // 验收最小窗口 790×600 必须走遮罩抽屉，且高度进入紧凑区；
         // 菜单/“去安装/恢复状态”都是弹层，不依赖宽侧栏展开。
         let minimum = LayoutMetrics::for_size(::gpui::size(px(790.), px(600.)));
         assert!(minimum.narrow);

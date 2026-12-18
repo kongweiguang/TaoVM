@@ -271,7 +271,7 @@ fn print_check(command: &Command) {
     println!("host: {} {}", std::env::consts::OS, std::env::consts::ARCH);
     println!("window: 1280x800 default, clamped to the primary display; minimum 790x600");
     println!(
-        "layout: sidebar 204-320 px, rail 58 px, detail stacks below 1150 px, rail below 900 px"
+        "layout: sidebar 204-320 px, hides completely when collapsed, overlays as drawer below 900 px; detail stacks below 1150 px"
     );
     println!("shortcuts: {}", shortcuts::summary());
     println!(

@@ -1,7 +1,7 @@
 // @author kongweiguang
 
-//! Workspace pages: page header, machine detail tabs, overview, tasks, images
-//! and the blocked-capability pages.
+//! Workspace pages: page header, four machine detail tabs, overview and images.
+//! Tasks and activity are on-demand dialogs rather than permanent pages.
 //!
 //! Everything on these pages is derived from the persisted machine snapshot or
 //! an explicit limitation. There are no sample machines, screenshots, progress
@@ -67,28 +67,18 @@ impl Workbench {
             self.ensure_ubuntu_status(&machine, cx);
             // Windows 11 只读预检：不执行介质、不读镜像内容；只在 Windows 机器上发起。
             self.ensure_windows_status(&machine, cx);
-            // Interop state is read from the mutable render path too: the page
-            // renders a snapshot, it must not start a channel from a pure view.
+            // The unified Interop tab owns all three read models. Each ensure
+            // method is generation-guarded, so rendering cannot start a write or
+            // create a request loop while the section is visible.
             if self.tab == DetailTab::Interop {
                 self.ensure_interop_status(&machine, cx);
-            }
-            // 连接页同样是“读取即取证”：转发报告与连接视图必须现场刷新，
-            // 不能把上次启动的结论留给新一轮运行。
-            if self.tab == DetailTab::Connection {
-                self.ensure_connection_view(&machine, window, cx);
-            }
-            // 共享页同样只读台账；确认动作必须来自按钮回调，渲染路径不会批准。
-            if self.tab == DetailTab::Shares {
-                self.ensure_shares_view(&machine, window, cx);
+                self.ensure_shares_status(&machine, window, cx);
+                self.ensure_connection_status(&machine, window, cx);
             }
             // 快照页的只读事实（一致性 + 清单）同样从可变渲染路径读取：它是
             // generation-guarded 的读取，不会在纯视图函数里发起写操作。
             if self.tab == DetailTab::Snapshots {
                 self.ensure_snapshot_status(&machine, cx);
-            }
-            // 活动页只读 SQLite 时间线；同样在后台执行并带代次，切机器旧响应丢弃。
-            if self.tab == DetailTab::Activity {
-                self.ensure_activity_status(&machine, cx);
             }
         }
 
@@ -115,13 +105,6 @@ impl Workbench {
                     cx,
                 )
                 .into_any_element(),
-            WorkspacePage::Tasks => self
-                .render_page_header(
-                    "任务中心",
-                    "安装、导入和快照任务会在这里显示阶段、错误和取消状态。",
-                    cx,
-                )
-                .into_any_element(),
         };
 
         let tabs = if self.page == WorkspacePage::Machines && selected.is_some() {
@@ -136,7 +119,6 @@ impl Workbench {
                 None => self.render_machines_empty(cx, metrics),
             },
             WorkspacePage::Images => self.render_images_page(cx),
-            WorkspacePage::Tasks => self.render_tasks_page(cx),
         };
 
         let horizontal = if metrics.narrow { px(16.) } else { px(24.) };
@@ -425,17 +407,21 @@ impl Workbench {
                                 .small()
                                 .icon(IconName::RefreshCw)
                                 .label("刷新状态")
-                                .on_click(
-                                    cx.listener(|this, _, _window, cx| this.observe_selected(cx)),
-                                )
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.observe_machine_for(header_machine_id, cx)
+                                }))
                         } else if intent {
                             Button::new("machine-recover")
                                 .secondary()
                                 .small()
                                 .icon(IconName::RefreshCw)
                                 .label("恢复状态")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_recover_confirmation(window, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_recover_confirmation_for(
+                                        header_machine_id,
+                                        window,
+                                        cx,
+                                    )
                                 }))
                         } else if paused && can_control {
                             Button::new("machine-resume")
@@ -443,8 +429,12 @@ impl Workbench {
                                 .small()
                                 .icon(IconName::Play)
                                 .label("继续")
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.run_lifecycle(super::LifecycleAction::Resume, cx)
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.run_lifecycle_for(
+                                        header_machine_id,
+                                        super::LifecycleAction::Resume,
+                                        cx,
+                                    )
                                 }))
                         } else if paused {
                             // 暂停中但没有控制句柄：继续必失败，不把按钮扮成可用。
@@ -471,9 +461,9 @@ impl Workbench {
                                 .small()
                                 .icon(IconName::Play)
                                 .label("启动")
-                                .on_click(
-                                    cx.listener(|this, _, _window, cx| this.start_selected(cx)),
-                                )
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.start_machine_for(header_machine_id, cx)
+                                }))
                         } else {
                             Button::new("machine-reason")
                                 .secondary()
@@ -497,8 +487,8 @@ impl Workbench {
                                     this.tooltip("编辑配置").accessibility_label("编辑配置")
                                 })
                                 .when(!metrics.tight, |this| this.label("编辑配置"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_tab(DetailTab::Config, window, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.on_edit_config(header_machine_id, window, cx)
                                 })),
                         )
                     })
@@ -684,13 +674,28 @@ impl Workbench {
         let body = match self.tab {
             DetailTab::Overview => self.render_overview(machine, cx, metrics),
             DetailTab::Config => self.render_config(machine, cx, metrics),
-            DetailTab::Connection => self.render_connection(machine, cx),
-            DetailTab::Shares => self.render_shares(machine, cx),
+            DetailTab::Interop => self.render_unified_interop(machine, cx),
             DetailTab::Snapshots => self.render_snapshots(cx),
-            DetailTab::Activity => self.render_activity(machine, cx),
-            DetailTab::Interop => self.render_interop(cx),
         };
         content.child(body).into_any_element()
+    }
+
+    /// Render the frozen Interop IA as three clearly labelled sections. Wave 2A
+    /// can streamline each section's interior without changing tab or command
+    /// contracts in this file.
+    fn render_unified_interop(&mut self, machine: &Machine, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(components::section_heading(cx, "Tools / 剪贴板"))
+            .child(self.render_interop(cx))
+            .child(components::hairline(cx))
+            .child(components::section_heading(cx, "共享文件夹"))
+            .child(self.render_shares(machine, cx))
+            .child(components::hairline(cx))
+            .child(components::section_heading(cx, "SSH / Kerminal"))
+            .child(self.render_connection(machine, cx))
+            .into_any_element()
     }
 
     /// Inline error banner with a safe retry. The wire code and hint are shown;
@@ -1287,14 +1292,15 @@ impl Workbench {
                 | model::PendingRestartState::Unsupported(reason) => reason.clone(),
             }
         };
+        let config_machine_id = machine.id();
         let mut actions = h_flex().items_center().gap_2().child(
             Button::new("overview-pending-open-config")
                 .secondary()
                 .small()
                 .label("查看配置")
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.set_tab(DetailTab::Config, window, cx)),
-                ),
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.on_edit_config(config_machine_id, window, cx)
+                })),
         );
         if applying {
             actions = actions.child(

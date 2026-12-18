@@ -8,10 +8,10 @@ use super::super::interop::{PairingCodeState, pairing_countdown, refresh_exec_di
 use super::super::snapshots;
 use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench, now};
 use crate::{components, model};
-use ::gpui::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div, px};
+use ::gpui::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window, div, px};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -19,7 +19,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use taovm_domain::{LifecycleState, Machine, Operation};
+use taovm_domain::{LifecycleState, Machine, Operation, OperationKind};
 
 impl Workbench {
     /// 快照页（P21b 接入；P21c 合入正式基线）。
@@ -741,8 +741,9 @@ impl Workbench {
     /// 空态区分“从未有活动”和“当前分类无匹配”；读取失败保留旧列表并给出
     /// 重试按钮，绝不让错误伪装成“没有记录”。时间线只显示应用层封闭事件
     /// 的中文摘要与稳定结果码，不渲染数据库原始 detail。
-    pub(super) fn render_activity(&self, machine: &Machine, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_activity(&self, machine: &Machine, cx: &mut Context<Self>) -> AnyElement {
         let panel = &self.activity;
+        let machine_id = machine.id();
         let current = now();
         let total = panel.entries.as_ref().map(Vec::len).unwrap_or(0);
         let visible = panel.visible_entries();
@@ -783,17 +784,17 @@ impl Workbench {
             .icon(IconName::RefreshCw)
             .label("刷新")
             .disabled(panel.loading)
-            .on_click(cx.listener(|this, _, _, cx| this.refresh_activity(cx)));
+            .on_click(cx.listener(move |this, _, _, cx| this.refresh_activity_for(machine_id, cx)));
         let open_log = Button::new("activity-open-log")
             .secondary()
             .small()
             .icon(IconName::ExternalLink)
             .label("打开日志")
-            .on_click(cx.listener(|this, _, window, cx| {
-                let Some(machine) = this.selected_machine() else {
-                    return;
-                };
-                this.open_activity_log_dialog(&machine, window, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                // The timeline is modal now; close it before opening the log
+                // viewer so two modal layers never compete for focus.
+                window.close_dialog(cx);
+                this.open_activity_log_dialog_for(machine_id, window, cx);
             }));
 
         let heading = v_flex()
@@ -840,7 +841,9 @@ impl Workbench {
                 .small()
                 .label("重试")
                 .disabled(panel.loading)
-                .on_click(cx.listener(|this, _, _, cx| this.refresh_activity(cx)));
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.refresh_activity_for(machine_id, cx)),
+                );
             let banner = h_flex()
                 .w_full()
                 .items_start()
@@ -926,7 +929,9 @@ impl Workbench {
                 .secondary()
                 .small()
                 .label("刷新")
-                .on_click(cx.listener(|this, _, _, cx| this.refresh_activity(cx)));
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.refresh_activity_for(machine_id, cx)),
+                );
             return body
                 .child(
                     components::card(cx).child(components::empty_state(
@@ -2297,8 +2302,48 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// 任务中心显示持久化操作和仍活跃的 P09 会话，安装取消仍由机器概览负责。
-    pub(super) fn render_tasks_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Open the on-demand task panel. The builder enters a Workbench context
+    /// through the weak entity so the existing real-task renderer and its
+    /// explicit-id callbacks remain the single implementation.
+    pub(crate) fn open_tasks_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = super::super::dialog_width(window.bounds().size.width, 720.);
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let content = weak
+                .upgrade()
+                .map(|entity| entity.update(cx, |this, cx| this.render_tasks_dialog(cx)))
+                .unwrap_or_else(|| div().into_any_element());
+            let close_weak = weak.clone();
+            dialog.title("顶部任务面板").width(width).child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("tasks-dialog-scroll")
+                            .w_full()
+                            .max_h(px(440.))
+                            .overflow_y_scroll()
+                            .child(content),
+                    )
+                    .child(
+                        h_flex().w_full().justify_end().child(
+                            Button::new("tasks-dialog-close")
+                                .primary()
+                                .label("关闭")
+                                .on_click(move |_, window, cx| {
+                                    Workbench::close_dialog_with_focus(&close_weak, window, cx)
+                                }),
+                        ),
+                    ),
+            )
+        });
+    }
+
+    /// Render persisted operations, interrupted work and active install sessions.
+    /// Recent terminal operations remain visible for recovery context; no sample
+    /// progress or fabricated task rows are introduced.
+    pub(super) fn render_tasks_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut tasks: Vec<(&Machine, Operation)> = self
             .machines
             .iter()
@@ -2317,6 +2362,17 @@ impl Workbench {
                 .then_with(|| left.1.id().cmp(&right.1.id()))
         });
 
+        let active_operations = tasks
+            .iter()
+            .filter(|(_, operation)| !operation.status().is_terminal())
+            .count();
+        let interrupted_operations = tasks
+            .iter()
+            .filter(|(_, operation)| {
+                operation.status() == taovm_domain::OperationStatus::Interrupted
+            })
+            .count();
+        let recent_operations = tasks.len().saturating_sub(active_operations);
         let mut active_installs = self.installation.active_install_ids().peekable();
         if tasks.is_empty() && active_installs.peek().is_none() {
             return components::empty_state(
@@ -2330,6 +2386,9 @@ impl Workbench {
         }
 
         let mut list = v_flex().w_full().gap_2();
+        if active_installs.peek().is_some() {
+            list = list.child(components::section_heading(cx, "活跃安装"));
+        }
         for id in active_installs {
             let Some((machine, view)) = self
                 .machines
@@ -2351,6 +2410,9 @@ impl Workbench {
                 .map(super::installation::progress_line)
                 .or_else(|| status.map(|value| value.stage_label.clone()))
                 .unwrap_or_else(|| "等待阶段回报".to_owned());
+            let install_cancellable =
+                view.install.cancel.is_some() && !view.install.cancel_requested;
+            let install_cancel_requested = view.install.cancel_requested;
             list = list.child(
                 h_flex()
                     .w_full()
@@ -2380,15 +2442,49 @@ impl Workbench {
                             ),
                     )
                     .child(
-                        Button::new(format!("task-show-install-{id}"))
-                            .secondary()
-                            .small()
-                            .label("查看进度")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.guide_to_install(id, window, cx)
-                            })),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when(install_cancellable || install_cancel_requested, |this| {
+                                this.child(
+                                    Button::new(format!("task-cancel-install-{id}"))
+                                        .secondary()
+                                        .small()
+                                        .disabled(self.busy.is_some() || !install_cancellable)
+                                        .label(if install_cancel_requested {
+                                            "正在取消…"
+                                        } else {
+                                            "取消任务"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_installation_task_for(
+                                                id,
+                                                super::super::installation::InstallationTask::Install,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(format!("task-show-install-{id}"))
+                                    .secondary()
+                                    .small()
+                                    .label("前往虚拟机")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        window.close_dialog(cx);
+                                        this.guide_to_install(id, window, cx)
+                                    })),
+                            ),
                     ),
             );
+        }
+        if !tasks.is_empty() {
+            list = list.child(components::section_heading(
+                cx,
+                format!(
+                    "机器任务 · 进行中 {active_operations} · 已中断 {interrupted_operations} · 最近 {recent_operations}"
+                ),
+            ));
         }
         for (machine, operation) in tasks {
             let cancellable = operation.is_cancellable()
@@ -2398,6 +2494,7 @@ impl Workbench {
             let machine_id = machine.id();
             let revision = machine.revision();
             let operation_id = operation.id();
+            let operation_kind = operation.kind();
             let progress = operation
                 .progress()
                 .map(|value| format!("{value}%"))
@@ -2462,20 +2559,48 @@ impl Workbench {
                         .text_color(cx.theme().muted_foreground)
                         .child(progress),
                 )
-                .when(cancellable, |this| {
-                    this.child(
-                        Button::new(format!("task-cancel-{}", operation_id.canonical()))
-                            .secondary()
-                            .small()
-                            .disabled(self.busy.is_some())
-                            .label("请求取消")
-                            .on_click(move |_, _window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.request_cancel_task(machine_id, revision, operation_id, cx)
-                                });
-                            }),
-                    )
-                });
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .when(cancellable, |this| {
+                            this.child(
+                                Button::new(format!("task-cancel-{}", operation_id.canonical()))
+                                    .secondary()
+                                    .small()
+                                    .disabled(self.busy.is_some())
+                                    .label("取消任务")
+                                    .on_click(move |_, _window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.request_cancel_task(
+                                                machine_id,
+                                                revision,
+                                                operation_id,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new(format!("task-open-{}", operation_id.canonical()))
+                                .secondary()
+                                .small()
+                                .label("前往虚拟机")
+                                .tooltip(
+                                    if operation.status()
+                                        == taovm_domain::OperationStatus::Interrupted
+                                    {
+                                        "打开目标机器，继续或重新处理中断任务"
+                                    } else {
+                                        "打开这条任务所属的虚拟机"
+                                    },
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_task_machine(machine_id, operation_kind, window, cx)
+                                })),
+                        ),
+                );
             list = list.child(row);
         }
 
@@ -2486,10 +2611,49 @@ impl Workbench {
                 div()
                     .text_size(px(11.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child("取消请求会在当前阶段到达可取消检查点后生效，不会提前显示为已取消。"),
+                    .child("取消请求会在当前阶段到达可取消检查点后生效，不会提前显示为已取消；已中断任务请前往所属虚拟机的恢复入口处理，任务面板不直接续作或放弃。"),
             )
             .child(list)
             .into_any_element()
+    }
+
+    /// Navigate to the machine that owns a task, choosing the recovery surface
+    /// appropriate to its kind. Selection is guarded; a dirty draft on another
+    /// machine requires an explicit save/discard decision instead of retargeting
+    /// the action or silently dropping the draft.
+    ///
+    /// Do not replace this with a generic resume/abandon call. Those domain
+    /// transitions need executor-owned stage, cancellability and cleanup evidence;
+    /// the dialog deliberately delegates recovery to the owning machine surface.
+    fn open_task_machine(
+        &mut self,
+        machine_id: taovm_domain::MachineId,
+        kind: OperationKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Navigation replaces the task modal rather than leaving it floating
+        // over the destination page.
+        window.close_dialog(cx);
+        match kind {
+            OperationKind::Install => self.guide_to_install(machine_id, window, cx),
+            OperationKind::SnapshotCreate
+            | OperationKind::SnapshotRestore
+            | OperationKind::Clone => self.open_snapshots_for(machine_id, window, cx),
+            _ => {
+                if !self.select_machine_for_destination(
+                    machine_id,
+                    super::super::WorkspacePage::Machines,
+                    super::super::DetailTab::Overview,
+                    window,
+                    cx,
+                ) {
+                    return;
+                }
+                self.set_page(super::super::WorkspacePage::Machines, window, cx);
+                self.set_tab(super::super::DetailTab::Overview, window, cx);
+            }
+        }
     }
 
     /// Request cancellation for a real persisted task.
@@ -2504,6 +2668,7 @@ impl Workbench {
             return;
         }
         self.busy = Some(BusyKind::Mutation);
+        cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx

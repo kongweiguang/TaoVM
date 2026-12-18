@@ -194,7 +194,7 @@ impl FieldId {
                 "独立开启图片剪贴板（默认关闭）。仅同步有界 PNG；需双方协商能力、平台适配器就绪与当前焦点；未验证平台不会显示可用。"
             }
             Self::Shares => {
-                "在「共享」页选择目录、确认权限或撤销访问；这里移除只改配置，不会撤销已确认的共享。"
+                "在「互通」页的共享文件夹区选择目录、确认权限或撤销访问；这里移除只改配置，不会撤销已确认的共享。"
             }
             Self::Tools => {
                 "下次启动生效。Ubuntu 从系统盘启动时只有同时启用受限 Tools 通道才建立受限网络连接；仍须在来宾内真实配对。"
@@ -1345,6 +1345,7 @@ impl Workbench {
                 .background_spawn(async move { backend.update_config(id, revision, changes) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let save_succeeded = result.is_ok();
                 this.busy = None;
                 match result {
                     Ok(updated) => {
@@ -1413,6 +1414,26 @@ impl Workbench {
                         this.error = Some(shown);
                     }
                 }
+                if this.pending_navigation.is_some() {
+                    if save_succeeded && !this.config_is_dirty(cx) {
+                        // The exact target captured before opening the dialog is
+                        // resumed only after the authoritative save succeeds.
+                        this.resume_pending_navigation(window, cx);
+                    } else if save_succeeded {
+                        // Edits typed while the write was in flight are still dirty;
+                        // do not strand them by navigating away underneath the user.
+                        // This checks the draft itself, not just visible-tab state,
+                        // because a machine-switch guard can own a hidden editor.
+                        this.config_navigation_error = Some(UiError::new(
+                            "TAOVM_CONFIG_EDITED_DURING_SAVE",
+                            "配置已保存，但保存期间又有新修改",
+                            Some("请再次保存，或选择继续编辑"),
+                        ));
+                    } else {
+                        this.config_navigation_error =
+                            this.error.as_ref().map(|shown| shown.error.clone());
+                    }
+                }
                 cx.notify();
             });
         })
@@ -1468,12 +1489,12 @@ fn set_input(
 mod tests {
     use super::*;
 
-    /// 配置分类不能再声称共享新增不可用：应指向真实的「共享」页并说明移除配置
-    /// 不会撤销已确认授权。
+    /// 配置分类指向统一互通页的真实共享区，并说明移除配置不会撤销已确认授权。
     #[test]
-    fn shares_config_help_points_to_the_live_shares_page() {
+    fn shares_config_help_points_to_the_live_interop_page() {
         let help = FieldId::Shares.help();
-        assert!(help.contains("「共享」页"));
+        assert!(help.contains("「互通」页"));
+        assert!(help.contains("共享文件夹"));
         assert!(help.contains("不会撤销"));
         assert!(!help.contains("暂不可用"));
         assert!(!help.contains("目录选择器"));

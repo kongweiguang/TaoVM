@@ -132,6 +132,18 @@ impl Workbench {
         .detach();
     }
 
+    /// Return the draft capacity only for the panel's own machine. A targeted
+    /// menu action for another machine falls back to that machine's persisted
+    /// spec instead of accidentally spending A's draft on B.
+    fn ubuntu_disk_gib_for(&self, id: MachineId) -> u32 {
+        if self.ubuntu.machine == Some(id) {
+            return self.ubuntu.disk_gib;
+        }
+        self.machine_by_id(id)
+            .and_then(|machine| u32::try_from(machine.spec().disk_gib).ok())
+            .unwrap_or(DEFAULT_DISK_GIB)
+    }
+
     /// 启动一次会话。容量只在安装时生效；请求仍然带着用户看到的值。
     fn start_ubuntu(
         &mut self,
@@ -159,7 +171,7 @@ impl Workbench {
             machine_id: id,
             mode,
             expected_revision: revision,
-            disk_gib: self.ubuntu.disk_gib,
+            disk_gib: self.ubuntu_disk_gib_for(id),
         };
         let backend = Arc::clone(&self.backend);
         cx.spawn(async move |this, cx| {
@@ -170,7 +182,11 @@ impl Workbench {
                 this.ubuntu.pending = None;
                 match result {
                     Ok(status) => {
-                        this.ubuntu.status = Some(status);
+                        // A targeted action may finish while another machine is
+                        // selected; never publish its status into that panel.
+                        if this.ubuntu.machine == Some(id) {
+                            this.ubuntu.status = Some(status);
+                        }
                         this.show_toast(
                             match mode {
                                 UbuntuMode::Trial => "只读试用已启动；可在控制台查看",
@@ -368,7 +384,9 @@ impl Workbench {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(status) => {
-                        this.ubuntu.status = Some(status);
+                        if this.ubuntu.machine == Some(id) {
+                            this.ubuntu.status = Some(status);
+                        }
                         let (text, kind) = match action {
                             UbuntuSessionAction::Stop => ("Ubuntu 已停止", ToastKind::Success),
                             UbuntuSessionAction::Pause => ("Ubuntu 已暂停", ToastKind::Info),
@@ -479,9 +497,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.select_machine(id, window, cx) {
+        if !self.select_machine_for_destination(
+            id,
+            super::WorkspacePage::Machines,
+            DetailTab::Overview,
+            window,
+            cx,
+        ) {
             return;
         }
+        self.set_page(super::WorkspacePage::Machines, window, cx);
         self.set_tab(DetailTab::Overview, window, cx);
         self.show_toast(
             "在「安装 Ubuntu」卡片选择只读试用、安装或从系统盘启动",
@@ -490,7 +515,8 @@ impl Workbench {
         );
     }
 
-    /// 右键入口的手动试用/从盘启动：先选中机器，再用当前修订号发起。
+    /// 右键入口的手动试用/从盘启动：Ubuntu 状态面板必须先成功切换到目标机；
+    /// 脏草稿阻止导航时清洁拒绝，成功后按显式 id 读取修订。
     pub(super) fn select_and_start_ubuntu(
         &mut self,
         id: MachineId,
@@ -501,13 +527,14 @@ impl Workbench {
         if !self.select_machine(id, window, cx) {
             return;
         }
-        let Some(revision) = self.selected_machine().map(|machine| machine.revision()) else {
+        let Some(machine) = self.machine_by_id(id) else {
             return;
         };
-        self.start_ubuntu(id, revision, mode, cx);
+        self.start_ubuntu(id, machine.revision(), mode, cx);
     }
 
-    /// 右键入口停止本次 Ubuntu 会话；代次来自菜单读取到的会话编号。
+    /// 右键入口停止本次 Ubuntu 会话；先通过目标机导航守卫，再把机器 id
+    /// 与菜单读取到的会话编号一起交给后端，不能回落到 A。
     pub(super) fn select_and_stop_ubuntu(
         &mut self,
         id: MachineId,
@@ -521,7 +548,7 @@ impl Workbench {
         self.ubuntu_session_action(id, session, UbuntuSessionAction::Stop, cx);
     }
 
-    /// 刷新指定机器的 Ubuntu 状态（右键“刷新状态”）。
+    /// 刷新指定机器的 Ubuntu 状态；状态面板需要目标机可见，因此先走导航守卫。
     pub(super) fn refresh_ubuntu_for(
         &mut self,
         id: MachineId,
@@ -679,8 +706,7 @@ impl Workbench {
             return;
         };
         let network_note = self
-            .selected_machine()
-            .filter(|machine| machine.id() == id)
+            .machine_by_id(id)
             .map(|machine| {
                 format!(
                     "{}\n{}",

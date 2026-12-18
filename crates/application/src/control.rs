@@ -97,7 +97,7 @@ impl ControlHostSnapshot {
         matches!(self.channel, ControlChannelState::Running)
     }
 
-    /// Short status label for the settings card and the status bar.
+    /// Short status label for the settings card and the conditional titlebar pill.
     ///
     /// The three states are deliberately distinct: a stopped channel, an open
     /// channel with no authorization and a takeover are different user decisions
@@ -107,7 +107,7 @@ impl ControlHostSnapshot {
             return "控制通道未启动";
         }
         if self.paused {
-            return "已接管（AI 写入暂停）";
+            return "用户已接管（AI 写入已暂停）";
         }
         if self.enabled {
             "已启用"

@@ -1,16 +1,15 @@
 // @author kongweiguang
 
-//! Window shell rendering: title bar, body layout, status bar and toast.
+//! Window shell rendering: a clean title bar, responsive body and floating toast.
 //! State transitions and use-case calls remain in the parent module.
 
 /// 窄窗抽屉宽度。
 ///
-/// 为什么单独成常量：790×600 是验收最小窗口，此时侧栏变成图标轨 + 抽屉；
-/// 抽屉要能容纳机器名、状态与右键菜单入口。把它固定下来并做下限断言，避免
-/// 后续改布局时把可操作宽度压到不可读。
+/// 为什么单独成常量：790×600 是验收最小窗口，抽屉要能容纳机器名、状态与
+/// 右键菜单入口。抽屉是临时浮层，不再为收起状态保留 58px 图标轨。
 pub(super) const NARROW_SIDEBAR_WIDTH: f32 = 236.;
 
-use super::{ToastKind, Workbench, WorkspacePage};
+use super::{ToastKind, Workbench};
 use crate::{
     PRODUCT_NAME,
     actions::{CycleAppearance, FollowSystem, SwitchToDark, SwitchToLight},
@@ -20,13 +19,14 @@ use crate::{
     shortcuts, titlebar,
 };
 use ::gpui::{
-    AnyElement, Context, IntoElement, MouseButton, ParentElement as _, Styled as _, Window, div, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    menu::{DropdownMenu as _, PopupMenu},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -44,23 +44,29 @@ impl Workbench {
         metrics: LayoutMetrics,
     ) -> AnyElement {
         let appearance = appearance::current(cx);
-        let toggle_icon = if self.preferences.sidebar_collapsed {
-            IconName::PanelLeftOpen
+        let narrow = metrics.narrow;
+        let sidebar_open = if narrow {
+            self.narrow_drawer_open
         } else {
-            IconName::PanelLeftClose
+            !self.preferences.sidebar_collapsed
         };
-        let toggle_label = if self.preferences.sidebar_collapsed {
-            "展开侧栏"
+        let toggle_icon = if sidebar_open {
+            IconName::PanelLeftClose
         } else {
+            IconName::PanelLeftOpen
+        };
+        let toggle_label = if sidebar_open {
             "收起侧栏"
+        } else {
+            "展开侧栏"
         };
         let new_label = "新建虚拟机";
 
         let left = h_flex()
             .items_center()
             .gap_2()
-            .child(components::themed_brand_mark(px(23.), cx))
-            .when(!metrics.narrow, |this| {
+            .child(components::themed_brand_mark(px(20.), cx))
+            .when(!narrow, |this| {
                 this.child(
                     div()
                         .text_size(px(13.))
@@ -76,19 +82,57 @@ impl Workbench {
                     .track_focus(&self.sidebar_toggle_focus)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
             )
-            .when(!metrics.tight, |this| {
-                this.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.page.label()),
-                )
-            })
             .into_any_element();
 
-        let right = h_flex()
-            .items_center()
-            .gap_1()
+        let task_count = self.active_task_count();
+        let interrupted_count = self.interrupted_task_count();
+        let ai_paused =
+            ai_write_paused(&self.control_snapshot.channel, self.control_snapshot.paused);
+        let menu_weak = cx.entity().downgrade();
+        let mut right = h_flex().items_center().gap_1();
+
+        // Task chrome exists only when there is real work or an interrupted
+        // operation. In particular, Interrupted is not terminal in the domain.
+        if let Some(label) = task_pill_label(task_count, interrupted_count) {
+            let tooltip = if interrupted_count > 0 {
+                format!("{task_count} 个未结束任务，其中 {interrupted_count} 项已中断；点击处理")
+            } else {
+                format!("{task_count} 个进行中的任务；点击查看")
+            };
+            right = right.child(
+                Button::new("titlebar-tasks")
+                    .ghost()
+                    .compact()
+                    .small()
+                    .text_size(px(11.5))
+                    .label(label)
+                    .tooltip(tooltip)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_tasks_dialog(window, cx)),
+                    ),
+            );
+        }
+
+        // A paused channel is a user takeover, not an AI takeover. Keep the
+        // warning subtle and completely absent during normal operation.
+        if ai_paused {
+            right = right.child(
+                Button::new("titlebar-ai-paused")
+                    .ghost()
+                    .compact()
+                    .small()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().warning)
+                    .label("AI 写入已暂停")
+                    .tooltip(self.control_tooltip())
+                    .accessibility_label(self.control_status_label())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(crate::settings::SettingsSection::Mcp, window, cx)
+                    })),
+            );
+        }
+
+        right = right
             .child(
                 components::icon_button(
                     "appearance",
@@ -96,7 +140,9 @@ impl Workbench {
                     format!("外观：{}", appearance.label()),
                     "外观",
                 )
-                .dropdown_menu(move |menu, _, _| appearance_menu(menu, appearance)),
+                .dropdown_menu(move |menu, _, _| {
+                    appearance_menu(menu, appearance, menu_weak.clone())
+                }),
             )
             .child(
                 Button::new("new-machine")
@@ -104,20 +150,25 @@ impl Workbench {
                     .outline()
                     .small()
                     .icon(IconName::Plus)
-                    .when(metrics.narrow, |this| {
+                    .when(narrow, |this| {
                         this.tooltip(new_label).accessibility_label(new_label)
                     })
-                    .when(!metrics.narrow, |this| this.label(new_label))
+                    .when(!narrow, |this| this.label(new_label))
                     .on_click(cx.listener(|this, _, window, cx| this.open_wizard(window, cx))),
-            )
-            .into_any_element();
+            );
 
-        titlebar::window_title_bar("workbench-titlebar", left, Some(right), window, cx)
+        titlebar::window_title_bar(
+            "workbench-titlebar",
+            left,
+            Some(right.into_any_element()),
+            window,
+            cx,
+        )
     }
 
-    /// Status-bar tooltip: the exact reason when the channel is down, and the
-    /// authorization state otherwise. Never says a client is connected just
-    /// because the channel is open.
+    /// Tooltip for the conditional AI warning pill. The exact reason when the
+    /// channel is down remains available to Settings; never claims a client is
+    /// connected just because the channel is open.
     pub(super) fn control_tooltip(&self) -> String {
         match &self.control_snapshot.channel {
             ControlChannelState::Unavailable { message, hint } => {
@@ -125,7 +176,7 @@ impl Workbench {
             }
             ControlChannelState::Running => {
                 if self.control_snapshot.paused {
-                    "用户已接管：AI 写入暂停，读取仍可用；点击查看授权与客户端".to_owned()
+                    "用户已接管（AI 写入已暂停），读取仍可用；点击查看授权与客户端".to_owned()
                 } else if self.control_snapshot.enabled {
                     format!(
                         "控制通道已启用，已配对 {} 个客户端；点击管理授权",
@@ -138,143 +189,8 @@ impl Workbench {
         }
     }
 
-    /// Status bar: real counts only. The control entry is reported by its actual
-    /// state and stays clickable so the reason for a stopped channel is reachable.
-    fn render_status_bar(
-        &self,
-        cx: &mut Context<Self>,
-        metrics: LayoutMetrics,
-    ) -> impl IntoElement {
-        let running_tasks = self.active_task_count();
-        let running_machines = self.running_count();
-        let diagnostics = self.startup_notices.len()
-            + self.load_issues.len()
-            + usize::from(self.pref_error.is_some());
-        let control_ink = match self.control_snapshot.channel {
-            ControlChannelState::Unavailable { .. } => cx.theme().muted_foreground,
-            ControlChannelState::Running if self.control_snapshot.paused => cx.theme().warning,
-            ControlChannelState::Running if self.control_snapshot.enabled => cx.theme().ring,
-            ControlChannelState::Running => cx.theme().muted_foreground,
-        };
-        let running_ink = if running_machines > 0 {
-            cx.theme().success
-        } else {
-            cx.theme().muted_foreground
-        };
-        let control_label = self.control_status_label();
-
-        h_flex()
-            .h(px(if metrics.very_compact_height {
-                26.
-            } else {
-                28.
-            }))
-            .w_full()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .px_3()
-            .gap_3()
-            .bg(cx.theme().status_bar)
-            .border_t_1()
-            .border_color(cx.theme().status_bar_border)
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("本机 · {}", self.host.label())),
-                    )
-                    .child(
-                        div()
-                            .w(px(1.))
-                            .h_3()
-                            .flex_shrink_0()
-                            .bg(cx.theme().status_bar_border),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .child(components::status_dot(running_ink))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{running_machines} 台运行中")),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("status-mcp")
-                            .ghost()
-                            .compact()
-                            .small()
-                            .accessibility_label(control_label)
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(components::status_dot(control_ink))
-                                    .child(div().text_size(px(11.5)).child(control_label)),
-                            )
-                            .tooltip(self.control_tooltip())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(
-                                    crate::settings::SettingsSection::Mcp,
-                                    window,
-                                    cx,
-                                )
-                            })),
-                    )
-                    .child(
-                        Button::new("status-tasks")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .text_size(px(11.5))
-                            .label(if running_tasks == 0 {
-                                "无运行任务".to_owned()
-                            } else {
-                                format!("{running_tasks} 个任务")
-                            })
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.set_page(WorkspacePage::Tasks, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("status-diagnostics")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .text_size(px(11.5))
-                            .icon(IconName::CircleAlert)
-                            .when(diagnostics > 0, |this| {
-                                this.label(format!("诊断 {diagnostics}"))
-                            })
-                            .when(diagnostics == 0, |this| this.label("诊断"))
-                            .tooltip("打开存储与恢复诊断")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_diagnostics(window, cx)
-                                }),
-                            ),
-                    ),
-            )
-    }
-
-    /// Draw one toast above the page. It is not focusable and never blocks input.
+    /// Draw one floating toast above the page. It is not focusable and never
+    /// blocks input; there is no permanent status bar underneath it.
     fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let toast = self.toast.as_ref()?;
         let (icon, color) = match toast.kind {
@@ -284,7 +200,7 @@ impl Workbench {
         Some(
             div()
                 .absolute()
-                .bottom(px(40.))
+                .bottom(px(16.))
                 .right(px(16.))
                 .w(px(340.))
                 .p_3()
@@ -315,6 +231,16 @@ impl Workbench {
         )
     }
 
+    /// Dismiss only the ephemeral narrow drawer. Both pointer buttons use this
+    /// path so the backdrop cannot leak a context menu or click to the workspace;
+    /// most importantly, this transition never writes `sidebar_collapsed`.
+    fn dismiss_narrow_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.narrow_drawer_open = false;
+        self.sidebar_restore_list_focus = false;
+        self.focus_sidebar_toggle(window, cx);
+        cx.notify();
+    }
+
     /// Full-window composition. The root is the only element with `size_full`;
     /// the workspace scroll container is inside, so the window itself never
     /// scrolls horizontally or vertically.
@@ -328,11 +254,8 @@ impl Workbench {
             // inside the window-creation frame, i.e. **before** the desktop entry gets
             // the window back and calls `start`. Setting `started` here without
             // running the rest made `start()` a no-op later, so the control poll and
-            // the hand-off wait never started: a second-launch request was queued and
-            // acknowledged while the banner never appeared and the window never
-            // changed a pixel (native probe 2026-12-14). Delegating to the single
-            // startup entry keeps the defensive render path and guarantees exactly one
-            // owner of the whole sequence.
+            // the hand-off wait never started. Delegating to the single startup entry
+            // keeps the defensive render path and guarantees exactly one owner.
             self.start(cx);
         }
 
@@ -343,7 +266,10 @@ impl Workbench {
                     return;
                 };
                 workbench.update(cx, |this, cx| {
-                    if this.preferences.sidebar_collapsed {
+                    let narrow = window.bounds().size.width < px(900.);
+                    if (narrow && !this.narrow_drawer_open)
+                        || (!narrow && this.preferences.sidebar_collapsed)
+                    {
                         return;
                     }
                     let search_handle = this.search.read(cx).focus_handle(cx).clone();
@@ -376,19 +302,22 @@ impl Workbench {
         }
 
         let metrics = LayoutMetrics::for_size(window.bounds().size);
-
-        // 侧栏与详情页共用安装状态来决定当前阶段的入口。请求在后台执行。
-        if let Some(machine) = self.selected_machine() {
-            self.ensure_installation_status(&machine, cx);
+        // Drawer state belongs to one narrow layout only. Resizing to a wide
+        // window closes the ephemeral layer without writing preferences.
+        if !metrics.narrow {
+            self.narrow_drawer_open = false;
         }
 
         let mut body = h_flex().flex_1().min_h_0().w_full().relative();
         if metrics.narrow {
-            body = body.child(self.render_sidebar_rail(cx, metrics));
+            // The workspace always gets the full width below 900px. The drawer
+            // and backdrop are siblings above it, never a permanent icon rail.
             body = body.child(self.render_workspace(window, cx, metrics));
-            if !self.preferences.sidebar_collapsed {
+            if self.narrow_drawer_open {
+                // Keep the previous hidden marker until render_sidebar_full
+                // consumes it, so the first drawer frame force-reveals selection.
                 let drawer_width = px(NARROW_SIDEBAR_WIDTH);
-                let drawer = div()
+                let drawer = components::occluding_panel("narrow-sidebar-drawer")
                     .absolute()
                     .left_0()
                     .top_0()
@@ -400,27 +329,40 @@ impl Workbench {
                     .shadow_lg()
                     .child(self.render_sidebar_full(cx, metrics, drawer_width));
                 let backdrop = div()
+                    .id("narrow-sidebar-backdrop")
                     .absolute()
-                    .left(px(58.))
+                    // Start at the drawer's right edge, never underneath it at
+                    // the old 58px rail offset: no hitbox may bleed into the drawer.
+                    .left(drawer_width)
                     .top_0()
                     .right_0()
                     .bottom_0()
                     .bg(cx.theme().overlay)
+                    .occlude()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
-                            this.preferences.sidebar_collapsed = true;
-                            this.sidebar_restore_list_focus = false;
-                            this.focus_sidebar_toggle(window, cx);
-                            this.persist_preferences(cx);
-                            cx.notify();
+                            cx.stop_propagation();
+                            this.dismiss_narrow_drawer(window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_narrow_drawer(window, cx);
                         }),
                     );
+                // Drawer is last and occluding, so clicks inside it cannot reach
+                // either the backdrop or the workspace underneath.
                 body = body.child(backdrop).child(drawer);
+            } else {
+                self.sidebar_full_hidden = true;
             }
         } else {
             if self.preferences.sidebar_collapsed {
-                body = body.child(self.render_sidebar_rail(cx, metrics));
+                // Zero chrome: no 58px rail and no resizer are rendered.
+                self.sidebar_full_hidden = true;
             } else {
                 let width = px(self.preferences.sidebar_width);
                 body = body.child(self.render_sidebar_full(cx, metrics, width));
@@ -454,9 +396,25 @@ impl Workbench {
             .child(self.render_title_bar(window, cx, metrics))
             .when_some(guest_drop_panel, |this, panel| this.child(panel))
             .child(body)
-            .child(self.render_status_bar(cx, metrics))
             .when_some(toast, |this, toast| this.child(toast))
     }
+}
+
+/// Conditional task chrome: zero active work means no pill at all. Interrupted
+/// work gets the recovery-oriented label instead of looking like ordinary progress.
+fn task_pill_label(active: usize, interrupted: usize) -> Option<String> {
+    if active == 0 {
+        None
+    } else if interrupted > 0 {
+        Some(format!("{interrupted} 项待处理"))
+    } else {
+        Some(format!("{active} 个任务"))
+    }
+}
+
+/// Only a running channel paused by the user owns the AI warning pill.
+fn ai_write_paused(channel: &ControlChannelState, paused: bool) -> bool {
+    matches!(channel, ControlChannelState::Running) && paused
 }
 
 /// Map the preference to a stable icon.
@@ -468,11 +426,14 @@ fn appearance_icon(preference: AppearancePreference) -> IconName {
     }
 }
 
-/// Shared dropdown content for the title bar.
-///
+/// Shared dropdown content for the title bar. Diagnostics remains reachable
+/// here until Wave 2C embeds the full storage surface in Settings.
 /// Items dispatch global actions, so the menu keeps working after it takes focus.
-/// The cycle hint is shown here once and nowhere else in the interface.
-fn appearance_menu(menu: PopupMenu, current: AppearancePreference) -> PopupMenu {
+fn appearance_menu(
+    menu: PopupMenu,
+    current: AppearancePreference,
+    weak: ::gpui::WeakEntity<Workbench>,
+) -> PopupMenu {
     menu.menu_with_check(
         AppearancePreference::System.label(),
         current == AppearancePreference::System,
@@ -493,4 +454,33 @@ fn appearance_menu(menu: PopupMenu, current: AppearancePreference) -> PopupMenu 
         format!("切换外观（{}）", shortcuts::CYCLE_APPEARANCE_LABEL),
         Box::new(CycleAppearance),
     )
+    .separator()
+    .item(
+        PopupMenuItem::new("存储诊断").on_click(move |_, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.open_diagnostics(window, cx));
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ai_write_paused, task_pill_label};
+    use taovm_application::ControlChannelState;
+
+    /// Idle shells have zero task/AI chrome; interrupted work remains visible.
+    #[test]
+    fn conditional_pills_are_absent_unless_their_state_is_active() {
+        assert_eq!(task_pill_label(0, 0), None);
+        assert_eq!(task_pill_label(2, 0).as_deref(), Some("2 个任务"));
+        assert_eq!(task_pill_label(2, 1).as_deref(), Some("1 项待处理"));
+        assert!(ai_write_paused(&ControlChannelState::Running, true));
+        assert!(!ai_write_paused(&ControlChannelState::Running, false));
+        assert!(!ai_write_paused(
+            &ControlChannelState::Unavailable {
+                message: "offline".to_owned(),
+                hint: "restart".to_owned(),
+            },
+            true,
+        ));
+    }
 }

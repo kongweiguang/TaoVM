@@ -177,8 +177,9 @@ fn default_label(path: &str) -> String {
 }
 
 impl Workbench {
-    /// 进入共享页时创建输入并读取一次台账。渲染路径不确认、不撤销。
-    pub(super) fn ensure_shares_view(
+    /// 进入统一互通页的共享文件夹区时创建输入并读取一次台账。
+    /// 渲染路径不确认、不撤销；请求闸门防止每帧重复读取。
+    pub(super) fn ensure_shares_status(
         &mut self,
         machine: &Machine,
         window: &mut Window,

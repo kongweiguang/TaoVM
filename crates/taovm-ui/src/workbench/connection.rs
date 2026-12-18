@@ -220,8 +220,9 @@ fn text_input(
 }
 
 impl Workbench {
-    /// 进入连接页时读取一次视图与转发报告。只读，不检测、不连接。
-    pub(super) fn ensure_connection_view(
+    /// 进入统一互通页的 SSH/Kerminal 区时读取一次视图与转发报告。
+    /// 只读，不检测、不连接；请求闸门防止每帧重复取证。
+    pub(super) fn ensure_connection_status(
         &mut self,
         machine: &Machine,
         window: &mut Window,

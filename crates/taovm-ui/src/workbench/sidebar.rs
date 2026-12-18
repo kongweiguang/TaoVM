@@ -17,8 +17,8 @@ use crate::{
 };
 use ::gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DismissEvent, DragMoveEvent, IntoElement,
-    ListOffset, MouseButton, ParentElement as _, Pixels, Render, ScrollStrategy, SharedString,
-    Styled as _, Subscription, Window, div, list, px, uniform_list,
+    ListOffset, MouseButton, ParentElement as _, Pixels, Render, SharedString, Styled as _,
+    Subscription, Window, div, list, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
@@ -31,7 +31,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashSet;
-use std::rc::Rc;
 use taovm_application::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MachineSort, UbuntuMode};
 use taovm_domain::{LifecycleState, Machine, MachineId};
 
@@ -57,8 +56,6 @@ use crate::model::SidebarGroup;
 /// 这里只让未渲染行的滚动条比例与远端滚入估算从第一帧起可用；
 /// 行内改名的错误/输入编辑后，可见行会在下一帧被重新测量。
 const SIDEBAR_ROW_HEIGHT_HINT: f32 = 49.;
-/// 折叠图标栏每个格子固定 40px：36px 按钮 + 4px 间隔；`uniform_list` 依赖统一行高。
-const RAIL_ITEM_HEIGHT: f32 = 40.;
 
 /// 侧栏分组标题类型。单独枚举是为了虚拟列表重建时按标题身份对齐滚动锚点，
 /// 而不是把标题当成普通机器行或依赖渲染顺序。
@@ -133,10 +130,8 @@ impl SidebarRow {
     }
 }
 
-/// 完整侧栏与图标栏分别保存一次性滚入请求。
-///
-/// 两栏可能只渲染其一（窄窗抽屉收起/宽窗收起）：图标栏消费不能清掉完整
-/// 侧栏的请求，否则随后展开完整侧栏时选中远端行不会滚入视区；反向亦然。
+/// 完整侧栏保存一次性滚入请求。抽屉或宽窗收起时不消费请求，
+/// 重新展开后仍能定位到选中行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SidebarRevealRequest {
     id: MachineId,
@@ -147,17 +142,15 @@ pub(super) struct SidebarRevealRequest {
 #[derive(Debug, Default)]
 pub(super) struct SidebarRevealQueue {
     full: Option<SidebarRevealRequest>,
-    rail: Option<MachineId>,
 }
 
 impl SidebarRevealQueue {
-    /// 选中变化或创建/重载定位时同时排队，待对应栏实际渲染时各自消费。
+    /// 选中变化或创建/重载定位时排队，待完整侧栏实际渲染时消费。
     pub(super) fn request(&mut self, id: MachineId) {
         self.full = Some(SidebarRevealRequest {
             id,
             preferred_group: None,
         });
-        self.rail = Some(id);
     }
 
     /// 点击/右键某一行时记录该行所属分组，部分可见时滚回被操作的那份副本，
@@ -170,14 +163,9 @@ impl SidebarRevealQueue {
         }
     }
 
-    /// 完整侧栏消费自己的份；图标栏份保持不变，供稍后折叠/展开或图标栏重渲染。
+    /// 完整侧栏消费自己的份；隐藏期间请求保持不变。
     pub(super) fn take_full(&mut self) -> Option<SidebarRevealRequest> {
         self.full.take()
-    }
-
-    /// 图标栏消费自己的份；完整侧栏份保持不变，抽屉/展开时仍能定位选中行。
-    pub(super) fn take_rail(&mut self) -> Option<MachineId> {
-        self.rail.take()
     }
 }
 
@@ -617,7 +605,6 @@ impl Workbench {
         if let Some(request) = self.sidebar_reveal.take_full() {
             self.reveal_machine_in_full_sidebar(request.id, request.preferred_group, force_reveal);
         }
-        let tasks = self.active_task_count();
         let weak = cx.entity().downgrade();
         let current_sort = self.preferences.sort;
         let machine_list = list(
@@ -690,7 +677,7 @@ impl Workbench {
                     ),
             )
             .child(list_container)
-            .child(self.render_sidebar_footer(tasks, cx))
+            .child(self.render_sidebar_footer(cx))
     }
 
     /// 渲染虚拟列表中的一个侧栏行。只对可见索引调用；机器按 id 从当前权威
@@ -747,207 +734,6 @@ impl Workbench {
                 .child(self.render_sidebar_empty("", cx))
                 .into_any_element(),
         }
-    }
-
-    /// 图标栏单格。可见单格与完整列表共用菜单和浮层登记。
-    fn render_rail_tile(
-        &self,
-        machine: &Machine,
-        favorite: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = machine.id();
-        let selected = self.selected == Some(id);
-        let state = machine.state();
-        let sort = self.preferences.sort;
-        let install_entry = self.install_entry(id);
-        let ubuntu_menu = self.ubuntu_menu_state(id);
-        let context_machine = machine.clone();
-        let menu_weak = cx.entity().downgrade();
-        // 图标栏与行共用同一份菜单与同一套浮层登记。
-        let menu_slot = self.context_menu.clone();
-        Button::new(format!("rail-machine-{}", id.canonical()))
-            .ghost()
-            .compact()
-            .w(px(40.))
-            .h(px(36.))
-            .selected(selected)
-            .tooltip(format!(
-                "{} · {}",
-                machine.name().as_str(),
-                machine.state().label()
-            ))
-            .accessibility_label(format!(
-                "{} {}",
-                machine.name().as_str(),
-                machine.state().label()
-            ))
-            .child(components::guest_tile(
-                machine.spec().guest.family,
-                px(22.),
-                cx,
-            ))
-            // 图标栏没有行内名称，右键必须能打开与完整侧栏一致的操作菜单：
-            // 只有 tooltip 时用户只能看到提示，拿不到“编辑配置/重命名”等入口。
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_machine(id, window, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
-                    this.select_machine(id, window, cx);
-                }),
-            )
-            .context_menu(move |menu, _window, cx| {
-                let menu = machine_menu(
-                    menu,
-                    menu_weak.clone(),
-                    &context_machine,
-                    MachineMenuContext {
-                        favorite,
-                        sort,
-                        state,
-                        install_entry,
-                        ubuntu: ubuntu_menu,
-                    },
-                    cx,
-                );
-                // 菜单项齐了再登记：空菜单不会被绘制，也不会发关闭事件。
-                // 登记不等焦点：菜单没拿到键盘焦点时，Esc 仍得由工作台关掉它。
-                menu_slot.attach(cx.entity().downgrade(), cx);
-                menu
-            })
-            .into_any_element()
-    }
-
-    /// Icon-only rail used when the sidebar is collapsed or the window is narrow.
-    /// 使用 `uniform_list` 仅渲染可见格子；每格固定 40px 保证共享同一滚动
-    /// 坐标和高度测量，而不再为 100 台机器一次性创建 100 个带菜单的按钮。
-    pub(super) fn render_sidebar_rail(
-        &mut self,
-        cx: &mut Context<Self>,
-        _metrics: LayoutMetrics,
-    ) -> impl IntoElement {
-        if self.preferences.sidebar_collapsed {
-            self.sidebar_full_hidden = true;
-        }
-        let rail_reveal = self.sidebar_reveal.take_rail();
-        let query = self.query(cx);
-        let ordered = ordered_machines(
-            &self.machines,
-            &query,
-            self.preferences.sort,
-            &self.preferences.manual_order,
-        );
-        if let Some(id) = rail_reveal
-            && let Some(index) = ordered.iter().position(|machine| machine.id() == id)
-        {
-            self.rail_scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
-        }
-        let ordered_ids: Rc<Vec<MachineId>> = Rc::new(ordered.iter().map(|m| m.id()).collect());
-        let tiles = uniform_list(
-            "sidebar-rail-list",
-            ordered_ids.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                let mut items = Vec::with_capacity(range.len());
-                for index in range {
-                    let Some(id) = ordered_ids.get(index).copied() else {
-                        continue;
-                    };
-                    let Some(machine) = this.machines.iter().find(|machine| machine.id() == id)
-                    else {
-                        continue;
-                    };
-                    let favorite = this.preferences.is_favorite(id);
-                    let tile = this.render_rail_tile(machine, favorite, cx);
-                    items.push(
-                        h_flex()
-                            .w_full()
-                            .h(px(RAIL_ITEM_HEIGHT))
-                            .items_center()
-                            .justify_center()
-                            .child(tile)
-                            .into_any_element(),
-                    );
-                }
-                items
-            }),
-        )
-        .track_scroll(&self.rail_scroll)
-        .w_full()
-        .flex_1()
-        .min_h_0()
-        .py_1();
-
-        v_flex()
-            .w(px(58.))
-            .h_full()
-            .flex_shrink_0()
-            .items_center()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().sidebar_border)
-            .child(
-                v_flex().w_full().items_center().py_3().child(
-                    components::icon_button(
-                        "rail-search",
-                        IconName::Search,
-                        "展开侧栏并搜索",
-                        "展开侧栏并搜索",
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.focus_search(window, cx))),
-                ),
-            )
-            .child(tiles)
-            .child(
-                v_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_1()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(cx.theme().sidebar_border)
-                    .child(
-                        components::icon_button(
-                            "rail-images",
-                            IconName::GalleryVerticalEnd,
-                            "镜像库",
-                            "镜像库",
-                        )
-                        .selected(self.page == WorkspacePage::Images)
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.set_page(WorkspacePage::Images, cx)
-                        })),
-                    )
-                    .child(
-                        components::icon_button(
-                            "rail-tasks",
-                            IconName::Inbox,
-                            "任务中心",
-                            "任务中心",
-                        )
-                        .selected(self.page == WorkspacePage::Tasks)
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.set_page(WorkspacePage::Tasks, cx)
-                        })),
-                    )
-                    .child(
-                        components::icon_button(
-                            "rail-settings",
-                            IconName::Settings2,
-                            "设置",
-                            "设置",
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_settings(
-                                crate::settings::SettingsSection::General,
-                                window,
-                                cx,
-                            )
-                        })),
-                    ),
-            )
     }
 
     /// Draggable divider. The 6px band gives a usable hit target while the 1px
@@ -1212,12 +998,14 @@ impl Workbench {
                     }
                 }
             }))
+            // Right-click opens a menu for this row's captured MachineId; it
+            // must not silently change selection or make a dirty A draft become
+            // the target of B's lifecycle commands.
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
-                    if this.select_machine(id, window, cx) {
-                        this.sidebar_reveal.prefer_full_group(id, group);
-                    }
+                cx.listener(move |this, _, _window, cx| {
+                    this.sidebar_reveal.prefer_full_group(id, group);
+                    cx.notify();
                 }),
             )
             .context_menu(move |menu, _window, cx| {
@@ -1467,8 +1255,9 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
             )
     }
-    /// Use the same leading icon lane as search, with a true pending task count.
-    fn render_sidebar_footer(&self, tasks: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Bottom navigation intentionally contains only Images and Settings. Tasks
+    /// live in the conditional titlebar pill and its on-demand dialog.
+    fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .w_full()
             .p_2()
@@ -1483,30 +1272,9 @@ impl Workbench {
                     self.page == WorkspacePage::Images,
                     cx,
                 )
-                .on_click(
-                    cx.listener(|this, _, _window, cx| this.set_page(WorkspacePage::Images, cx)),
-                ),
-            )
-            .child(
-                components::navigation_row(
-                    "nav-tasks",
-                    IconName::Inbox,
-                    if tasks == 0 {
-                        "任务中心".to_owned()
-                    } else {
-                        format!("任务中心 ({tasks})")
-                    },
-                    self.page == WorkspacePage::Tasks,
-                    cx,
-                )
-                .accessibility_label(if tasks == 0 {
-                    "任务中心"
-                } else {
-                    "任务中心，有待处理任务"
-                })
-                .on_click(
-                    cx.listener(|this, _, _window, cx| this.set_page(WorkspacePage::Tasks, cx)),
-                ),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_page(WorkspacePage::Images, window, cx)
+                })),
             )
             .child(
                 components::navigation_row("nav-settings", IconName::Settings2, "设置", false, cx)
@@ -1763,27 +1531,28 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.select_machine(id, window, cx) {
+        if !self.select_machine_for_destination(
+            id,
+            WorkspacePage::Machines,
+            DetailTab::Config,
+            window,
+            cx,
+        ) {
             return;
         }
-        self.set_page(WorkspacePage::Machines, cx);
+        self.set_page(WorkspacePage::Machines, window, cx);
         self.set_tab(DetailTab::Config, window, cx);
     }
 
-    /// Select and start a row without requiring the row to be selected first.
-    fn start_machine_id(&mut self, id: MachineId, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.select_machine(id, window, cx) {
-            return;
-        }
-        self.start_selected(cx);
+    /// Start a row by its captured id without requiring selection first.
+    fn start_machine_id(&mut self, id: MachineId, _window: &mut Window, cx: &mut Context<Self>) {
+        self.start_machine_for(id, cx);
     }
 
-    /// 选择一行并刷新它的权威状态；菜单里的“刷新状态”不需要先选中。
-    fn observe_machine_id(&mut self, id: MachineId, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.select_machine(id, window, cx) {
-            return;
-        }
-        self.observe_selected(cx);
+    /// 刷新指定行的权威状态；菜单里的“刷新状态”不需要先选中，
+    /// 也不会在另一台机器有脏草稿时改投给当前选中项。
+    fn observe_machine_id(&mut self, id: MachineId, _window: &mut Window, cx: &mut Context<Self>) {
+        self.observe_machine_for(id, cx);
     }
 
     /// Select a row and begin inline rename.
@@ -1804,13 +1573,24 @@ impl Workbench {
         self.on_edit_config(id, window, cx);
     }
 
-    /// 从右键菜单直接打开快照页。
-    ///
-    /// 为什么不再弹“快照暂不可用”：快照页现在有真实动作与真实门禁。菜单只需要
-    /// 把用户带到那里，由页面逐条说明缺什么，而不是用一个不可跳转的对话框
-    /// 把用户挡在外面。
-    fn open_snapshot_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = WorkspacePage::Machines;
+    /// 从右键菜单打开指定机器的快照页。需要导航时先通过选择守卫；若另一台
+    /// 机器有脏草稿，先显示保存/放弃/继续编辑确认，绝不能把快照动作落到当前选中机器上。
+    pub(super) fn open_snapshots_for(
+        &mut self,
+        machine_id: MachineId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.select_machine_for_destination(
+            machine_id,
+            WorkspacePage::Machines,
+            DetailTab::Snapshots,
+            window,
+            cx,
+        ) {
+            return;
+        }
+        self.set_page(WorkspacePage::Machines, window, cx);
         self.set_tab(DetailTab::Snapshots, window, cx);
     }
 }
@@ -2043,13 +1823,13 @@ pub(super) fn machine_menu(
         .item(if running && can_control {
             PopupMenuItem::new("暂停").on_click(move |_, _window, cx| {
                 let _ = pause_weak.update(cx, |this, cx| {
-                    this.run_lifecycle(LifecycleAction::Pause, cx)
+                    this.run_lifecycle_for(id, LifecycleAction::Pause, cx)
                 });
             })
         } else if paused && can_control {
             PopupMenuItem::new("继续").on_click(move |_, _window, cx| {
                 let _ = resume_weak.update(cx, |this, cx| {
-                    this.run_lifecycle(LifecycleAction::Resume, cx)
+                    this.run_lifecycle_for(id, LifecycleAction::Resume, cx)
                 });
             })
         } else if running || paused {
@@ -2060,7 +1840,7 @@ pub(super) fn machine_menu(
         .item(if running && can_control {
             PopupMenuItem::new("重启").on_click(move |_, _window, cx| {
                 let _ = restart_weak.update(cx, |this, cx| {
-                    this.run_lifecycle(LifecycleAction::Restart, cx)
+                    this.run_lifecycle_for(id, LifecycleAction::Restart, cx)
                 });
             })
         } else if running {
@@ -2070,8 +1850,9 @@ pub(super) fn machine_menu(
         })
         .item(if (running || paused) && can_stop {
             PopupMenuItem::new("正常关机").on_click(move |_, _window, cx| {
-                let _ =
-                    stop_weak.update(cx, |this, cx| this.run_lifecycle(LifecycleAction::Stop, cx));
+                let _ = stop_weak.update(cx, |this, cx| {
+                    this.run_lifecycle_for(id, LifecycleAction::Stop, cx)
+                });
             })
         } else if running || paused {
             disabled_menu_item("正常关机", stop_reason.clone())
@@ -2094,7 +1875,7 @@ pub(super) fn machine_menu(
             if state.needs_observation() || state == LifecycleState::Starting {
                 PopupMenuItem::new("放弃未确认运行…").on_click(move |_, window, cx| {
                     let _ = abandon_weak
-                        .update(cx, |this, cx| this.abandon_unconfirmed_selected(window, cx));
+                        .update(cx, |this, cx| this.abandon_unconfirmed_for(id, window, cx));
                 })
             } else {
                 disabled_menu_item("放弃未确认运行…", "只在状态待确认时可用")
@@ -2109,7 +1890,8 @@ pub(super) fn machine_menu(
         )
         .item(
             PopupMenuItem::new("创建快照…").on_click(move |_, window, cx| {
-                let _ = snapshot_weak.update(cx, |this, cx| this.open_snapshot_page(window, cx));
+                let _ =
+                    snapshot_weak.update(cx, |this, cx| this.open_snapshots_for(id, window, cx));
             }),
         )
         .item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
@@ -2164,8 +1946,10 @@ pub(super) fn machine_menu(
     let menu = append_management_items(menu, weak, machine, desktop.is_ok());
     menu.separator()
         .item(
-            PopupMenuItem::new("查看日志").on_click(move |_, window, cx| {
-                let _ = activity_weak.update(cx, |this, cx| this.open_activity_for(id, window, cx));
+            PopupMenuItem::new("查看活动与日志").on_click(move |_, window, cx| {
+                let _ = activity_weak.update(cx, |this, cx| {
+                    this.open_activity_for_machine(id, window, cx)
+                });
             }),
         )
         .item(disabled_menu_item("复制 SSH 命令", "远程登录暂不可用"))
@@ -2297,7 +2081,8 @@ fn ubuntu_machine_menu(
         )
         .item(
             PopupMenuItem::new("快照…（Ubuntu 暂不支持）").on_click(move |_, window, cx| {
-                let _ = snapshot_weak.update(cx, |this, cx| this.open_snapshot_page(window, cx));
+                let _ =
+                    snapshot_weak.update(cx, |this, cx| this.open_snapshots_for(id, window, cx));
             }),
         )
         .item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
@@ -2352,8 +2137,10 @@ fn ubuntu_machine_menu(
     let menu = append_management_items(menu, weak, machine, state.active);
     menu.separator()
         .item(
-            PopupMenuItem::new("查看日志").on_click(move |_, window, cx| {
-                let _ = activity_weak.update(cx, |this, cx| this.open_activity_for(id, window, cx));
+            PopupMenuItem::new("查看活动与日志").on_click(move |_, window, cx| {
+                let _ = activity_weak.update(cx, |this, cx| {
+                    this.open_activity_for_machine(id, window, cx)
+                });
             }),
         )
         .item(disabled_menu_item("复制 SSH 命令", "远程登录暂不可用"))
@@ -2762,28 +2549,5 @@ mod tests {
         .unwrap();
         assert_eq!(exact.item_ix, 3);
         assert_eq!(exact.offset_in_item, px(12.));
-    }
-
-    /// 仅图标栏渲染的帧消费 rail 请求，不能清掉完整侧栏请求；两者可各自
-    /// 独立消费，保证窄窗抽屉收起后再展开仍滚向选中机器。
-    #[test]
-    fn rail_only_frame_keeps_full_sidebar_reveal_pending() {
-        let machine = test_machine("Target", GuestFamily::Linux, 10);
-        let id = machine.id();
-        let mut queue = SidebarRevealQueue::default();
-        queue.request(id);
-        assert_eq!(queue.take_rail(), Some(id));
-        assert_eq!(queue.take_rail(), None);
-        let request = queue.take_full().expect("full reveal survives rail frame");
-        assert_eq!(request.id, id);
-        assert_eq!(request.preferred_group, None);
-        assert_eq!(queue.take_full(), None);
-
-        queue.request(id);
-        queue.prefer_full_group(id, SidebarGroup::Favorites);
-        let request = queue.take_full().expect("preferred row reveal");
-        assert_eq!(request.id, id);
-        assert_eq!(request.preferred_group, Some(SidebarGroup::Favorites));
-        assert_eq!(queue.take_rail(), Some(id));
     }
 }

@@ -420,7 +420,7 @@ impl ManagerBackend {
             blockers.push(MachineManagementBlocker::new(
                 MachineManagementBlockerCode::ActiveTask,
                 format!("虚拟机还有未结束的任务：{}", operations.join("、")),
-                "在任务中心等待任务结束，或先处理中断任务后再操作",
+                "在顶部任务面板等待任务结束，或先处理中断任务后再操作",
             ));
         }
         if let Some(active) = self.active_install(id) {

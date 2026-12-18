@@ -1113,25 +1113,29 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Cancel one of the real tasks. During restore the adapter records the
-    // request, stops the child by handle and writes `Stopped`; the UI keeps the
-    // task running until that write-back returns.
-    pub(super) fn cancel_installation_task(
+    /// Cancel one of the real tasks for an explicit machine. During restore the
+    /// adapter records the request, stops the child by handle and writes `Stopped`;
+    /// the UI keeps the task running until that write-back returns. Looking up the
+    /// session by id is essential when the task dialog is open on another machine.
+    pub(super) fn cancel_installation_task_for(
         &mut self,
+        machine_id: MachineId,
         which: InstallationTask,
         cx: &mut gpui::Context<Self>,
     ) {
         let changed = match which {
             InstallationTask::Diskless => self
                 .installation
-                .current_view_mut()
+                .sessions
+                .get_mut(&machine_id)
                 .is_some_and(|view| view.diskless.request_cancel()),
             InstallationTask::Preflight => self
                 .installation
-                .current_view_mut()
+                .sessions
+                .get_mut(&machine_id)
                 .is_some_and(|view| view.preflight.request_cancel()),
             InstallationTask::Prepare => {
-                let Some(view) = self.installation.current_view_mut() else {
+                let Some(view) = self.installation.sessions.get_mut(&machine_id) else {
                     return;
                 };
                 // Once the publish phase starts, recovery is atomic; a cancel
@@ -1145,12 +1149,26 @@ impl Workbench {
             }
             InstallationTask::Install => self
                 .installation
-                .current_view_mut()
+                .sessions
+                .get_mut(&machine_id)
                 .is_some_and(|view| view.install.request_cancel()),
         };
         if changed {
             cx.notify();
         }
+    }
+
+    /// Selected-machine convenience for the overview cards; the task dialog uses
+    /// the explicit-id entry above so it cannot cancel a different machine.
+    pub(super) fn cancel_installation_task(
+        &mut self,
+        which: InstallationTask,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(machine_id) = self.selected else {
+            return;
+        };
+        self.cancel_installation_task_for(machine_id, which, cx);
     }
 }
 

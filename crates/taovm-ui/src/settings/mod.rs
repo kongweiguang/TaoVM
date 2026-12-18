@@ -178,7 +178,7 @@ pub struct SettingsView {
     focus_handle: FocusHandle,
     clear_search_pending: bool,
     backend: Arc<dyn WorkbenchBackend>,
-    /// Local control host; the MCP page and the status bar read the same object.
+    /// Local control host; the MCP page and conditional titlebar pill read the same object.
     control: Arc<dyn LocalControlHost>,
     control_page: control::ControlPageState,
     control_poll: Option<Task<()>>,
@@ -787,7 +787,7 @@ impl SettingsView {
         }
     }
 
-    /// Select a category from another window, such as the status-bar MCP entry.
+    /// Select a category from another window, such as the titlebar AI pill.
     /// Clear the search on the next frame so the requested category is visible
     /// and start the host probe when this category needs it.
     pub(crate) fn set_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {

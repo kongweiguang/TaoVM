@@ -148,7 +148,7 @@ pub(super) fn channel_detail(snapshot: &ControlHostSnapshot) -> String {
     match &snapshot.channel {
         ControlChannelState::Running => {
             if snapshot.paused {
-                "用户已接管：AI 写入暂停，读取仍可用。".to_owned()
+                "用户已接管（AI 写入已暂停），读取仍可用。".to_owned()
             } else if snapshot.enabled {
                 format!(
                     "已启用；{} 个已配对客户端，{} 个连接，{} 个在途请求。",
@@ -241,8 +241,8 @@ mod tests {
         snapshot.paused = true;
         assert!(!can_takeover(&snapshot));
         assert!(can_resume(&snapshot));
-        assert_eq!(snapshot.status_label(), "已接管（AI 写入暂停）");
-        assert!(channel_detail(&snapshot).contains("写入暂停"));
+        assert_eq!(snapshot.status_label(), "用户已接管（AI 写入已暂停）");
+        assert!(channel_detail(&snapshot).contains("写入已暂停"));
     }
 
     /// A pairing code may only be submitted for a pending request on an open

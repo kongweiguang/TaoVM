@@ -264,7 +264,7 @@ impl Machine {
                     operation.status().label()
                 ),
             )
-            .with_hint("在任务中心等待任务结束，或先处理中断任务后再操作"));
+            .with_hint("在顶部任务面板等待任务结束，或先处理中断任务后再操作"));
         }
         Ok(())
     }

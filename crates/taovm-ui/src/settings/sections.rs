@@ -1228,7 +1228,7 @@ impl SettingsView {
                 div()
                     .text_size(px(11.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child("存储计数、日志模式与完整性检查请从主窗口状态栏的“诊断”打开。"),
+                    .child("存储计数、日志模式与完整性检查请从主窗口标题栏「外观」菜单的「存储诊断」打开。"),
             )
             .into_any_element()
     }

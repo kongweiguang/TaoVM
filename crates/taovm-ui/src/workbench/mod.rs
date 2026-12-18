@@ -1,7 +1,7 @@
 // @author kongweiguang
 
-//! Native workbench: title bar, sidebar, real machine list, detail pages and
-//! status bar.
+//! Native workbench: clean title bar, sidebar, real machine list and detail pages.
+//! Floating dialogs and toasts own transient status instead of a permanent bar.
 //!
 //! The view is deliberately assembled from small modules. It holds no storage
 //! handle: `Arc<dyn WorkbenchBackend>` is the only way to read or mutate state,
@@ -50,17 +50,18 @@ use crate::{
 };
 use ::gpui::{
     AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement, ListAlignment,
-    ListState, ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription,
-    UniformListScrollHandle, Window, div, px,
+    ListState, ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Window,
+    div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState},
     menu::PopupMenuItem,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::{
     collections::{HashMap, HashSet},
@@ -96,6 +97,45 @@ impl From<&Machine> for MachineFingerprint {
             generation: machine.generation(),
         }
     }
+}
+
+/// Resolve a machine-targeted command from the id captured by its entry point.
+/// `selected` is intentionally not consulted: it is present in the signature to
+/// make the wrong-target regression explicit and to keep this rule testable
+/// without a window or a backend.
+fn resolve_command_machine(
+    machines: &[Machine],
+    _selected: Option<MachineId>,
+    requested: MachineId,
+) -> Option<Machine> {
+    machines
+        .iter()
+        .find(|machine| machine.id() == requested)
+        .cloned()
+}
+
+/// The exact target captured by a lifecycle command before any backend call.
+/// Dirty state is deliberately accepted as context but never used as a reason
+/// to substitute the selected machine for the requested one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LifecycleTarget {
+    machine_id: MachineId,
+    generation: Option<u64>,
+}
+
+/// Resolve the id and session generation used by `run_lifecycle_for` before it
+/// spawns backend work. Keeping this pure makes the dirty-selection regression
+/// executable without a native window while the production command uses the same path.
+fn resolve_lifecycle_target(
+    machines: &[Machine],
+    selected: Option<MachineId>,
+    requested: MachineId,
+    _draft_dirty: bool,
+) -> Option<LifecycleTarget> {
+    resolve_command_machine(machines, selected, requested).map(|machine| LifecycleTarget {
+        machine_id: machine.id(),
+        generation: machine.session_generation(),
+    })
 }
 
 /// 按唯一机器 ID 对比事实。列表顺序由侧栏处理，单纯重排无需发布。
@@ -221,19 +261,9 @@ impl LifecycleAction {
 pub(super) enum WorkspacePage {
     Machines,
     Images,
-    Tasks,
 }
 
 impl WorkspacePage {
-    /// 稳定的页面标题，页头和导航共用。
-    fn label(self) -> &'static str {
-        match self {
-            Self::Machines => "虚拟机",
-            Self::Images => "镜像库",
-            Self::Tasks => "任务中心",
-        }
-    }
-
     /// 选机后进入机器页，分别返回是否重复选中及页面是否变化，供焦点与重绘处理。
     fn enter_machine_page(&mut self, selected: Option<MachineId>, id: MachineId) -> (bool, bool) {
         let page_changed = *self != Self::Machines;
@@ -247,35 +277,75 @@ impl WorkspacePage {
 pub(super) enum DetailTab {
     Overview,
     Config,
-    Connection,
-    Shares,
-    Snapshots,
-    Activity,
     Interop,
+    Snapshots,
 }
 
 impl DetailTab {
-    /// 标签顺序与设计稿一致，左右键切换依赖该数组。
-    const ALL: [Self; 7] = [
-        Self::Overview,
-        Self::Config,
-        Self::Connection,
-        Self::Shares,
-        Self::Snapshots,
-        Self::Activity,
-        Self::Interop,
-    ];
+    /// Wave 1B freezes four tabs; activity is an on-demand dialog and the three
+    /// host-interop surfaces share one tab so feature workers do not renegotiate IA.
+    const ALL: [Self; 4] = [Self::Overview, Self::Config, Self::Interop, Self::Snapshots];
 
     /// 稳定的界面展示文本，不用于持久化或分支判断。
     fn label(self) -> &'static str {
         match self {
             Self::Overview => "概览",
             Self::Config => "配置",
-            Self::Connection => "连接",
-            Self::Shares => "共享",
-            Self::Snapshots => "快照",
-            Self::Activity => "活动",
             Self::Interop => "互通",
+            Self::Snapshots => "快照",
+        }
+    }
+}
+
+/// A navigation request held while the dirty-config confirmation is open.
+/// Keeping the target explicit prevents a dialog callback from acting on whatever
+/// happens to be selected when the asynchronous save finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingNavigation {
+    Tab(DetailTab),
+    Page(WorkspacePage),
+    Machine {
+        id: MachineId,
+        destination: Option<(WorkspacePage, DetailTab)>,
+    },
+}
+
+/// Pure guard decision shared by tab and page navigation. Only a visible Config
+/// page with a dirty draft blocks; clean Config and all other tabs navigate freely.
+fn config_navigation_blocked(page: WorkspacePage, tab: DetailTab, draft_dirty: bool) -> bool {
+    page == WorkspacePage::Machines && tab == DetailTab::Config && draft_dirty
+}
+
+/// Capture a machine switch only when the shared no-loss selection rule blocks
+/// it. The optional destination belongs to the originating menu action, not to
+/// whatever selection is current when the asynchronous confirmation finishes.
+fn machine_navigation_guard(
+    current: Option<MachineId>,
+    target: MachineId,
+    draft_dirty: bool,
+    destination: Option<(WorkspacePage, DetailTab)>,
+) -> Option<PendingNavigation> {
+    (!crate::model::selection_change_allowed(current, target, draft_dirty)).then_some(
+        PendingNavigation::Machine {
+            id: target,
+            destination,
+        },
+    )
+}
+
+/// Pure control-label mapping so the titlebar and its wording regression test
+/// cannot drift back to the old "AI takeover" interpretation.
+fn control_status_label_for(snapshot: &ControlHostSnapshot) -> &'static str {
+    match snapshot.channel {
+        ControlChannelState::Unavailable { .. } => "MCP 控制通道未启动",
+        ControlChannelState::Running => {
+            if snapshot.paused {
+                "用户已接管（AI 写入已暂停）"
+            } else if snapshot.enabled {
+                "MCP 已启用"
+            } else {
+                "MCP 未启用"
+            }
         }
     }
 }
@@ -368,8 +438,8 @@ pub struct Workbench {
     /// User channel of the local AI control host. The view only reads snapshots and
     /// calls the user actions; the pipe and secrets stay in the desktop entry.
     control: Arc<dyn LocalControlHost>,
-    /// Last control snapshot, refreshed by a slow poll so the status bar cannot
-    /// show "未启用" after the user enabled it in the settings window.
+    /// Last control snapshot, refreshed by a slow poll so the conditional
+    /// titlebar pill cannot show "未启用" after the user enabled it in Settings.
     control_snapshot: ControlHostSnapshot,
     host: HostPlatform,
     startup_notices: Vec<String>,
@@ -438,6 +508,12 @@ pub struct Workbench {
     selected: Option<MachineId>,
     page: WorkspacePage,
     tab: DetailTab,
+    /// Narrow only: an ephemeral occluding drawer, never a persisted preference.
+    narrow_drawer_open: bool,
+    /// Pending tab/page/machine switch waiting for save or discard confirmation.
+    pending_navigation: Option<PendingNavigation>,
+    /// Error shown inside the navigation confirmation while a save is retried.
+    config_navigation_error: Option<UiError>,
     preferences: WorkbenchPreferences,
     loading: bool,
     error: Option<ShownError>,
@@ -514,7 +590,7 @@ pub struct Workbench {
     sidebar_drag: Option<SidebarDragStart>,
     /// 行拖拽的当前可视落点；为空表示没有正在预览的落点。
     sidebar_drop: Option<sidebar::SidebarDropTarget>,
-    /// 右键菜单（侧栏行与图标栏共用）的浮层登记与关闭入口。
+    /// 右键菜单（侧栏行与页头共用）的浮层登记与关闭入口。
     ///
     /// gpui-kit 的 `ContextMenu` 用 raw deferred 层渲染，不会登记到库的“打开的
     /// 浮层”表；菜单期间根级动作可能落到上次持焦的列表上。这里补一份同表登记，
@@ -525,12 +601,9 @@ pub struct Workbench {
     sidebar_list: ListState,
     /// 与上方虚拟列表同步的扁平行模型；仅用于索引可见行与恢复滚动锚点。
     sidebar_rows: Vec<sidebar::SidebarRow>,
-    /// 折叠图标栏虚拟列表的滚动状态；格子固定高度，只在可见区渲染。
-    rail_scroll: UniformListScrollHandle,
-    /// 完整侧栏与图标栏各自的一次性滚入队列；只渲染图标栏不会消费完整
-    /// 侧栏请求，展开/重开完整侧栏时仍能定位选中行。
+    /// 完整侧栏的一次性滚入队列；抽屉关闭时请求保留，重新展开后仍可定位。
     sidebar_reveal: sidebar::SidebarRevealQueue,
-    /// 完整侧栏自上次渲染后是否被图标栏/折叠态隐藏；重新出现首帧不能
+    /// 完整侧栏自上次渲染后是否被折叠态/抽屉关闭隐藏；重新出现首帧不能
     /// 信任旧视口缓存判断“已可见”，必须用目标行锚点强制滚入。
     sidebar_full_hidden: bool,
     /// 上次完整侧栏宽度；宽度变化会令 GPUI 清空未测量行高度提示，
@@ -843,6 +916,9 @@ impl Workbench {
             selected: None,
             page: WorkspacePage::Machines,
             tab: DetailTab::Overview,
+            narrow_drawer_open: false,
+            pending_navigation: None,
+            config_navigation_error: None,
             preferences,
             loading: true,
             error: None,
@@ -890,7 +966,6 @@ impl Workbench {
             sidebar_list: ListState::new(0, ListAlignment::Top, px(96.))
                 .with_uniform_item_height(px(49.)),
             sidebar_rows: Vec::new(),
-            rail_scroll: UniformListScrollHandle::new(),
             sidebar_reveal: sidebar::SidebarRevealQueue::default(),
             sidebar_full_hidden: true,
             sidebar_full_width: None,
@@ -1267,11 +1342,8 @@ impl Workbench {
         self.rename = None;
         self.rename_error = None;
         let narrow = crate::model::LayoutMetrics::for_size(window.bounds().size).narrow;
-        if crate::model::collapse_narrow_sidebar_after_create(
-            narrow,
-            self.preferences.sidebar_collapsed,
-        ) {
-            self.preferences.sidebar_collapsed = true;
+        if crate::model::collapse_narrow_sidebar_after_create(narrow, self.narrow_drawer_open) {
+            self.narrow_drawer_open = false;
             self.search_focus_pending = false;
             self.sidebar_restore_list_focus = false;
             self.focus_sidebar_toggle(window, cx);
@@ -1534,25 +1606,11 @@ impl Workbench {
         }
     }
 
-    /// Status-bar label for the control channel. "未启动", "已关闭", "已启用" and
-    /// "已接管" are separate user decisions and must not collapse into one word.
-    ///
-    /// Why the same words as the settings card: the status bar and the page are
-    /// two views of one host, so a user comparing them must not see two different
-    /// vocabularies for the same state.
+    /// Control-channel wording shared with Settings. In particular, `paused`
+    /// means the user took over and AI writes are suspended; it never means AI
+    /// took over the user's machine.
     pub(super) fn control_status_label(&self) -> &'static str {
-        match self.control_snapshot.channel {
-            ControlChannelState::Unavailable { .. } => "MCP 控制通道未启动",
-            ControlChannelState::Running => {
-                if self.control_snapshot.paused {
-                    "AI 已接管"
-                } else if self.control_snapshot.enabled {
-                    "MCP 已启用"
-                } else {
-                    "MCP 未启用"
-                }
-            }
-        }
+        control_status_label_for(&self.control_snapshot)
     }
 
     /// Bindings are registered by the desktop entry before opening the window.
@@ -1599,14 +1657,17 @@ impl Workbench {
         self.search.read(cx).value().trim().to_owned()
     }
 
+    /// Resolve a command target by its explicit id, never by the current selection.
+    /// Context-menu callbacks capture this id when the menu opens so a dirty draft
+    /// on another machine cannot redirect a lifecycle operation.
+    fn machine_by_id(&self, id: MachineId) -> Option<Machine> {
+        resolve_command_machine(&self.machines, self.selected, id)
+    }
+
     /// The selected machine, cloned so callbacks and render cannot hold a borrow
     /// across a state mutation.
     fn selected_machine(&self) -> Option<Machine> {
-        let id = self.selected?;
-        self.machines
-            .iter()
-            .find(|machine| machine.id() == id)
-            .cloned()
+        self.selected.and_then(|id| self.machine_by_id(id))
     }
 
     /// Replace one machine after a successful edit or start attempt.
@@ -1622,7 +1683,8 @@ impl Workbench {
         }
     }
 
-    /// 合计领域任务和独立的 P09 会话，与任务页使用相同来源。
+    /// 合计领域任务和独立的安装会话。Interrupted 是非终态，必须计入，否则
+    /// 重开后的中断任务会从唯一入口消失。
     fn active_task_count(&self) -> usize {
         self.machines
             .iter()
@@ -1632,12 +1694,12 @@ impl Workbench {
             + self.installation.active_install_ids().count()
     }
 
-    /// Count running machines for the status bar. Paused machines are not
-    /// "running" and are shown on the machine badge instead.
-    fn running_count(&self) -> usize {
+    /// Number of persisted operations that need user recovery after interruption.
+    fn interrupted_task_count(&self) -> usize {
         self.machines
             .iter()
-            .filter(|machine| machine.state() == taovm_domain::LifecycleState::Running)
+            .flat_map(|machine| machine.operations())
+            .filter(|operation| operation.status() == taovm_domain::OperationStatus::Interrupted)
             .count()
     }
 
@@ -1648,23 +1710,62 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let exists = self.machines.iter().any(|machine| machine.id() == id);
-        if !exists {
+        self.select_machine_with_destination(id, None, window, cx)
+    }
+
+    /// Select a row and remember the destination that a menu intended to open.
+    /// The destination is captured before the modal appears; a late save callback
+    /// therefore cannot navigate to whichever row happens to be selected later.
+    pub(super) fn select_machine_for_destination(
+        &mut self,
+        id: MachineId,
+        page: WorkspacePage,
+        tab: DetailTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.select_machine_with_destination(id, Some((page, tab)), window, cx)
+    }
+
+    fn select_machine_with_destination(
+        &mut self,
+        id: MachineId,
+        destination: Option<(WorkspacePage, DetailTab)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.machines.iter().any(|machine| machine.id() == id) {
             return false;
         }
-        if !crate::model::selection_change_allowed(
+        if let Some(pending) = machine_navigation_guard(
             self.selected,
             id,
             self.config_has_unsaved_changes(cx),
+            destination,
         ) {
-            self.show_toast("请先保存或放弃配置更改", ToastKind::Info, cx);
+            self.open_config_navigation_guard(pending, window, cx);
+            return false;
+        }
+        self.select_machine_unchecked(id, window, cx)
+    }
+
+    /// Apply a selection after the dirty-draft guard has passed. Keeping this
+    /// separate lets save/discard resume exactly one captured navigation without
+    /// recursively opening another confirmation.
+    fn select_machine_unchecked(
+        &mut self,
+        id: MachineId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.machines.iter().any(|machine| machine.id() == id) {
             return false;
         }
         let (same_machine, page_changed) = self.page.enter_machine_page(self.selected, id);
         if same_machine {
-            // 只把焦点交给真实渲染中的列表：侧栏收起成图标栏或窄窗抽屉关闭时，
+            // 只把焦点交给真实渲染中的列表：侧栏完全隐藏或窄窗抽屉关闭时，
             // 列表不在渲染树里，聚焦一个渲染树外的句柄会让窗口失去焦点，
-            // 之后 Esc 无处可去（右键图标栏最常用的是已选中那台）。
+            // 之后 Esc 无处可去。
             if self.list_focus.is_rendered(window) {
                 window.focus(&self.list_focus, cx);
             }
@@ -1693,13 +1794,15 @@ impl Workbench {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.sync_text_focus(cx);
         if window.bounds().size.width < px(900.) {
-            self.preferences.sidebar_collapsed = true;
+            // Selecting a row closes only the ephemeral drawer. The persisted
+            // wide-window collapse preference is not a narrow-layout variable.
+            self.narrow_drawer_open = false;
             self.sidebar_restore_list_focus = false;
             self.focus_sidebar_toggle(window, cx);
         } else if self.list_focus.is_rendered(window) {
             window.focus(&self.list_focus, cx);
         } else {
-            // 侧栏收起成图标栏时列表不在渲染树里：把焦点交给根元素，
+            // 侧栏完全隐藏时列表不在渲染树里：把焦点交给根元素，
             // 而不是一个看不见的列表句柄。
             window.focus(&self.focus_handle, cx);
         }
@@ -1709,8 +1812,30 @@ impl Workbench {
         true
     }
 
-    /// Switch detail tab, creating the config draft lazily when needed.
+    /// Dirty state used by navigation guards. Invalid in-progress input counts as
+    /// dirty too, so leaving cannot bypass validation and discard a partial edit.
+    fn config_is_dirty(&self, cx: &App) -> bool {
+        self.config_has_unsaved_changes(cx)
+    }
+
+    /// Only a visible Config page owns the tab/page blocker. Machine selection
+    /// separately checks any existing draft so a hidden editor cannot be dropped.
+    fn config_navigation_dirty(&self, cx: &App) -> bool {
+        config_navigation_blocked(self.page, self.tab, self.config_is_dirty(cx))
+    }
+
+    /// Switch detail tab, guarding a visible dirty Config draft before it can be
+    /// stranded behind another tab.
     fn set_tab(&mut self, tab: DetailTab, window: &mut Window, cx: &mut Context<Self>) {
+        if tab != self.tab && self.config_navigation_dirty(cx) {
+            self.open_config_navigation_guard(PendingNavigation::Tab(tab), window, cx);
+            return;
+        }
+        self.set_tab_unchecked(tab, window, cx);
+    }
+
+    /// Apply a tab switch after the guard has allowed it or after save/discard.
+    fn set_tab_unchecked(&mut self, tab: DetailTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
         if tab == DetailTab::Config {
             self.ensure_config_editor(window, cx);
@@ -1719,16 +1844,34 @@ impl Workbench {
             // 资源卡只在概览可见时更新；回到概览时先取一次已缓存的真实值。
             self.pull_metrics_view(cx);
         }
-        if tab == DetailTab::Activity {
-            // 离开再回到活动页时重新读取，才能看到刚发生的启停/安装/快照。
-            self.activity.mark_stale();
-        }
         cx.notify();
     }
 
     /// Switch the main workspace page. Settings is a separate window and is
-    /// handled by [`Self::open_settings`].
-    fn set_page(&mut self, page: WorkspacePage, cx: &mut Context<Self>) {
+    /// handled by [`Self::open_settings`]. The window parameter is required so a
+    /// dirty Config page can present the same three-action guard as tab switches.
+    fn set_page(&mut self, page: WorkspacePage, window: &mut Window, cx: &mut Context<Self>) {
+        if page == self.page {
+            if page == WorkspacePage::Images {
+                self.load_images(cx);
+            }
+            cx.notify();
+            return;
+        }
+        if self.config_navigation_dirty(cx) {
+            self.open_config_navigation_guard(PendingNavigation::Page(page), window, cx);
+            return;
+        }
+        self.set_page_unchecked(page, window, cx);
+    }
+
+    /// Apply a page switch without re-entering the dirty-config guard.
+    fn set_page_unchecked(
+        &mut self,
+        page: WorkspacePage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.page = page;
         self.rename = None;
         self.rename_error = None;
@@ -1737,6 +1880,209 @@ impl Workbench {
             // the user actually visits the library, so a broken catalog cannot
             // delay the first machine list.
             self.load_images(cx);
+        }
+        cx.notify();
+    }
+
+    /// Hold the exact pending destination while the user chooses save, discard,
+    /// or continue editing. The dialog is deliberately not overlay/Esc closable:
+    /// those paths would leave a pending callback with no visible owner.
+    fn open_config_navigation_guard(
+        &mut self,
+        pending: PendingNavigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_navigation.is_some() {
+            return;
+        }
+        self.pending_navigation = Some(pending);
+        self.config_navigation_error = None;
+        let width = dialog_width(window.bounds().size.width, 480.);
+        let weak = cx.entity().downgrade();
+        let close_weak = weak.clone();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let (busy, error) = weak
+                .upgrade()
+                .map(|entity| {
+                    let this = entity.read(cx);
+                    (this.busy.is_some(), this.config_navigation_error.clone())
+                })
+                .unwrap_or((false, None));
+            let continue_weak = weak.clone();
+            let discard_weak = weak.clone();
+            let save_weak = weak.clone();
+            let on_close_weak = close_weak.clone();
+            dialog
+                .title("未保存的配置更改")
+                .width(width)
+                .overlay_closable(false)
+                .keyboard(false)
+                .close_button(false)
+                .on_close(move |_, _, cx| {
+                    // Platform/overlay cancellation owns no navigation target.
+                    // Save/discard take the target before closing, so this is
+                    // intentionally a no-op on those successful paths.
+                    let _ = on_close_weak.update(cx, |this, cx| {
+                        if this.pending_navigation.is_some() {
+                            this.pending_navigation = None;
+                            this.config_navigation_error = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("离开当前配置前，请选择如何处理这些更改。继续编辑不会丢失任何输入。"),
+                        )
+                        .when_some(error, |this, error| {
+                            this.child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .p_3()
+                                    .rounded(px(8.))
+                                    .bg(cx.theme().danger.alpha(0.08))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(cx.theme().danger)
+                                            .child(error.message.clone()),
+                                    )
+                                    .when_some(error.hint.clone(), |this, hint| {
+                                        this.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(hint),
+                                        )
+                                    }),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("config-nav-continue")
+                                        .secondary()
+                                        .label("继续编辑")
+                                        .disabled(busy)
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            let _ = continue_weak.update(cx, |this, cx| {
+                                                this.config_focus_pending =
+                                                    this.config_navigation_dirty(cx);
+                                                if window.bounds().size.width < px(900.) {
+                                                    // Continue editing means the
+                                                    // occluded workspace must become
+                                                    // visible again; this is not a
+                                                    // persisted sidebar transition.
+                                                    this.narrow_drawer_open = false;
+                                                }
+                                                this.pending_navigation = None;
+                                                this.config_navigation_error = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("config-nav-discard")
+                                        .danger()
+                                        .label("放弃更改")
+                                        .disabled(busy)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = discard_weak.update(cx, |this, cx| {
+                                                // The button may have been drawn
+                                                // before a background write started;
+                                                // re-check at the mutation boundary.
+                                                if this.busy.is_some() {
+                                                    this.config_navigation_error = Some(UiError::new(
+                                                        "TAOVM_CONFIG_NAVIGATION_BUSY",
+                                                        "当前操作尚未结束，不能放弃配置",
+                                                        Some("等待完成后重试，或选择继续编辑"),
+                                                    ));
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                this.config = None;
+                                                this.error = None;
+                                                this.config_focus_pending = false;
+                                                this.resume_pending_navigation(window, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("config-nav-save")
+                                        .primary()
+                                        .label(if busy { "正在保存…" } else { "保存更改" })
+                                        .disabled(busy)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = save_weak.update(cx, |this, cx| {
+                                                this.config_navigation_error = None;
+                                                this.save_config(window, cx);
+                                                // Validation errors and a no-op save
+                                                // return synchronously; asynchronous
+                                                // success is resumed by save_config's
+                                                // completion callback instead.
+                                                if this.pending_navigation.is_some()
+                                                    && this.busy.is_none()
+                                                {
+                                                    if this.config_is_dirty(cx) {
+                                                        this.config_navigation_error = this
+                                                            .error
+                                                            .as_ref()
+                                                            .map(|shown| shown.error.clone())
+                                                            .or_else(|| {
+                                                                Some(UiError::new(
+                                                                    "TAOVM_CONFIG_SAVE",
+                                                                    "配置尚未保存",
+                                                                    Some("检查输入后重试，或选择继续编辑"),
+                                                                ))
+                                                            });
+                                                    } else {
+                                                        this.resume_pending_navigation(window, cx);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    /// Resume the exact target after a successful save or an explicit discard.
+    /// Taking the pending value first makes completion idempotent and prevents a
+    /// late callback from navigating twice.
+    fn resume_pending_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_navigation.take() else {
+            return;
+        };
+        self.config_navigation_error = None;
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        match pending {
+            PendingNavigation::Tab(tab) => self.set_tab_unchecked(tab, window, cx),
+            PendingNavigation::Page(page) => self.set_page_unchecked(page, window, cx),
+            PendingNavigation::Machine { id, destination } => {
+                if self.select_machine_unchecked(id, window, cx)
+                    && let Some((page, tab)) = destination
+                {
+                    self.set_page_unchecked(page, window, cx);
+                    self.set_tab_unchecked(tab, window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -1941,27 +2287,47 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Toggle the sidebar. In the narrow layout this opens/closes the drawer; in
-    /// the wide layout it switches between the full list and the 58px rail.
+    /// Toggle the sidebar using the frozen wide/narrow state contract. Narrow
+    /// toggles change only `narrow_drawer_open` and never call the preference
+    /// writer; wide toggles persist collapse and render no rail when closed.
     ///
-    /// 收起后焦点必须落到侧栏开关（设计稿 6.1/6.3），否则焦点留在刚被隐藏的
-    /// 控件上，下一次 Tab 会从看不见的位置开始；展开则恢复到收起前的列表焦点，
-    /// 没有列表焦点时下一个可交互元素是搜索框。
+    /// 收起后焦点必须落到侧栏开关，否则焦点留在刚被隐藏的控件上；展开则恢复
+    /// 到收起前的列表焦点，没有列表焦点时下一个可交互元素是搜索框。
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.preferences.sidebar_collapsed = !self.preferences.sidebar_collapsed;
-        if self.preferences.sidebar_collapsed {
-            self.search_focus_pending = false;
-            self.sidebar_restore_list_focus = self.list_focus.is_focused(window);
-            self.focus_sidebar_toggle(window, cx);
-        } else {
-            if std::mem::take(&mut self.sidebar_restore_list_focus) {
-                self.focus_list_pending = true;
-            } else {
+        let narrow = window.bounds().size.width < px(900.);
+        let next = crate::model::apply_sidebar_toggle(
+            narrow,
+            &mut self.preferences,
+            &mut self.narrow_drawer_open,
+        );
+        if narrow {
+            if self.narrow_drawer_open {
+                self.sidebar_restore_list_focus = false;
                 self.search_focus_pending = true;
+                window.focus(&self.focus_handle, cx);
+            } else {
+                self.search_focus_pending = false;
+                self.sidebar_restore_list_focus = false;
+                self.focus_sidebar_toggle(window, cx);
             }
-            window.focus(&self.focus_handle, cx);
+            // Intentionally no persist_preferences call on this branch.
+        } else {
+            if self.preferences.sidebar_collapsed {
+                self.search_focus_pending = false;
+                self.sidebar_restore_list_focus = self.list_focus.is_focused(window);
+                self.focus_sidebar_toggle(window, cx);
+            } else {
+                if std::mem::take(&mut self.sidebar_restore_list_focus) {
+                    self.focus_list_pending = true;
+                } else {
+                    self.search_focus_pending = true;
+                }
+                window.focus(&self.focus_handle, cx);
+            }
+            if next.persist {
+                self.persist_preferences(cx);
+            }
         }
-        self.persist_preferences(cx);
         cx.notify();
     }
 
@@ -1991,11 +2357,21 @@ impl Workbench {
         if rendered && search_handle.is_focused(window) {
             return;
         }
-        if self.preferences.sidebar_collapsed || self.search_focus_pending || !rendered {
-            self.preferences.sidebar_collapsed = false;
+        let narrow = window.bounds().size.width < px(900.);
+        let needs_expand = if narrow {
+            !self.narrow_drawer_open
+        } else {
+            self.preferences.sidebar_collapsed
+        };
+        if needs_expand || self.search_focus_pending || !rendered {
+            if narrow {
+                self.narrow_drawer_open = true;
+            } else {
+                self.preferences.sidebar_collapsed = false;
+                self.persist_preferences(cx);
+            }
             self.search_focus_pending = true;
             window.focus(&self.focus_handle, cx);
-            self.persist_preferences(cx);
             cx.notify();
         } else {
             window.focus(&search_handle, cx);
@@ -2052,12 +2428,12 @@ impl Workbench {
         }
         // In the narrow layout the expanded sidebar is a drawer layer; Esc
         // closes that layer before it touches the search query.
-        if window.bounds().size.width < px(900.) && !self.preferences.sidebar_collapsed {
-            self.preferences.sidebar_collapsed = true;
+        if window.bounds().size.width < px(900.) && self.narrow_drawer_open {
+            self.narrow_drawer_open = false;
             self.search_focus_pending = false;
             self.sidebar_restore_list_focus = false;
             self.focus_sidebar_toggle(window, cx);
-            self.persist_preferences(cx);
+            // Esc closes only the ephemeral drawer; it is not a preferences edit.
             cx.notify();
             return;
         }
@@ -2214,13 +2590,13 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Start the selected machine through the real use case. The engine (or the
-    /// capability gate) decides; the UI never invents a running state.
-    fn start_selected(&mut self, cx: &mut Context<Self>) {
+    /// Start an explicit machine without consulting selection. Context-menu
+    /// start therefore remains targeted even when another draft is dirty.
+    pub(super) fn start_machine_for(&mut self, machine_id: MachineId, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
-        let Some(machine) = self.selected_machine() else {
+        let Some(machine) = self.machine_by_id(machine_id) else {
             return;
         };
         let id = machine.id();
@@ -2300,10 +2676,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.select_machine(id, window, cx) {
+        if !self.select_machine_for_destination(
+            id,
+            WorkspacePage::Machines,
+            DetailTab::Overview,
+            window,
+            cx,
+        ) {
             return;
         }
-        self.set_page(WorkspacePage::Machines, cx);
+        self.set_page(WorkspacePage::Machines, window, cx);
         self.set_tab(DetailTab::Overview, window, cx);
     }
 
@@ -2314,32 +2696,32 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.select_machine(id, window, cx) {
-            return;
-        }
-        self.open_recover_confirmation(window, cx);
+        self.open_recover_confirmation_for(id, window, cx);
     }
 
-    /// 恢复前的显式确认。
+    /// 恢复前的显式确认。目标由 id 解析，确认文案也点名该机器，避免用户在
+    /// 另一台机器的脏草稿旁确认了错误的恢复操作。
     ///
     /// 文案必须区分三种事实：仍在执行（管理器会拒绝）、已结束、尚未确认。
     /// 恢复不“接管”正在执行的会话，只释放已结束的意图态并重新观测。
-    pub(super) fn open_recover_confirmation(
+    pub(super) fn open_recover_confirmation_for(
         &mut self,
+        machine_id: MachineId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.busy.is_some() {
             return;
         }
-        let Some(machine) = self.selected_machine() else {
+        let Some(machine) = self.machine_by_id(machine_id) else {
             return;
         };
         let id = machine.id();
+        let machine_name = machine.name().as_str().to_owned();
         let backend = self.backend.clone();
         self.open_confirmation(
             "恢复状态",
-            "仅在引擎已结束执行或已在等待确认时使用。若引擎仍在执行，TaoVM 会拒绝，不会抢占正在进行的启动/暂停/关机。\n\n恢复会释放这台机器的控制租约并进入「状态待确认」，随后按运行许可与进程身份重新观测：能证明已退出就结算为已关机或异常退出；证明不了就保持待确认，并提示在系统中关闭该 QEMU。",
+            format!("「{machine_name}」仅在引擎已结束执行或已在等待确认时使用。若引擎仍在执行，TaoVM 会拒绝，不会抢占正在进行的启动/暂停/关机。\n\n恢复会释放这台机器的控制租约并进入「状态待确认」，随后按运行许可与进程身份重新观测：能证明已退出就结算为已关机或异常退出；证明不了就保持待确认，并提示在系统中关闭该 QEMU。"),
             "释放并刷新",
             move |this, _window, cx| {
                 this.busy = Some(BusyKind::Mutation);
@@ -2379,17 +2761,27 @@ impl Workbench {
         );
     }
 
-    /// 运行期控制：暂停/继续/重启/关机。每个入口都走真实应用用例，失败时
-    /// 显示引擎原因并重读权威记录（不乐观修改状态）。
-    pub(super) fn run_lifecycle(&mut self, action: LifecycleAction, cx: &mut Context<Self>) {
+    /// 运行期控制：暂停/继续/重启/关机。目标必须由调用方显式提供；右键菜单
+    /// 即使在另一台机器有未保存草稿时也只能操作菜单捕获的那台机器。
+    pub(super) fn run_lifecycle_for(
+        &mut self,
+        machine_id: MachineId,
+        action: LifecycleAction,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() {
             return;
         }
-        let Some(machine) = self.selected_machine() else {
+        let Some(target) = resolve_lifecycle_target(
+            &self.machines,
+            self.selected,
+            machine_id,
+            self.config_is_dirty(cx),
+        ) else {
             return;
         };
-        let id = machine.id();
-        let generation = machine.session_generation();
+        let id = target.machine_id;
+        let generation = target.generation;
         self.busy = Some(BusyKind::Mutation);
         self.error = None;
         let backend = self.backend.clone();
@@ -2438,26 +2830,28 @@ impl Workbench {
         .detach();
     }
 
-    /// 显式放弃一个无法证明的运行许可。
+    /// 显式放弃一个无法证明的运行许可，目标同样由 MachineId 固定。
     ///
     /// 用户必须先看到“检查任务管理器”这一前提。确认后由后端先释放意图状态、再由
     /// 引擎写回退出证据；界面只刷新权威记录，不在本地造 Stopped。
-    pub(super) fn abandon_unconfirmed_selected(
+    pub(super) fn abandon_unconfirmed_for(
         &mut self,
+        machine_id: MachineId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.busy.is_some() {
             return;
         }
-        let Some(machine) = self.selected_machine() else {
+        let Some(machine) = self.machine_by_id(machine_id) else {
             return;
         };
         let id = machine.id();
+        let machine_name = machine.name().as_str().to_owned();
         let backend = self.backend.clone();
         self.open_confirmation(
             "放弃未确认运行",
-            "仅在任务管理器里已确认没有该运行时的 QEMU 进程时继续。\n\nTaoVM 会先取得恢复目录的排它锁并排除同 QEMU 映像的进程；即使运行许可缺失（应用在启动准备阶段被结束或文件被删），也不会凭缺文件就认为可以重开。确认后只写回“用户确认进程已不在”的退出事实，不会结束任何进程，也不会删除磁盘、介质或恢复目录。许可无法读取时，本入口会拒绝并保留现场。",
+            format!("「{machine_name}」仅在任务管理器里已确认没有该运行时的 QEMU 进程时继续。\n\nTaoVM 会先取得恢复目录的排它锁并排除同 QEMU 映像的进程；即使运行许可缺失（应用在启动准备阶段被结束或文件被删），也不会凭缺文件就认为可以重开。确认后只写回“用户确认进程已不在”的退出事实，不会结束任何进程，也不会删除磁盘、介质或恢复目录。许可无法读取时，本入口会拒绝并保留现场。"),
             "我已确认，放弃",
             move |this, _window, cx| {
                 this.busy = Some(BusyKind::Mutation);
@@ -2493,14 +2887,13 @@ impl Workbench {
         );
     }
 
-    /// Refresh an unknown/intent machine through the engine observation use case.
-    /// With no engine this returns a truthful error; the action still gives
-    /// feedback instead of leaving the header on a dead "启动" button.
-    fn observe_selected(&mut self, cx: &mut Context<Self>) {
+    /// Refresh an explicit unknown/intent machine. With no engine this returns a
+    /// truthful error; context-menu observation never falls back to selected.
+    pub(super) fn observe_machine_for(&mut self, machine_id: MachineId, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
-        let Some(machine) = self.selected_machine() else {
+        let Some(machine) = self.machine_by_id(machine_id) else {
             return;
         };
         let id = machine.id();
@@ -2534,8 +2927,25 @@ impl Workbench {
     }
     /// Guard the main-window close path. The desktop entry still owns process
     /// exit, but it must only receive an approved close: no dirty config draft,
-    /// no open wizard and no in-flight mutation. Free thumbnails on approved close.
+    /// no open wizard and no in-flight mutation. A pending navigation confirmation
+    /// must be resolved first so two modal decisions never stack. Free thumbnails on approved close.
     fn should_close_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.pending_navigation.is_some() {
+            if window.has_active_dialog(cx) {
+                // Do not stack the exit confirmation on top of the navigation
+                // confirmation; the user must first choose a single explicit path.
+                self.show_toast(
+                    "请先在配置更改确认中选择保存、放弃或继续编辑",
+                    ToastKind::Info,
+                    cx,
+                );
+                return false;
+            }
+            // A platform close callback may already have dismissed the dialog;
+            // never let its stale target block a later legitimate window close.
+            self.pending_navigation = None;
+            self.config_navigation_error = None;
+        }
         let wizard_open = self
             .wizard_window
             .is_some_and(|handle| dialogs::window_exists(cx, handle));
@@ -3036,15 +3446,20 @@ fn shortcut_row(cx: &App, label: &'static str, keys: &'static str) -> impl IntoE
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallChain, MachineFingerprint, Workbench, WorkspacePage, about_scroll_height,
-        dialog_width, install_navigation_label, installation_chain_for, machine_list_changed,
-        macos_installation_only, next_focus_step,
+        DetailTab, InstallChain, MachineFingerprint, PendingNavigation, Workbench, WorkspacePage,
+        about_scroll_height, config_navigation_blocked, control_status_label_for, dialog_width,
+        install_navigation_label, installation_chain_for, machine_list_changed,
+        machine_navigation_guard, macos_installation_only, next_focus_step,
+        resolve_command_machine, resolve_lifecycle_target,
     };
     use crate::shortcuts;
     use gpui_kit::component::input::{Escape, Search};
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke, px};
-    use taovm_application::RestoreInstallStatus;
-    use taovm_domain::{GuestFamily, LifecycleState, MachineId};
+    use taovm_application::{ControlChannelState, ControlHostSnapshot, RestoreInstallStatus};
+    use taovm_domain::{
+        GuestArch, GuestFamily, GuestProfile, HostPlatform, LifecycleState, Machine, MachineId,
+        MachineName, MachineSpec, Timestamp,
+    };
 
     /// 后台同步只在成员或机器事实变化时发布，顺序变化不触发重绘。
     #[test]
@@ -3175,37 +3590,151 @@ mod tests {
         assert_eq!(next_focus_step(Some(b), Some(a)), Some((Some(b), Some(a))));
     }
 
-    /// 任务中心和镜像库都能通过侧栏进入机器页，重复选中也触发页面重绘。
+    /// Wave 1B freezes two workspace pages and four detail tabs. Selecting a
+    /// machine from Images still returns to Machines and preserves repeat-select
+    /// behavior; there is no standalone Tasks page to navigate from.
     #[test]
-    fn selecting_a_machine_returns_from_tasks_or_images() {
+    fn workspace_and_detail_navigation_match_the_frozen_ia() {
         let selected = MachineId::new_v4();
         let other = MachineId::new_v4();
-        for source in [WorkspacePage::Tasks, WorkspacePage::Images] {
-            let mut page = source;
-            assert_eq!(
-                page.enter_machine_page(Some(selected), selected),
-                (true, true)
-            );
-            assert_eq!(page, WorkspacePage::Machines);
-            assert_eq!(
-                page.enter_machine_page(Some(selected), selected),
-                (true, false)
-            );
-
-            let mut page = source;
-            assert_eq!(
-                page.enter_machine_page(Some(selected), other),
-                (false, true)
-            );
-            assert_eq!(page, WorkspacePage::Machines);
-        }
+        let mut page = WorkspacePage::Images;
+        assert_eq!(
+            page.enter_machine_page(Some(selected), selected),
+            (true, true)
+        );
+        assert_eq!(page, WorkspacePage::Machines);
+        assert_eq!(
+            page.enter_machine_page(Some(selected), selected),
+            (true, false)
+        );
+        let mut page = WorkspacePage::Images;
+        assert_eq!(
+            page.enter_machine_page(Some(selected), other),
+            (false, true)
+        );
+        assert_eq!(page, WorkspacePage::Machines);
+        assert_eq!(
+            DetailTab::ALL.map(|tab| tab.label()),
+            ["概览", "配置", "互通", "快照"]
+        );
     }
 
-    /// 790×600 是验收最小窗口：侧栏走图标轨 + 236px 抽屉；抽屉不能窄到
-    /// 放不下机器名与右键菜单入口。
+    /// Paused means the user took over and AI writes are paused, never that AI
+    /// took over the user's machine.
+    #[test]
+    fn paused_control_label_preserves_user_takeover_semantics() {
+        let mut snapshot = ControlHostSnapshot::unavailable("offline", "restart");
+        snapshot.channel = ControlChannelState::Running;
+        snapshot.enabled = true;
+        snapshot.paused = true;
+        assert_eq!(
+            control_status_label_for(&snapshot),
+            "用户已接管（AI 写入已暂停）"
+        );
+        assert!(!control_status_label_for(&snapshot).contains("AI 已接管"));
+    }
+
+    /// Dirty Config navigation is guarded only while that editor is visible;
+    /// clean Config and other tabs never inherit a hidden blocker.
+    #[test]
+    fn config_navigation_guard_is_scoped_to_visible_dirty_config() {
+        assert!(config_navigation_blocked(
+            WorkspacePage::Machines,
+            DetailTab::Config,
+            true,
+        ));
+        assert!(!config_navigation_blocked(
+            WorkspacePage::Machines,
+            DetailTab::Config,
+            false,
+        ));
+        assert!(!config_navigation_blocked(
+            WorkspacePage::Machines,
+            DetailTab::Interop,
+            true,
+        ));
+        assert!(!config_navigation_blocked(
+            WorkspacePage::Images,
+            DetailTab::Config,
+            true,
+        ));
+    }
+
+    /// A dirty A draft cannot redirect a B menu action or lose its captured
+    /// destination when the confirmation is completed asynchronously.
+    #[test]
+    fn dirty_machine_navigation_captures_explicit_destination() {
+        let a = MachineId::new_v4();
+        let b = MachineId::new_v4();
+        let destination = Some((WorkspacePage::Machines, DetailTab::Snapshots));
+        assert_eq!(
+            machine_navigation_guard(Some(a), b, true, destination),
+            Some(PendingNavigation::Machine { id: b, destination })
+        );
+        assert_eq!(
+            machine_navigation_guard(Some(a), a, true, destination),
+            None
+        );
+        assert_eq!(
+            machine_navigation_guard(Some(a), b, false, destination),
+            None
+        );
+    }
+
+    /// 790×600 是验收最小窗口：侧栏走 236px 遮罩抽屉，收起时完全隐藏。
     #[test]
     fn narrow_sidebar_drawer_keeps_a_usable_width() {
         const { assert!(super::shell::NARROW_SIDEBAR_WIDTH >= 220.) };
+    }
+
+    /// Build a minimal machine for command-target tests without storage or engine state.
+    fn command_test_machine(name: &str) -> Machine {
+        Machine::create(
+            MachineId::new_v4(),
+            MachineSpec::new(
+                MachineName::parse(name).unwrap(),
+                GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64),
+            ),
+            HostPlatform::WindowsX64,
+            Timestamp::from_millis(1),
+        )
+        .unwrap()
+    }
+
+    /// A targeted lifecycle command resolves B even when A is selected and has
+    /// a dirty config draft. The resolver never falls back to selected, so the
+    /// backend call constructed by run_lifecycle_for cannot be redirected to A.
+    #[test]
+    fn targeted_lifecycle_resolution_ignores_dirty_selected_machine() {
+        let machine_a = command_test_machine("Machine A");
+        let machine_b = command_test_machine("Machine B");
+        let machines = vec![machine_a.clone(), machine_b.clone()];
+        let dirty_config_on_a = true;
+        let resolved = resolve_lifecycle_target(
+            &machines,
+            Some(machine_a.id()),
+            machine_b.id(),
+            dirty_config_on_a,
+        )
+        .expect("B is an explicit command target");
+        assert_eq!(resolved.machine_id, machine_b.id());
+        assert_ne!(resolved.machine_id, machine_a.id());
+        assert!(
+            resolve_lifecycle_target(
+                &machines,
+                Some(machine_a.id()),
+                MachineId::new_v4(),
+                dirty_config_on_a,
+            )
+            .is_none()
+        );
+        // The general id resolver used by the other targeted commands follows
+        // the same no-selection-fallback rule.
+        assert_eq!(
+            resolve_command_machine(&machines, Some(machine_a.id()), machine_b.id())
+                .map(|machine| machine.id()),
+            Some(machine_b.id())
+        );
     }
 
     /// Build a keymap in startup order: GPUI Kit input defaults first, then the

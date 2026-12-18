@@ -556,7 +556,7 @@ impl Manager {
             }
             if entry.outcome.interrupted_operations > 0 {
                 notices.push(format!(
-                    "「{}」有 {} 个任务已中断，可在任务中心查看",
+                    "「{}」有 {} 个任务已中断，可在顶部任务面板查看",
                     entry.name, entry.outcome.interrupted_operations
                 ));
             }

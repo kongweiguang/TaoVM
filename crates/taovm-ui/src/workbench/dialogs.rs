@@ -555,7 +555,9 @@ impl Workbench {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("关闭后从状态栏再次打开诊断即可重试。"),
+                                .child(
+                                    "关闭后从标题栏「外观」菜单的「存储诊断」再次打开即可重试。",
+                                ),
                         )
                     })
                     .child(

@@ -3,7 +3,7 @@
 //! Config form rendering. The editor state and persistence path stay in the
 //! parent module; this file only maps fields to controls and effects.
 
-use super::super::DetailTab;
+use super::super::{DetailTab, WorkspacePage};
 use super::{ConfigCategory, ConfigEditor, FieldId, Workbench};
 use crate::{
     components,
@@ -879,6 +879,7 @@ impl Workbench {
                 controls.into_any_element()
             }
             FieldId::Shares => {
+                let machine_id = editor.machine_id;
                 let mut shares = v_flex().w_full().max_w(px(420.)).items_end().gap_2();
                 if editor.shares.is_empty() {
                     shares = shares.child(
@@ -941,10 +942,18 @@ impl Workbench {
                     Button::new("share-open-page")
                         .secondary()
                         .small()
-                        .label("前往「共享」页添加")
-                        .tooltip("在「共享」页选择目录并确认；检查目录不等于授权")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_tab(DetailTab::Shares, window, cx);
+                        .label("前往「互通」页添加")
+                        .tooltip("在「互通」页的共享文件夹区选择目录并确认；检查目录不等于授权")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.select_machine_for_destination(
+                                machine_id,
+                                WorkspacePage::Machines,
+                                DetailTab::Interop,
+                                window,
+                                cx,
+                            ) {
+                                this.set_tab(DetailTab::Interop, window, cx);
+                            }
                         })),
                 );
                 shares.into_any_element()
