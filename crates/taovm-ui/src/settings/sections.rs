@@ -25,99 +25,54 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 impl SettingsView {
+    /// General combines the real appearance preference and data-root facts. The
+    /// segmented ids are stable across selection changes and unique in search mode.
     pub(super) fn render_general(&self, cx: &mut Context<Self>) -> AnyElement {
-        section(
-            cx,
-            "通用",
-            "工作台启动与关闭时的行为。",
-            vec![
-                fact_row(cx, "语言", "简体中文", "当前构建只提供简体中文界面。"),
-                fact_row(
-                    cx,
-                    "恢复上次选择",
-                    "已启用",
-                    "主窗口重新打开时会选中上次的虚拟机；记录不存在时回退到第一台。",
-                ),
-                fact_row(
-                    cx,
-                    "关闭主窗口",
-                    "退出 TaoVM",
-                    "关闭主窗口会退出应用；新建与设置窗口不会让应用继续运行。",
-                ),
-                disabled_row(
-                    cx,
-                    "系统托盘",
-                    "暂不可用",
-                    "托盘图标、最小化到托盘与后台驻留暂不支持。",
-                ),
-                disabled_row(
-                    cx,
-                    "启动页面",
-                    "当前固定为虚拟机列表",
-                    "上次打开的页面不会被记住。",
-                ),
-            ],
-        )
-    }
-
-    /// Appearance is the one fully implemented setting. Theme buttons write the
-    /// global preference; the main workbench observer persists it.
-    pub(super) fn render_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
         let current = appearance::current(cx);
-        let mut buttons = h_flex().gap_2();
+        let mut segments = h_flex().flex_wrap().gap_1();
         for preference in AppearancePreference::ALL {
-            buttons = buttons.child(
-                Button::new(format!("settings-theme-{}", preference.label()))
-                    .small()
-                    .compact()
-                    .selected(current == preference)
-                    .label(preference.label())
-                    .on_click(move |_, _window, cx| {
+            let id = match preference {
+                AppearancePreference::System => "settings-general-theme-system",
+                AppearancePreference::Light => "settings-general-theme-light",
+                AppearancePreference::Dark => "settings-general-theme-dark",
+            };
+            segments = segments.child(
+                components::segment(id, preference.label(), current == preference).on_click(
+                    move |_, _window, cx| {
                         appearance::set_preference(preference, cx);
-                    }),
+                    },
+                ),
             );
         }
         v_flex()
             .w_full()
             .gap_4()
-            .child(section_heading(cx, "外观", "为所有 TaoVM 窗口选择主题。"))
+            .child(section_heading(
+                cx,
+                "通用与外观",
+                "选择主题并查看本机数据位置。",
+            ))
             .child(
                 components::card(cx).child(
                     v_flex()
                         .p_4()
                         .gap_3()
-                        .child(div().text_size(px(12.)).font_semibold().child("主题"))
-                        .child(buttons)
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CONTROL))
+                                .font_semibold()
+                                .child("外观"),
+                        )
+                        .child(segments)
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("当前：{}", current.label())),
                         ),
                 ),
             )
-            .child(
-                components::card(cx).child(
-                    v_flex()
-                        .p_4()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_semibold()
-                                .child("可读性与动效"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    "正文按 12–13px 渲染，辅助文字不小于 11.5px；\
-                                     减少动画与界面密度暂不可用。",
-                                ),
-                        ),
-                ),
-            )
+            .child(self.render_data_directory(cx))
             .into_any_element()
     }
 
@@ -140,6 +95,7 @@ impl SettingsView {
         // durable baseline; an edit during a slow save stays visibly unsaved.
         let success = save_state == DefaultsSaveState::Saved && !dirty;
         let can_save = !saving && parsed.is_ok() && (dirty || failed.is_some());
+        let has_edits = dirty || parsed.is_err();
         let restrict_network = !self.available_default_networks.is_empty();
 
         let mut network_buttons = h_flex().flex_wrap().items_center().gap_1();
@@ -183,6 +139,30 @@ impl SettingsView {
         }
 
         let mut body = v_flex().w_full().gap_4();
+        body = body
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CONTROL))
+                            .font_semibold()
+                            .child("新建虚拟机存储位置"),
+                    )
+                    .child(fact_row_mono(
+                        cx,
+                        "默认存储目录",
+                        self.data_root.clone(),
+                        "TaoVM 在此数据目录内为每台新虚拟机分配独立文件夹。",
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(components::TEXT_CONTROL))
+                    .font_semibold()
+                    .child("资源与网络默认值"),
+            );
         body = body.child(
             h_flex()
                 .w_full()
@@ -218,12 +198,17 @@ impl SettingsView {
             v_flex()
                 .w_full()
                 .gap_1()
-                .child(div().text_size(px(12.)).font_medium().child("网络"))
+                .child(
+                    div()
+                        .text_size(px(components::TEXT_CAPTION))
+                        .font_medium()
+                        .child("网络"),
+                )
                 .child(network_buttons)
                 .when_some(self.defaults.network_upgraded_from.as_ref(), |this, old| {
                     this.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(17.))
                             .text_color(cx.theme().warning)
                             .child(format!(
@@ -236,7 +221,7 @@ impl SettingsView {
                 .when(!unavailable.is_empty(), |this| {
                     this.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("当前宿主不可用：{}。", unavailable.join("、"))),
@@ -244,7 +229,7 @@ impl SettingsView {
                 })
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child("不同系统会按可用网络调整。"),
@@ -270,6 +255,8 @@ impl SettingsView {
             ("保存失败，可重试。", Some(cx.theme().danger))
         } else if success {
             ("已保存。", Some(cx.theme().success))
+        } else if parsed.is_err() {
+            ("请修正输入。", Some(cx.theme().danger))
         } else if dirty {
             ("有未保存的更改。", Some(cx.theme().warning))
         } else {
@@ -304,16 +291,28 @@ impl SettingsView {
                 })
                 .on_click(cx.listener(|this, _, _window, cx| this.save_defaults(cx))),
         );
-        save_row = save_row.child(
-            div()
-                .text_size(px(11.5))
-                .line_height(px(17.))
-                .text_color(status.1.unwrap_or(cx.theme().muted_foreground))
-                .child(status.0),
-        );
+        save_row = save_row
+            .child(
+                Button::new("settings-defaults-discard")
+                    .secondary()
+                    .small()
+                    .label("放弃更改")
+                    .disabled(saving || (!has_edits && failed.is_none()))
+                    .tooltip("恢复为已保存的默认配置")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.discard_defaults(window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(components::TEXT_CAPTION))
+                    .line_height(px(18.))
+                    .text_color(status.1.unwrap_or(cx.theme().muted_foreground))
+                    .child(status.0),
+            );
         body = body.child(save_row).child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .line_height(px(17.))
                 .text_color(cx.theme().muted_foreground)
                 .child("只影响新建虚拟机，不改变已有配置。"),
@@ -327,39 +326,28 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Storage facts are real: the path was chosen by the entry point.
-    pub(super) fn render_storage(&self, cx: &mut Context<Self>) -> AnyElement {
-        section(
-            cx,
-            "存储",
-            "这里显示本机数据目录和存储方式。",
-            vec![
-                fact_row_mono(
-                    cx,
-                    "数据目录",
-                    self.data_root.clone(),
-                    "来自启动参数或系统默认本地目录。",
-                ),
-                fact_row(
-                    cx,
-                    "本机数据",
-                    "本机文件",
-                    "打开时执行完整性检查；更高或更低格式版本会被拒绝。",
-                ),
-                fact_row(
-                    cx,
-                    "配置文件",
-                    "由 TaoVM 自动维护",
-                    "由本机数据生成；手工修改不会改变配置。",
-                ),
-                disabled_row(
-                    cx,
-                    "清理与迁移",
-                    "当前没有入口",
-                    "删除或迁移虚拟机需要显式确认与磁盘影响说明；当前版本不会自动清理。",
-                ),
-            ],
-        )
+    /// Real data-root facts shared by General; copying is available without
+    /// inventing an open/migration backend that the application does not expose.
+    fn render_data_directory(&self, cx: &mut Context<Self>) -> AnyElement {
+        components::card(cx)
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CONTROL))
+                            .font_semibold()
+                            .child("本机数据"),
+                    )
+                    .child(fact_row_mono(
+                        cx,
+                        "数据目录",
+                        self.data_root.clone(),
+                        "来自启动参数或系统默认本地目录；可复制完整路径。",
+                    )),
+            )
+            .into_any_element()
     }
 
     /// Runtime settings: a real read-only probe over the machine and the
@@ -374,9 +362,9 @@ impl SettingsView {
                 "运行环境",
                 "只读检测本机与显式指定的运行时/固件，不会安装、启动或修改系统设置。",
             ))
-            .child(self.render_probe_controls(cx, true))
+            .child(self.render_probe_controls(cx))
             .child(self.render_runtime_setup(cx))
-            .children(self.render_probe_results(cx, false))
+            .children(self.render_probe_results(cx, true))
             .into_any_element()
     }
 
@@ -386,6 +374,9 @@ impl SettingsView {
     fn render_runtime_setup(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.runtime_setup;
         let busy = state.task != super::runtime_setup::RuntimeTask::Idle;
+        let source = self.runtime_dir_input.read(cx).value().trim().to_owned();
+        let firmware = self.firmware_input.read(cx).value().trim().to_owned();
+        let can_import = state.can_import(&source, &firmware);
         let mut body = v_flex()
             .w_full()
             .gap_3()
@@ -399,18 +390,17 @@ impl SettingsView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_size(px(12.)).font_semibold().child("Stambha preview.3"))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("阶段：{}", state.status_label())),
+                                    .text_size(px(components::TEXT_CAPTION))
+                                    .font_semibold()
+                                    .child("Stambha preview.3"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("安装状态：未安装"),
+                                    .child(format!("阶段：{}", state.status_label())),
                             ),
                     )
                     .child(
@@ -433,8 +423,8 @@ impl SettingsView {
                                     .secondary()
                                     .small()
                                     .label("导入并登记")
-                                    .disabled(!state.can_import())
-                                    .tooltip(if state.can_import() {
+                                    .disabled(!can_import)
+                                    .tooltip(if can_import {
                                         "把已核对副本导入数据根的新目录并登记；不覆盖已有目录"
                                     } else {
                                         "先检查来源，且只有已核对的 preview.3 才能导入"
@@ -447,13 +437,12 @@ impl SettingsView {
             )
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(17.))
                     .text_color(cx.theme().muted_foreground)
                     .child(
-                        "上方“运行时目录”与“固件文件”同时用于只读探测和导入。导入会重新校验全部文件、\
-                         清单摘要、QEMU 哈希与三份固件；已有目录与机器绑定不会被覆盖。\
-                         点击“导入并登记”即确认该目录是你信任的来源。",
+                        "导入会重新校验并复制到数据根的新目录，已有目录不会被覆盖。\
+                         点击即确认来源可信；登记不等于安装 macOS。",
                     ),
             );
         if let Some(error) = state.error.as_ref() {
@@ -511,7 +500,21 @@ impl SettingsView {
                     "清单摘要、QEMU 哈希或固件哈希至少一项不同；不会提供导入。不要修改清单去凑哈希。",
                 ));
             }
-            body = body.child(components::card(cx).child(v_flex().p_4().gap_1().child(rows)));
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CONTROL))
+                            .font_semibold()
+                            .child("检查结果"),
+                    )
+                    .child(rows),
+            );
         }
         if let Some(registration) = state.registration.as_ref() {
             let mut extra = v_flex().w_full().gap_1();
@@ -542,12 +545,26 @@ impl SettingsView {
                     ),
                 ));
             }
-            body = body.child(components::card(cx).child(v_flex().p_4().gap_1().child(extra)));
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CONTROL))
+                            .font_semibold()
+                            .child("登记结果"),
+                    )
+                    .child(extra),
+            );
         }
         if state.inspection.is_none() && state.registration.is_none() && state.error.is_none() {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child("尚未检查。填写目录后点击“检查来源”；检查不会执行任何运行时程序。"),
             );
@@ -555,109 +572,6 @@ impl SettingsView {
         components::card(cx)
             .child(v_flex().p_4().gap_3().child(body))
             .into_any_element()
-    }
-
-    /// Network defaults and limitations.
-    pub(super) fn render_network(&self, cx: &mut Context<Self>) -> AnyElement {
-        section(
-            cx,
-            "网络",
-            "网络模式保存到每台机器的配置；实际连通与桥接组件验证暂不可用。",
-            vec![
-                fact_row(
-                    cx,
-                    "默认模式",
-                    "按系统能力",
-                    "Ubuntu x64 仅断开；macOS 为 NAT。新建向导会按所选系统调整，不可用项保留并说明原因。",
-                ),
-                fact_row(
-                    cx,
-                    "可选模式",
-                    "按系统能力",
-                    "NAT、桥接、仅主机与断开由当前系统的运行引擎决定；保存阶段与启动前都会复核。",
-                ),
-                fact_row(
-                    cx,
-                    "桥接",
-                    "未验证",
-                    "必须选择具体网卡，且不会静默回退到 NAT。",
-                ),
-                disabled_row(cx, "代理配置", "暂不可用", "全局代理暂不可用。"),
-                fact_row(
-                    cx,
-                    "端口转发",
-                    "NAT 回环",
-                    "在每台机器的配置页逐条添加；宿主地址固定 127.0.0.1，启动前会做真实绑定检查，默认不开放任何端口。",
-                ),
-            ],
-        )
-    }
-
-    /// Host interop is reported per capability, not as one fake status.
-    pub(super) fn render_interop(&self, cx: &mut Context<Self>) -> AnyElement {
-        section(
-            cx,
-            "宿主互通",
-            "每项功能独立报告；没有 Tools 时，工作台仍可管理配置。",
-            vec![
-                disabled_row(
-                    cx,
-                    "TaoVM Tools",
-                    "按机器配置",
-                    "每台机器在详情页的「互通」启用 Tools 并完成首次配对；文本剪贴板按连接协商。",
-                ),
-                disabled_row(
-                    cx,
-                    "文本剪贴板",
-                    "按机器状态",
-                    "在机器详情「互通」查看真实就绪状态与方向；文件剪贴板尚未接入。",
-                ),
-                disabled_row(
-                    cx,
-                    "图片剪贴板",
-                    "按机器开关",
-                    "在每台机器配置的「剪贴板」中独立开启，默认关闭；仅同步有界 PNG，需双方协商能力且平台适配器就绪，未验证平台不会显示就绪。",
-                ),
-                disabled_row(
-                    cx,
-                    "共享文件夹",
-                    "按机器确认",
-                    "在机器详情「共享」页选择目录并确认；当前通过 TaoVM Tools 访问，不挂载，默认只读。",
-                ),
-                disabled_row(cx, "SSH / Kerminal", "暂不可用", "远程登录暂不可用。"),
-            ],
-        )
-    }
-
-    /// Shortcuts live in About/menus; this category explains input behavior and
-    /// does not repeat the key labels on a second surface.
-    pub(super) fn render_input(&self, cx: &mut Context<Self>) -> AnyElement {
-        section(
-            cx,
-            "输入与快捷键",
-            "快捷键列表只在菜单与关于页出现一次；绑定编辑暂不可用。",
-            vec![
-                fact_row(
-                    cx,
-                    "快捷键参考",
-                    "关于页",
-                    "打开关于页查看当前实际注册的快捷键。",
-                ),
-                disabled_row(cx, "编辑快捷键", "暂不可用", "暂不支持编辑快捷键。"),
-                fact_row(
-                    cx,
-                    "输入法",
-                    "交给系统",
-                    "组合输入期间不触发单键快捷键；Esc 只结束组合。",
-                ),
-                disabled_row(
-                    cx,
-                    "释放组合键",
-                    "暂不可用",
-                    "来宾键鼠可用后才能验证释放与抢占行为。",
-                ),
-            ],
-        )
     }
 
     /// AI 与 MCP: the real user channel of the local control host.
@@ -675,73 +589,83 @@ impl SettingsView {
             .child(section_heading(
                 cx,
                 "AI 与 MCP",
-                "本地 MCP 服务经受限命名管道操作同一管理器。入口默认关闭；启用后仍需逐个客户端配对。",
+                "启用本机 MCP、管理可信客户端，或暂时接管 AI 写入。",
             ))
-            .child(self.render_control_channel(cx, snapshot))
-            .child(self.render_control_pairing(cx, snapshot))
+            .child(self.render_control_channel(cx, snapshot));
+        if snapshot.pending_pairing.is_some() {
+            body = body.child(self.render_control_pairing(cx, snapshot));
+        }
+        body = body
             .child(self.render_control_clients(cx, snapshot))
-            .child(self.render_control_client_config(cx))
-            .child(self.render_control_boundaries(cx));
+            .child(self.render_control_client_config(cx));
         if !snapshot.is_running() {
             body = body.child(components::notice_panel(
                 cx,
                 "控制通道未启动",
-                "AI 与 MCP 控件仍然可见，但不会修改任何状态。授权记录保存在数据目录中，\
-                 关闭并重新打开工作台可再次尝试启动通道。",
+                "重新打开工作台可再次尝试；在通道恢复前，这些控件不会修改状态。",
             ));
         }
         body.into_any_element()
     }
 
-    /// Channel card. Group the four decisions under the channel state and scope.
+    /// Channel card with one enable/disable action and one takeover/resume action.
+    /// The paused status uses the same user-facing wording as the workbench titlebar.
     pub(super) fn render_control_channel(
         &self,
         cx: &mut Context<Self>,
         snapshot: &taovm_application::ControlHostSnapshot,
     ) -> AnyElement {
-        let running = snapshot.is_running();
-        let mut controls = h_flex().flex_wrap().gap_2().child(
-            Button::new("control-enable")
-                .secondary()
-                .small()
-                .label("启用 AI 控制")
-                .disabled(!control::can_enable(snapshot))
-                .tooltip(if !running {
-                    "控制通道未启动，无法启用"
-                } else if snapshot.enabled {
-                    "入口已经启用"
-                } else {
-                    "打开入口；不会因此授权任何客户端"
-                })
-                .on_click(cx.listener(|this, _, _window, cx| this.enable_control(cx))),
-        );
-        controls = controls.child(
-            Button::new("control-disable")
-                .secondary()
-                .small()
-                .label("关闭入口")
-                .disabled(!control::can_disable(snapshot))
-                .tooltip("关闭入口并请求取消在途请求；已配对授权保留")
-                .on_click(cx.listener(|this, _, _window, cx| this.disable_control(cx))),
-        );
-        controls = controls.child(
-            Button::new("control-takeover")
-                .secondary()
-                .small()
-                .label("一键停止 AI 控制")
-                .disabled(!control::can_takeover(snapshot))
-                .tooltip("暂停 AI 写入并请求取消在途请求；读取类操作仍可用")
-                .on_click(cx.listener(|this, _, _window, cx| this.takeover_control(cx))),
-        );
-        controls = controls.child(
-            Button::new("control-resume")
-                .secondary()
-                .small()
-                .label("恢复 AI 控制")
-                .disabled(!control::can_resume(snapshot))
-                .tooltip("恢复写入；入口仍需处于启用状态")
-                .on_click(cx.listener(|this, _, _window, cx| this.resume_control(cx))),
-        );
+        let toggle_enabled = control::can_enable(snapshot) || control::can_disable(snapshot);
+        let takeover_enabled = control::can_takeover(snapshot) || control::can_resume(snapshot);
+        let controls = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new("control-toggle")
+                    .secondary()
+                    .small()
+                    .label(if snapshot.enabled {
+                        "关闭 MCP"
+                    } else {
+                        "启用 MCP"
+                    })
+                    .disabled(!toggle_enabled)
+                    .tooltip(if snapshot.enabled {
+                        "关闭入口并取消在途请求；已配对授权保留"
+                    } else {
+                        "启用入口不会自动授权客户端"
+                    })
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        if this.control_page.snapshot.enabled {
+                            this.disable_control(cx);
+                        } else {
+                            this.enable_control(cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("control-takeover-toggle")
+                    .secondary()
+                    .small()
+                    .label(if snapshot.paused {
+                        "恢复 AI 写入"
+                    } else {
+                        "用户接管"
+                    })
+                    .disabled(!takeover_enabled)
+                    .tooltip(if snapshot.paused {
+                        "恢复 AI 写入；入口仍需处于启用状态"
+                    } else {
+                        "暂停 AI 写入并取消在途请求；读取仍可用"
+                    })
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        if this.control_page.snapshot.paused {
+                            this.resume_control(cx);
+                        } else {
+                            this.takeover_control(cx);
+                        }
+                    })),
+            );
 
         let mut card = v_flex()
             .p_4()
@@ -753,7 +677,7 @@ impl SettingsView {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CONTROL))
                             .font_semibold()
                             .child("本地控制通道"),
                     )
@@ -761,20 +685,10 @@ impl SettingsView {
             )
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .line_height(px(17.))
+                    .text_size(px(components::TEXT_CAPTION))
+                    .line_height(px(18.))
                     .text_color(cx.theme().muted_foreground)
                     .child(control::channel_detail(snapshot)),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .line_height(px(17.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "通道只在本机：Windows 命名管道，按数据目录派生名称，不监听任何 TCP 端口；\
-                         配对密钥由 Windows DPAPI 按当前用户保护。",
-                    ),
             )
             .child(controls);
         if let Some(feedback) = &self.control_page.feedback {
@@ -791,38 +705,38 @@ impl SettingsView {
         components::card(cx).child(card).into_any_element()
     }
 
-    /// Pairing card: one pending request, one code field, no implicit approval.
+    /// Pairing appears only for a real pending request; approval always requires
+    /// the code typed by the user and never is inferred from the client label.
     pub(super) fn render_control_pairing(
         &self,
         cx: &mut Context<Self>,
         snapshot: &taovm_application::ControlHostSnapshot,
     ) -> AnyElement {
-        let mut card = v_flex()
-            .p_4()
-            .gap_3()
-            .child(div().text_size(px(12.)).font_semibold().child("配对客户端"));
-        match &snapshot.pending_pairing {
-            Some(pending) => {
-                let code = self.pair_code_input.read(cx).value().trim().to_owned();
-                card = card
+        let Some(pending) = snapshot.pending_pairing.as_ref() else {
+            return div().into_any_element();
+        };
+        let code = self.pair_code_input.read(cx).value().trim().to_owned();
+        components::card(cx)
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .text_color(cx.theme().foreground)
+                            .text_size(px(components::TEXT_CONTROL))
+                            .font_semibold()
+                            .child("配对客户端"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_BODY))
+                            .line_height(px(20.))
                             .child(format!(
-                                "{}（{}）请求长期操作全部现有和新建虚拟机，剩余 {} 秒。\
-                                 名称来自该客户端的启动配置，只用于区分与撤销；批准依据是下面这个配对码。",
+                                "{}（{}）请求操作全部现有和新建虚拟机，剩余 {} 秒。",
                                 pending.label, pending.kind, pending.expires_in_seconds
                             )),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.pair_code_input).small())),
-                    )
+                    .child(Input::new(&self.pair_code_input).small().w_full())
                     .child(
                         h_flex()
                             .gap_2()
@@ -832,10 +746,12 @@ impl SettingsView {
                                     .small()
                                     .label("批准配对")
                                     .disabled(!control::can_approve(snapshot, &code))
-                                    .tooltip("核对客户端窗口中的配对码后批准；批准后该客户端可操作全部虚拟机")
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.approve_pairing(cx)
-                                    })),
+                                    .tooltip("核对客户端窗口中的配对码后批准")
+                                    .on_click(
+                                        cx.listener(|this, _, _window, cx| {
+                                            this.approve_pairing(cx)
+                                        }),
+                                    ),
                             )
                             .child(
                                 Button::new("control-deny")
@@ -847,23 +763,9 @@ impl SettingsView {
                                         this.deny_pairing_control(cx)
                                     })),
                             ),
-                    );
-            }
-            None => {
-                card = card.child(
-                    div()
-                        .text_size(px(11.5))
-                        .line_height(px(17.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(
-                            "当前没有等待批准的配对请求。让该客户端运行 taovm-cli pair --kind mcp \
-                             --client-label <它配置里的名称>（显式目录再用 --client-home），\
-                             把客户端显示的配对码输入这里并批准；名称只用于区分，授权由配对码决定。",
-                        ),
-                );
-            }
-        }
-        components::card(cx).child(card).into_any_element()
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Paired clients: one grant covers all machines; revocation is immediate.
@@ -876,7 +778,7 @@ impl SettingsView {
         if snapshot.clients.is_empty() {
             list = list.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child("尚无已配对客户端。"),
             );
@@ -899,12 +801,12 @@ impl SettingsView {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .child(format!("{}（{}）", client.label, client.kind)),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(client_id),
                                 ),
@@ -969,115 +871,126 @@ impl SettingsView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .font_semibold()
                                     .child("已配对客户端"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("{} 个", snapshot.paired_clients)),
                             ),
                     )
                     .child(list)
-                    .child(footer)
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(
-                                "撤销立即生效：在途请求在提交前停止，下一次调用需要重新配对。\
-                                 一次批准覆盖全部现有和新建虚拟机，不区分目录或机器。",
-                            ),
-                    ),
+                    .when(self.mcp_details_open, |this| this.child(footer)),
             )
             .into_any_element()
     }
 
-    /// Client configuration snippet. Copied to the clipboard, never fetched.
-    ///
-    /// The name is the identity selector: the snippet carries it as
-    /// `--client-label`, so each client gets its own identity and can be approved
-    /// and revoked on its own. Two clients deliberately need two names; an empty
-    /// field keeps a visible placeholder that the MCP server refuses to run with.
+    /// Calm configuration card with one-copy action. Raw JSON, service details and
+    /// the verbose policy table are siblings behind one disclosure, never nested cards.
     pub(super) fn render_control_client_config(&self, cx: &mut Context<Self>) -> AnyElement {
-        let name = self.client_name_input.read(cx).value().trim().to_owned();
-        let named = !name.is_empty();
-        let identity_row = if named {
-            format!("--client-label {name}")
-        } else {
-            "--client-label <客户端名称>".to_owned()
-        };
-        let rows = vec![
-            fact_row(
-                cx,
-                "身份选择",
-                identity_row,
-                "每个客户端一个名称；名称只用于区分与撤销，不参与授权，授权由配对码与密钥决定。",
-            ),
-            fact_row(
-                cx,
-                "数据根",
-                self.client_config.data_root.clone(),
-                "复制的配置会带上同一数据根；管道名由数据根与当前 Windows 用户的通道令牌派生。",
-            ),
-            fact_row_mono(
-                cx,
-                "MCP 配置片段",
-                self.client_config.json.clone(),
-                "每个客户端单独复制一份；粘贴到该客户端的 mcpServers 配置中。标准输出只承载 MCP 协议帧。",
-            ),
-            fact_row(
-                cx,
-                "服务程序",
-                self.client_config
-                    .command
-                    .clone()
-                    .unwrap_or_else(|| "未找到 taovm-mcp".to_owned()),
-                "与本工作台同目录的 taovm-mcp；未找到时片段中的路径需要换成实际安装位置。",
-            ),
-        ];
-        let mut body = v_flex().w_full().gap_3().child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
+        let named = !self.client_name_input.read(cx).value().trim().is_empty();
+        let copy = components::card(cx).child(
+            v_flex()
+                .p_4()
+                .gap_3()
                 .child(
                     div()
-                        .w(px(120.))
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CONTROL))
                         .font_semibold()
-                        .child("客户端名称"),
+                        .child("连接本地客户端"),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .child(Input::new(&self.client_name_input).small()),
+                        )
+                        .child(
+                            Button::new("control-copy-config")
+                                .primary()
+                                .small()
+                                .icon(IconName::Copy)
+                                .label("复制 MCP 配置")
+                                .disabled(!named)
+                                .tooltip(if named {
+                                    "复制当前客户端专用的 JSON 配置"
+                                } else {
+                                    "先填写每个客户端不同的名称"
+                                })
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.copy_mcp_config(cx);
+                                })),
+                        ),
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .child(Input::new(&self.client_name_input).small()),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
-                        .child("每个客户端不同"),
+                        .child("为每个客户端使用不同名称，以便分别批准与撤销。"),
+                )
+                .child(
+                    Button::new("control-details-toggle")
+                        .ghost()
+                        .small()
+                        .icon(if self.mcp_details_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label("查看配置与权限说明")
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.toggle_mcp_details(cx);
+                        })),
                 ),
         );
-        if !named {
-            body = body.child(components::notice_panel(
-                cx,
-                "先给这个客户端起一个名称",
-                "名称是身份选择器：每个 MCP 客户端用不同名称，才能分别批准与撤销。\
-                 留空时下面的片段是模板，taovm-mcp 会拒绝启动，不会让多个客户端共用一份授权。",
-            ));
+        let mut body = v_flex().w_full().gap_4().child(copy);
+        if self.mcp_details_open {
+            body = body
+                .child(
+                    components::card(cx).child(
+                        v_flex()
+                            .p_4()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_size(px(components::TEXT_CONTROL))
+                                    .font_semibold()
+                                    .child("MCP 配置 JSON"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p_3()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().group_box)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .text_size(px(components::TEXT_CAPTION))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(self.client_config.json.clone()),
+                            )
+                            .child(fact_row_inner(
+                                cx,
+                                "服务程序",
+                                self.client_config.command.clone().unwrap_or_else(|| {
+                                    "未找到 taovm-mcp，请确认它与工作台位于同一目录".to_owned()
+                                }),
+                                "配置通过 stdio 启动本机服务，不经过 TaoVM 服务器。",
+                            )),
+                    ),
+                )
+                .child(self.render_control_boundaries(cx));
         }
-        body.child(section(
-            cx,
-            "连接本地客户端",
-            "客户端以 stdio 启动 taovm-mcp；它本身不是第二个管理器，每次调用都经本机通道确认授权。",
-            rows,
-        ))
-        .into_any_element()
+        body.into_any_element()
     }
 
     /// Permission boundary: what a grant covers and what it never covers.
@@ -1121,76 +1034,110 @@ impl SettingsView {
         )
     }
 
-    /// Privacy facts. No fake key-store toggle.
-    pub(super) fn render_privacy(&self, cx: &mut Context<Self>) -> AnyElement {
-        let control = &self.control_page.snapshot;
-        section(
-            cx,
-            "安全与隐私",
-            "凭据、诊断包与操作记录必须来自实际功能；当前没有需要隐藏的凭据。",
-            vec![
-                fact_row(
-                    cx,
-                    "配对密钥",
-                    "Windows DPAPI（当前用户）",
-                    "客户端身份、已配对记录都由 DPAPI 保护；密钥不出现在命令行、日志或明文配置中。",
-                ),
-                fact_row(
-                    cx,
-                    "AI 授权",
-                    format!("{} 个已配对客户端", control.paired_clients),
-                    "在“AI 与 MCP”中逐个批准或撤销；每次调用都重新认证。",
-                ),
-                disabled_row(
-                    cx,
-                    "操作记录",
-                    "暂不可用",
-                    "控制通道只保留当前连接与在途请求计数，没有持久化操作审计。",
-                ),
-                disabled_row(
-                    cx,
-                    "导出诊断包",
-                    "暂不可用",
-                    "当前诊断只包含存储计数、恢复提示与控制通道状态。",
-                ),
-            ],
-        )
-    }
-
-    /// Update checks are not implemented and must not spin forever.
-    pub(super) fn render_updates(&self, cx: &mut Context<Self>) -> AnyElement {
-        section(
-            cx,
-            "下载与更新",
-            "当前版本只检查本地构建信息，不访问网络。",
-            vec![
-                fact_row(
-                    cx,
-                    "当前版本",
-                    env!("CARGO_PKG_VERSION"),
-                    "来自构建时的包版本。",
-                ),
-                disabled_row(cx, "检查更新", "暂不可用", "更新源、签名与回滚策略未配置。"),
-                disabled_row(
-                    cx,
-                    "运行时更新",
-                    "暂不可用",
-                    "运行时包管理与校验属于后续版本。",
-                ),
-            ],
-        )
-    }
-
-    /// Development diagnostics: startup recovery findings plus the same host
-    /// probe, including its boundary notes and advisory basis. Payloads and
-    /// credentials never enter this panel; paths are limited to the data root and
-    /// the asset names the user supplied.
+    /// Real storage and recovery diagnostics embedded from the same backend as
+    /// the old dialog. Host probing stays exclusively in Runtime; this page only
+    /// links there and never reuses its element ids.
     pub(super) fn render_diagnostics(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut storage = v_flex()
+            .w_full()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CONTROL))
+                            .font_semibold()
+                            .child("存储与恢复"),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("settings-diagnostics-open-runtime")
+                                    .secondary()
+                                    .small()
+                                    .label("前往运行环境检测")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.select(super::SettingsSection::Runtime, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-diagnostics-refresh")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label(if self.diagnostics.loading {
+                                        "正在刷新…"
+                                    } else {
+                                        "刷新"
+                                    })
+                                    .disabled(self.diagnostics.loading)
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.refresh_diagnostics(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(fact_row_mono(
+                cx,
+                "数据根目录",
+                self.data_root.clone(),
+                "当前工作台的真实数据位置。",
+            ));
+        match self.diagnostics.result.as_ref() {
+            Some(Ok(diagnostics)) => {
+                storage = storage
+                    .child(setup_row(
+                        cx,
+                        "格式版本",
+                        diagnostics.schema_version.to_string(),
+                    ))
+                    .child(setup_row(
+                        cx,
+                        "SQLite 日志模式（WAL）",
+                        diagnostics.journal_mode.clone(),
+                    ))
+                    .child(setup_row(
+                        cx,
+                        "虚拟机记录",
+                        diagnostics.machine_count.to_string(),
+                    ))
+                    .child(setup_row(
+                        cx,
+                        "运行时记录",
+                        diagnostics.runtime_count.to_string(),
+                    ))
+                    .child(setup_row(cx, "完整性检查", diagnostics.quick_check.clone()));
+            }
+            Some(Err(error)) => {
+                storage = storage.child(probe_error_panel(cx, error));
+            }
+            None => {
+                storage = storage.child(
+                    div()
+                        .text_size(px(components::TEXT_CAPTION))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if self.diagnostics.loading {
+                            "正在读取存储诊断…"
+                        } else {
+                            "尚未读取。点击“刷新”获取完整性检查与记录数量。"
+                        }),
+                );
+            }
+        }
+
         let mut notices = v_flex().w_full().gap_2();
         if self.notices.is_empty() {
             notices = notices.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child("启动恢复没有报告问题。"),
             );
@@ -1198,8 +1145,8 @@ impl SettingsView {
             for notice in &self.notices {
                 notices = notices.child(
                     div()
-                        .text_size(px(11.5))
-                        .line_height(px(17.))
+                        .text_size(px(components::TEXT_CAPTION))
+                        .line_height(px(18.))
                         .text_color(cx.theme().muted_foreground)
                         .child(notice.clone()),
                 );
@@ -1210,40 +1157,36 @@ impl SettingsView {
             .gap_4()
             .child(section_heading(
                 cx,
-                "开发与诊断",
-                "这里显示启动恢复与宿主检测的结果；检测不会修改系统设置。",
+                "诊断",
+                "查看 SQLite 完整性、记录数量与启动恢复提示。",
             ))
-            .child(self.render_probe_controls(cx, false))
-            .children(self.render_probe_results(cx, true))
+            .child(components::card(cx).child(storage))
             .child(
                 components::card(cx).child(
                     v_flex()
                         .p_4()
                         .gap_2()
-                        .child(div().text_size(px(12.)).font_semibold().child("启动恢复"))
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CONTROL))
+                                .font_semibold()
+                                .child("启动恢复"),
+                        )
                         .child(notices),
                 ),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("存储计数、日志模式与完整性检查请从主窗口标题栏「外观」菜单的「存储诊断」打开。"),
             )
             .into_any_element()
     }
 
-    /// Probe controls and current state.
-    ///
-    /// `editable_paths` is true only on the runtime category: diagnostics shows
-    /// the same measurements, but the explicit assets are edited in one place so
-    /// two fields cannot disagree about what was inspected.
-    fn render_probe_controls(&self, cx: &mut Context<Self>, editable_paths: bool) -> AnyElement {
+    /// Probe controls owned exclusively by Runtime. The ids come from the same
+    /// section metadata covered by the duplicate-id search regression test.
+    fn render_probe_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let running = self.host_probe.is_running();
         let cancelled = self.host_probe.status() == ProbeStatus::Cancelled;
         let status = self.host_probe.status_label();
         let can_cancel = self.host_probe.can_cancel();
         let has_report = self.host_probe.report().is_some();
+        let probe_ids = super::SettingsSection::Runtime.probe_element_ids();
         let mut body = v_flex().w_full().gap_3().child(
             h_flex()
                 .w_full()
@@ -1254,10 +1197,15 @@ impl SettingsView {
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_size(px(12.)).font_semibold().child("宿主探测"))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
+                                .font_semibold()
+                                .child("宿主探测"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("状态：{status}")),
                         ),
@@ -1267,7 +1215,7 @@ impl SettingsView {
                         .items_center()
                         .gap_2()
                         .child(
-                            Button::new("host-probe-start")
+                            Button::new(probe_ids[0])
                                 .secondary()
                                 .small()
                                 .label(if has_report || cancelled {
@@ -1285,7 +1233,7 @@ impl SettingsView {
                         )
                         .when(can_cancel, |this| {
                             this.child(
-                                Button::new("host-probe-cancel")
+                                Button::new(probe_ids[1])
                                     .ghost()
                                     .small()
                                     .label("取消")
@@ -1297,59 +1245,49 @@ impl SettingsView {
                         }),
                 ),
         );
-        if editable_paths {
-            body = body.child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("本机"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_medium()
-                                    .text_color(cx.theme().foreground)
-                                    .child(self.host.label()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("检测只读取本机信息，不会修改系统设置。"),
-                    ),
-            );
-            body = body.child(self.render_probe_path_field(
-                cx,
-                "运行时目录（可选）",
-                &self.runtime_dir_input,
-                "留空则不检查运行时。只读取你填写的目录。",
-            ));
-            body = body.child(self.render_probe_path_field(
-                cx,
-                "固件文件（可选）",
-                &self.firmware_input,
-                "留空则不检查固件。只读取这个文件。",
-            ));
-        } else {
-            body = body.child(
-                div()
-                    .text_size(px(11.5))
-                    .line_height(px(17.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("运行时与固件路径在「运行环境」中设置；这里显示最近一次检测结果。"),
-            );
-        }
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("本机"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(self.host.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(components::TEXT_CAPTION))
+                        .line_height(px(18.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("检测只读取本机信息，不会修改系统设置。"),
+                ),
+        );
+        body = body.child(self.render_probe_path_field(
+            cx,
+            "运行时目录（可选）",
+            &self.runtime_dir_input,
+            "留空则不检查运行时。只读取你填写的目录。",
+        ));
+        body = body.child(self.render_probe_path_field(
+            cx,
+            "固件文件（可选）",
+            &self.firmware_input,
+            "留空则不检查固件。只读取这个文件。",
+        ));
         if running {
             body = body.child(components::notice_panel(
                 cx,
@@ -1366,7 +1304,7 @@ impl SettingsView {
             if has_report {
                 body = body.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().warning)
                         .child("下方为上一次检测结果，可能已过时。"),
                 );
@@ -1380,7 +1318,7 @@ impl SettingsView {
         } else if !has_report && !running {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(17.))
                     .text_color(cx.theme().muted_foreground)
                     .child("尚未检测。点击“检测”查看本机情况。"),
@@ -1402,11 +1340,16 @@ impl SettingsView {
         v_flex()
             .w_full()
             .gap_1()
-            .child(div().text_size(px(12.)).font_medium().child(label))
+            .child(
+                div()
+                    .text_size(px(components::TEXT_CAPTION))
+                    .font_medium()
+                    .child(label),
+            )
             .child(Input::new(input).small().w_full())
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(17.))
                     .text_color(cx.theme().muted_foreground)
                     .child(hint),
@@ -1422,24 +1365,28 @@ impl SettingsView {
         };
         let mut elements = Vec::new();
         for group in host_environment::row_groups(report) {
-            let mut card = v_flex()
-                .p_4()
-                .gap_1()
-                .child(div().text_size(px(12.)).font_semibold().child(group.title));
+            let mut card = v_flex().p_4().gap_1().child(
+                div()
+                    .text_size(px(components::TEXT_CAPTION))
+                    .font_semibold()
+                    .child(group.title),
+            );
             for row in &group.rows {
                 card = card.child(probe_row(cx, row));
             }
             elements.push(components::card(cx).child(card).into_any_element());
         }
         if include_notes && !report.notes.is_empty() {
-            let mut notes = v_flex()
-                .p_4()
-                .gap_1()
-                .child(div().text_size(px(12.)).font_semibold().child("探测说明"));
+            let mut notes = v_flex().p_4().gap_1().child(
+                div()
+                    .text_size(px(components::TEXT_CAPTION))
+                    .font_semibold()
+                    .child("探测说明"),
+            );
             for note in &report.notes {
                 notes = notes.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(note.clone()),
@@ -1450,7 +1397,8 @@ impl SettingsView {
         elements
     }
 
-    /// Give the product mark, name and version one aligned identity block.
+    /// Compact product identity with truthful architecture and license status;
+    /// no data-root duplication or placeholder update controls.
     pub(super) fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .w_full()
@@ -1459,8 +1407,8 @@ impl SettingsView {
             .child(
                 components::card(cx).child(
                     v_flex()
-                        .p_4()
-                        .gap_3()
+                        .p_5()
+                        .gap_4()
                         .child(
                             h_flex()
                                 .items_center()
@@ -1471,13 +1419,13 @@ impl SettingsView {
                                         .gap_1()
                                         .child(
                                             div()
-                                                .text_lg()
+                                                .text_size(px(components::TEXT_TITLE))
                                                 .font_semibold()
                                                 .child(crate::PRODUCT_NAME),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.5))
+                                                .text_size(px(components::TEXT_CAPTION))
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(format!(
                                                     "版本 {} · {}",
@@ -1489,15 +1437,15 @@ impl SettingsView {
                         )
                         .child(fact_row_inner(
                             cx,
-                            "数据位置",
-                            self.data_root.clone(),
-                            "本机用户数据，不进入产品仓库。",
+                            "架构",
+                            "GPUI · Application · Domain",
+                            "原生界面通过应用层用例访问领域模型与本机存储。",
                         ))
                         .child(fact_row_inner(
                             cx,
                             "许可",
-                            "尚未附发布许可",
-                            "发布前需要补齐许可与第三方组件清单。",
+                            "私有源码，尚未指定发布许可",
+                            "当前 workspace 设置 publish = false。",
                         )),
                 ),
             )
@@ -1520,7 +1468,12 @@ fn defaults_field(
         .flex_1()
         .min_w(px(140.))
         .gap_1()
-        .child(div().text_size(px(12.)).font_medium().child(label))
+        .child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .font_medium()
+                .child(label),
+        )
         .child(
             h_flex()
                 .items_center()
@@ -1528,14 +1481,14 @@ fn defaults_field(
                 .child(Input::new(input).small().w(px(96.)).disabled(disabled))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(suffix),
                 ),
         )
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(components::TEXT_CAPTION))
                 .line_height(px(16.))
                 .text_color(cx.theme().muted_foreground)
                 .child(help),
@@ -1557,29 +1510,29 @@ fn defaults_error_panel(
         .gap_1()
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(components::TEXT_CAPTION))
                 .font_medium()
                 .text_color(cx.theme().danger)
                 .child(title),
         )
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .line_height(px(17.))
                 .text_color(cx.theme().danger)
                 .child(error.message.clone()),
         )
         .child(
             div()
-                .text_size(px(11.))
-                .font_family("Cascadia Mono")
+                .text_size(px(components::TEXT_CAPTION))
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_color(cx.theme().muted_foreground)
                 .child(error.code.clone()),
         );
     if let Some(hint) = &error.hint {
         text = text.child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .line_height(px(17.))
                 .text_color(cx.theme().muted_foreground)
                 .child(hint.clone()),
@@ -1610,14 +1563,14 @@ fn setup_row(cx: &App, label: &'static str, value: impl Into<SharedString>) -> A
         .py_1()
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
         .child(
             div()
                 .max_w(px(420.))
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .line_height(px(17.))
                 .text_color(cx.theme().foreground)
                 .child(value.into()),
@@ -1649,10 +1602,15 @@ fn section(
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_size(px(13.)).font_semibold().child(title))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CONTROL))
+                            .font_semibold()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(subtitle),
@@ -1663,15 +1621,15 @@ fn section(
     card.into_any_element()
 }
 
-/// Section heading without a card, for pages that compose their own cards.
+/// Page heading built from the frozen Wave 1B primitive plus one calm subtitle.
 fn section_heading(cx: &App, title: &'static str, subtitle: &'static str) -> impl IntoElement {
     v_flex()
         .gap_1()
-        .child(div().text_size(px(18.)).font_semibold().child(title))
+        .child(components::section_heading(cx, title))
         .child(
             div()
-                .text_size(px(11.5))
-                .line_height(px(17.))
+                .text_size(px(components::TEXT_CAPTION))
+                .line_height(px(18.))
                 .text_color(cx.theme().muted_foreground)
                 .child(subtitle),
         )
@@ -1705,54 +1663,27 @@ fn fact_row_inner(
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(div().text_size(px(12.)).font_medium().child(label))
+                .child(
+                    div()
+                        .text_size(px(components::TEXT_CAPTION))
+                        .font_medium()
+                        .child(label),
+                )
                 .child(
                     div()
                         .min_w_0()
-                        .text_size(px(12.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().foreground)
                         .child(value.into()),
                 ),
         )
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .line_height(px(17.))
                 .text_color(cx.theme().muted_foreground)
                 .child(description),
         )
-}
-
-/// A row whose action is unavailable. The reason is visible, not hidden behind a
-/// tooltip or an empty click.
-fn disabled_row(
-    cx: &App,
-    label: &'static str,
-    status: &'static str,
-    reason: &'static str,
-) -> AnyElement {
-    v_flex()
-        .w_full()
-        .gap_1()
-        .py_2()
-        .border_b_1()
-        .border_color(cx.theme().border.alpha(0.55))
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(div().text_size(px(12.)).font_medium().child(label))
-                .child(settings_status_badge(cx, status)),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .line_height(px(17.))
-                .text_color(cx.theme().muted_foreground)
-                .child(reason),
-        )
-        .into_any_element()
 }
 
 /// Compact neutral status badge used across read-only settings groups.
@@ -1763,7 +1694,7 @@ fn settings_status_badge(cx: &App, label: &'static str) -> Div {
         .py_0p5()
         .rounded_full()
         .bg(cx.theme().muted)
-        .text_size(px(11.5))
+        .text_size(px(components::TEXT_CAPTION))
         .text_color(cx.theme().muted_foreground)
         .child(label)
 }
@@ -1784,7 +1715,12 @@ fn fact_row_mono(
         .py_2()
         .border_b_1()
         .border_color(cx.theme().border.alpha(0.55))
-        .child(div().text_size(px(12.)).font_medium().child(label))
+        .child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .font_medium()
+                .child(label),
+        )
         .child(
             h_flex()
                 .w_full()
@@ -1800,8 +1736,8 @@ fn fact_row_mono(
                         .min_w_0()
                         .truncate()
                         .aria_label(full.clone())
-                        .text_size(px(11.5))
-                        .font_family("Cascadia Mono")
+                        .text_size(px(components::TEXT_CAPTION))
+                        .font_family(cx.theme().mono_font_family.clone())
                         .text_color(cx.theme().foreground)
                         .child(short),
                 )
@@ -1819,7 +1755,7 @@ fn fact_row_mono(
         )
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .line_height(px(17.))
                 .text_color(cx.theme().muted_foreground)
                 .child(description),
@@ -1862,19 +1798,20 @@ fn probe_row(cx: &App, row: &Row) -> AnyElement {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(12.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(row.label.clone()),
                 )
                 .child(
                     div()
                         .min_w_0()
-                        .text_size(px(12.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_right()
                         .font_medium()
                         .text_color(color)
                         .when(row.mono, |this| {
-                            this.font_family("Cascadia Mono").text_size(px(11.5))
+                            this.font_family(cx.theme().mono_font_family.clone())
+                                .text_size(px(components::TEXT_CAPTION))
                         })
                         .child(row.value.clone()),
                 ),
@@ -1882,7 +1819,7 @@ fn probe_row(cx: &App, row: &Row) -> AnyElement {
         .when_some(row.note.clone(), |this, note| {
             this.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(17.))
                     .text_color(cx.theme().muted_foreground)
                     .child(note),
@@ -1915,22 +1852,22 @@ fn probe_error_panel(cx: &App, error: &crate::error::UiError) -> AnyElement {
         .bg(cx.theme().danger.alpha(0.08))
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(components::TEXT_CAPTION))
                 .font_semibold()
                 .text_color(cx.theme().danger)
                 .child(error.message.clone()),
         )
         .child(
             div()
-                .text_size(px(11.5))
-                .font_family("Cascadia Mono")
+                .text_size(px(components::TEXT_CAPTION))
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_color(cx.theme().muted_foreground)
                 .child(error.code.clone()),
         );
     if let Some(hint) = &error.hint {
         panel = panel.child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .line_height(px(17.))
                 .text_color(cx.theme().muted_foreground)
                 .child(hint.clone()),
@@ -1939,7 +1876,7 @@ fn probe_error_panel(cx: &App, error: &crate::error::UiError) -> AnyElement {
     panel
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .text_color(cx.theme().muted_foreground)
                 .child("可以重新检测；检测不会修改任何设置。"),
         )

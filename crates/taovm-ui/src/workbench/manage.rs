@@ -10,14 +10,16 @@
 //! - 控制通道/MCP 不经过本模块，也不能自动确认。
 
 use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench};
+use crate::components;
 use ::gpui::{App, Context, IntoElement, ParentElement as _, Styled as _, Window, div, px};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use taovm_application::{MachineDeletionPlan, MachineDeletionRequest, MachineManagementBlocker};
 use taovm_domain::MachineId;
@@ -43,6 +45,26 @@ fn error_body(error: &taovm_application::ServiceError) -> String {
     match error.hint() {
         Some(hint) => format!("{}\n\n{}", error.message(), hint),
         None => error.message().to_owned(),
+    }
+}
+
+/// Explicit confirmation decision shared by the dialog and its regression tests.
+/// Only `AllowClose` may dismiss the dialog and start the irreversible backend call.
+#[derive(Debug, PartialEq, Eq)]
+enum PermanentDeleteConfirmation {
+    KeepOpenInline(String),
+    AllowClose,
+}
+
+/// Validate the typed name without closing the dialog. A mismatch returns the
+/// inline message and preserves both the dialog and the user's input for correction.
+fn permanent_delete_confirmation(typed: &str, expected: &str) -> PermanentDeleteConfirmation {
+    if typed.trim() == expected {
+        PermanentDeleteConfirmation::AllowClose
+    } else {
+        PermanentDeleteConfirmation::KeepOpenInline(format!(
+            "名称不匹配，请重新输入「{expected}」。未删除任何内容。"
+        ))
     }
 }
 
@@ -225,14 +247,14 @@ impl Workbench {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .child(blocker.message.clone()),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(17.))
                     .text_color(cx.theme().muted_foreground)
                     .child(blocker.hint.clone()),
@@ -257,16 +279,32 @@ impl Workbench {
         let name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(format!("输入「{expected_name}」以确认"))
         });
+        let validation = cx.new(|_| None::<String>);
+        let validation_for_change = validation.clone();
+        // The subscription lives as long as the dialog build closure. Editing the
+        // name clears stale inline feedback without dismissing the dialog.
+        let _validation_subscription = cx.subscribe_in(
+            &name_input,
+            window,
+            move |_this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) && validation_for_change.read(cx).is_some() {
+                    validation_for_change.update(cx, |message, _| *message = None);
+                    window.refresh();
+                }
+            },
+        );
         let input_for_button = name_input.clone();
+        let validation_for_button = validation.clone();
         let plan_for_button = plan.clone();
         let expected_for_button = expected_name.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let _ = &_validation_subscription;
             let mut body = v_flex().gap_3().w_full();
             if !can_delete {
                 body = body
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().foreground)
                             .child(format!(
@@ -311,14 +349,14 @@ impl Workbench {
             body = body
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(18.))
                         .text_color(cx.theme().foreground)
                         .child(summary),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(
@@ -329,11 +367,21 @@ impl Workbench {
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("请输入完整机器名称「{expected_name}」以确认：")),
                 )
-                .child(Input::new(&name_input).small().w_full());
+                .child(Input::new(&name_input).small().w_full())
+                .when_some(validation.read(cx).clone(), |this, message| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .text_size(px(components::TEXT_CAPTION))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().danger)
+                            .child(message),
+                    )
+                });
             let weak_confirm = weak.clone();
             let weak_cancel = weak.clone();
             dialog.title("永久删除虚拟机").width(width).child(
@@ -359,19 +407,20 @@ impl Workbench {
                                 .label("永久删除")
                                 .on_click({
                                     let input = input_for_button.clone();
+                                    let validation = validation_for_button.clone();
                                     let plan = plan_for_button.clone();
                                     let expected = expected_for_button.clone();
                                     move |_, window, cx| {
                                         let typed = input.read(cx).value().trim().to_owned();
-                                        if typed != expected {
-                                            window.close_dialog(cx);
-                                            let _ = weak_confirm.update(cx, |this, cx| {
-                                                this.show_toast(
-                                                    "确认名称不匹配；未删除任何内容",
-                                                    ToastKind::Info,
-                                                    cx,
-                                                );
+                                        if let PermanentDeleteConfirmation::KeepOpenInline(message) =
+                                            permanent_delete_confirmation(&typed, &expected)
+                                        {
+                                            validation.update(cx, |current, _| {
+                                                *current = Some(message);
                                             });
+                                            // Keep both the dialog and the typed value intact;
+                                            // refresh only so the inline message appears below it.
+                                            window.refresh();
                                             return;
                                         }
                                         window.close_dialog(cx);
@@ -447,5 +496,45 @@ impl Workbench {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports avoid gpui_kit's exported `test` macro shadowing Rust's built-in.
+    use super::{PermanentDeleteConfirmation, permanent_delete_confirmation};
+
+    /// A typo produces inline feedback and therefore cannot reach the close/delete path.
+    #[test]
+    fn permanent_delete_typo_keeps_inline_validation() {
+        let decision = permanent_delete_confirmation("Wrong name", "Actual machine");
+        assert!(
+            matches!(
+                decision,
+                PermanentDeleteConfirmation::KeepOpenInline(message)
+                    if message.contains("名称不匹配")
+                        && message.contains("Actual machine")
+                        && message.contains("未删除任何内容")
+            ),
+            "a typo must keep the dialog open with inline feedback"
+        );
+    }
+
+    /// Only the exact expected name (after the same outer-whitespace trimming used
+    /// by the click handler) is allowed to close the dialog and start deletion.
+    #[test]
+    fn permanent_delete_exact_name_is_the_only_confirmation() {
+        assert_eq!(
+            permanent_delete_confirmation("Actual machine", "Actual machine"),
+            PermanentDeleteConfirmation::AllowClose
+        );
+        assert_eq!(
+            permanent_delete_confirmation("  Actual machine  ", "Actual machine"),
+            PermanentDeleteConfirmation::AllowClose
+        );
+        assert!(matches!(
+            permanent_delete_confirmation("Actual machine ", "Actual machine "),
+            PermanentDeleteConfirmation::KeepOpenInline(_)
+        ));
     }
 }

@@ -381,4 +381,19 @@ mod tests {
         assert!(!state.apply_snapshot(closed_running()));
         assert_eq!(state.snapshot.status_label(), "已关闭");
     }
+
+    /// Search follows the trimmed six-section keywords: MCP copy/takeover terms
+    /// poll this page, while appearance and storage diagnostics never do.
+    #[test]
+    fn mcp_search_uses_only_real_mcp_keywords() {
+        assert!(mcp_visible(SettingsSection::Mcp, "复制"));
+        assert!(mcp_visible(SettingsSection::Mcp, "接管"));
+        assert!(!mcp_visible(SettingsSection::Mcp, "诊断"));
+        assert!(!mcp_visible(SettingsSection::General, "外观"));
+        assert!(!mcp_visible(SettingsSection::Diagnostics, ""));
+        assert!(
+            mcp_visible(SettingsSection::Diagnostics, "mcp"),
+            "search mode follows the matching section, not the previous selection"
+        );
+    }
 }

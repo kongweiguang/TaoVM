@@ -2,10 +2,10 @@
 
 //! Native settings window.
 //!
-//! Settings is a separate GPUI window with its own focus domain. Appearance is
-//! the only setting that is fully persisted in this phase; every other category
-//! either shows a real read-only fact (data root, shortcuts, host) or names the
-//! missing backend. There are no decorative switches that do nothing.
+//! Settings is a separate GPUI window with six real categories. Appearance and
+//! new-machine defaults persist through their owners; host, runtime, MCP and
+//! storage diagnostics use real backend facts. Placeholder categories and
+//! decorative controls are deliberately absent.
 
 use crate::{actions::CloseOverlay, components, error::UiError, shortcuts, titlebar};
 use ::gpui::{
@@ -13,7 +13,7 @@ use ::gpui::{
     ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -42,39 +42,25 @@ pub struct HostProbeInputs(pub HostProbeRequest);
 
 impl Global for HostProbeInputs {}
 
-/// Fixed settings categories from the reviewed design. The order is the nav
-/// order and the search walks the same list.
+/// The six real settings categories. General remains first so existing shell
+/// callers keep their navigation behavior; search walks this same ordered list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     General,
-    Appearance,
     Defaults,
-    Storage,
     Runtime,
-    Network,
-    Interop,
-    Input,
     Mcp,
-    Privacy,
-    Updates,
     Diagnostics,
     About,
 }
 
 impl SettingsSection {
-    /// 全部分类，顺序与设计稿一致。
-    pub const ALL: [Self; 13] = [
+    /// All implemented categories, in navigation and search order.
+    pub const ALL: [Self; 6] = [
         Self::General,
-        Self::Appearance,
         Self::Defaults,
-        Self::Storage,
         Self::Runtime,
-        Self::Network,
-        Self::Interop,
-        Self::Input,
         Self::Mcp,
-        Self::Privacy,
-        Self::Updates,
         Self::Diagnostics,
         Self::About,
     ];
@@ -82,18 +68,11 @@ impl SettingsSection {
     /// 稳定的界面展示文本，不用于持久化或分支判断。
     pub fn label(self) -> &'static str {
         match self {
-            Self::General => "通用",
-            Self::Appearance => "外观",
+            Self::General => "通用与外观",
             Self::Defaults => "默认配置",
-            Self::Storage => "存储",
             Self::Runtime => "运行环境",
-            Self::Network => "网络",
-            Self::Interop => "宿主互通",
-            Self::Input => "输入与快捷键",
             Self::Mcp => "AI 与 MCP",
-            Self::Privacy => "安全与隐私",
-            Self::Updates => "下载与更新",
-            Self::Diagnostics => "开发与诊断",
+            Self::Diagnostics => "诊断",
             Self::About => "关于",
         }
     }
@@ -103,16 +82,9 @@ impl SettingsSection {
         use gpui_kit::assets::IconName as Glyph;
         match self {
             Self::General => Glyph::Settings2,
-            Self::Appearance => Glyph::Palette,
             Self::Defaults => Glyph::SlidersHorizontal,
-            Self::Storage => Glyph::HardDrive,
             Self::Runtime => Glyph::Cpu,
-            Self::Network => Glyph::Network,
-            Self::Interop => Glyph::Cable,
-            Self::Input => Glyph::Keyboard,
             Self::Mcp => Glyph::Bot,
-            Self::Privacy => Glyph::Shield,
-            Self::Updates => Glyph::Download,
             Self::Diagnostics => Glyph::Activity,
             Self::About => Glyph::Info,
         }
@@ -121,19 +93,12 @@ impl SettingsSection {
     /// 搜索关键词；只用于分类过滤，不参与持久化。
     fn keywords(self) -> &'static str {
         match self {
-            Self::General => "启动 窗口 语言 托盘 恢复",
-            Self::Appearance => "浅色 深色 跟随系统 主题 减少动画 密度",
-            Self::Defaults => "默认配置 全局 新建 处理器 内存 磁盘 网络 保存",
-            Self::Storage => "数据目录 存储 磁盘 清理 迁移",
-            Self::Runtime => "运行环境 运行时 固件 驱动 加速 诊断",
-            Self::Network => "nat 桥接 网卡 端口 代理 网络",
-            Self::Interop => "tools 剪贴板 共享 文件夹 ssh kerminal",
-            Self::Input => "快捷键 键盘 组合键 输入法 焦点",
-            Self::Mcp => "mcp 客户端 配对 授权 配置 记事 权限",
-            Self::Privacy => "安全 隐私 凭据 密钥库 操作记录 授权",
-            Self::Updates => "更新 下载 版本 升级",
-            Self::Diagnostics => "诊断 日志 恢复 性能 故障 导出",
-            Self::About => "版本 构建 许可 项目 关于",
+            Self::General => "通用 外观 浅色 深色 跟随系统 主题 数据目录 存储",
+            Self::Defaults => "默认配置 全局 新建 存储目录 处理器 CPU 内存 磁盘 网络 保存",
+            Self::Runtime => "运行环境 运行时 Stambha QEMU 固件 驱动 加速 检测 硬件",
+            Self::Mcp => "AI mcp 客户端 配对 授权 配置 复制 权限 接管",
+            Self::Diagnostics => "诊断 检测 存储 恢复 SQLite WAL 完整性 记录 日志",
+            Self::About => "版本 构建 架构 许可 项目 关于",
         }
     }
 
@@ -146,6 +111,52 @@ impl SettingsSection {
         self.label().to_lowercase().contains(&query)
             || self.keywords().to_lowercase().contains(&query)
     }
+
+    /// Probe ids have exactly one owner. Search tests walk these same ids so a
+    /// future category cannot silently render a duplicate start/cancel control.
+    fn probe_element_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::Runtime => &["host-probe-start", "host-probe-cancel"],
+            _ => &[],
+        }
+    }
+}
+
+/// Pure close decision shared by the native window hook and Escape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsCloseDecision {
+    Allow,
+    BlockImport,
+    BlockSaving,
+    ConfirmDefaults,
+}
+
+/// Active writes win over draft confirmation; invalid and dirty defaults both
+/// require an explicit save/discard/continue choice before the window can close.
+fn settings_close_decision(
+    runtime_importing: bool,
+    defaults_saving: bool,
+    defaults_dirty: bool,
+    defaults_invalid: bool,
+) -> SettingsCloseDecision {
+    if runtime_importing {
+        SettingsCloseDecision::BlockImport
+    } else if defaults_saving {
+        SettingsCloseDecision::BlockSaving
+    } else if defaults_dirty || defaults_invalid {
+        SettingsCloseDecision::ConfirmDefaults
+    } else {
+        SettingsCloseDecision::Allow
+    }
+}
+
+/// Last real storage diagnostic result. Refreshes retain the previous result
+/// while loading and use a generation so an older read cannot replace a newer one.
+#[derive(Debug, Default)]
+pub(super) struct StorageDiagnosticsState {
+    pub(super) result: Option<Result<taovm_application::WorkspaceDiagnostics, UiError>>,
+    pub(super) loading: bool,
+    pub(super) generation: u64,
 }
 
 /// Everything the workbench hands to a new settings window.
@@ -166,8 +177,8 @@ pub struct SettingsSeed {
     pub host_probe_request: HostProbeRequest,
 }
 
-/// The settings view. It holds no machine mutation path; the only writable
-/// setting here is the global appearance preference.
+/// Coordinates settings through the application and control owners. The view
+/// never touches the filesystem or mutates a machine record directly.
 pub struct SettingsView {
     host: HostPlatform,
     section: SettingsSection,
@@ -175,12 +186,16 @@ pub struct SettingsView {
     data_root: String,
     notices: Vec<String>,
     parent_window: AnyWindowHandle,
+    self_window: AnyWindowHandle,
+    close_notice: Option<String>,
+    close_after_defaults_save: bool,
     focus_handle: FocusHandle,
     clear_search_pending: bool,
     backend: Arc<dyn WorkbenchBackend>,
     /// Local control host; the MCP page and conditional titlebar pill read the same object.
     control: Arc<dyn LocalControlHost>,
     control_page: control::ControlPageState,
+    mcp_details_open: bool,
     control_poll: Option<Task<()>>,
     _control_window_closed: Subscription,
     /// Cached client snippet: computing it checks the sibling executable on disk,
@@ -197,6 +212,7 @@ pub struct SettingsView {
     /// without this module needing the window handle.
     clear_pair_code_pending: bool,
     host_probe: host_environment::HostEnvironmentState,
+    diagnostics: StorageDiagnosticsState,
     runtime_setup: runtime_setup::RuntimeSetupState,
     runtime_dir_input: Entity<InputState>,
     firmware_input: Entity<InputState>,
@@ -209,6 +225,8 @@ pub struct SettingsView {
     /// input entities on the next render, which is the only place with a Window.
     defaults_sync_pending: Option<taovm_application::NewMachineDefaults>,
     _search_subscription: Subscription,
+    _runtime_dir_subscription: Subscription,
+    _firmware_subscription: Subscription,
     _pair_code_subscription: Subscription,
     _client_name_subscription: Subscription,
     _defaults_cpu_subscription: Subscription,
@@ -233,6 +251,7 @@ impl SettingsView {
             control,
             host_probe_request,
         } = seed;
+        let self_window = window.window_handle();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
         // The pairing code is typed by the user. It is deliberately a plain input
         // that is cleared after approval: the client's own window shows the code,
@@ -338,6 +357,7 @@ impl SettingsView {
                 let feedback = cx.global::<defaults::DefaultsSaveFeedback>().clone();
                 let current = this.parsed_defaults(cx).ok();
                 if this.defaults.apply_feedback(&feedback, current.as_ref()) {
+                    this.finish_defaults_close(cx);
                     cx.notify();
                 }
             });
@@ -363,11 +383,32 @@ impl SettingsView {
                 }
                 cx.notify();
             });
+        // Approval belongs to the exact paths that were inspected. Both fields
+        // invalidate immediately, even when the inspection worker is still running.
+        let runtime_dir_subscription = cx.subscribe_in(
+            &runtime_dir_input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if this.runtime_setup.invalidate_on_input_event(event) {
+                    cx.notify();
+                }
+            },
+        );
+        let firmware_subscription = cx.subscribe_in(
+            &firmware_input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if this.runtime_setup.invalidate_on_input_event(event) {
+                    cx.notify();
+                }
+            },
+        );
         let subscription = cx.subscribe_in(
             &search,
             window,
             |this, _input, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.sync_section_tasks(cx);
                     this.sync_control_poll(cx);
                     cx.notify();
                 }
@@ -402,13 +443,13 @@ impl SettingsView {
         window.defer(cx, move |window, cx| {
             window.focus(&initial_focus, cx);
         });
-        // Start the first probe after the first frame instead of inside the
-        // constructor or render: the window opens immediately and the PowerShell
-        // call/hashing happens on the background executor.
+        // Start visible section workers after the first frame instead of inside
+        // the constructor or render: the window opens immediately and all probe,
+        // hashing and SQLite work stays on the background executor.
         let probe_weak = cx.entity().downgrade();
         window.defer(cx, move |_window, cx| {
             if let Some(this) = probe_weak.upgrade() {
-                this.update(cx, |this, cx| this.maybe_start_probe(cx));
+                this.update(cx, |this, cx| this.sync_section_tasks(cx));
             }
         });
         let control_weak = cx.entity().downgrade();
@@ -424,25 +465,12 @@ impl SettingsView {
                 let _ = control_weak.update(cx, |this, _| this.control_poll = None);
             }
         });
-        let parent_for_close = parent_window;
-        // Closing the settings window must not leave a probe running against a
-        // dead view; the worker observes this token between stages and hashes.
+        // Native close and Escape call the same guard. Only an approved close
+        // cancels the probe and activates the parent; imports and dirty drafts stay visible.
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
-            // An import copies and registers a runtime; closing the settings window
-            // must not hide a job that is still writing under the data root. Host
-            // probing is cancelled immediately; the window stays open until the
-            // import returns.
-            let allow = weak
-                .update(cx, |this, cx| {
-                    this.cancel_probe(cx);
-                    this.runtime_setup.task == runtime_setup::RuntimeTask::Idle
-                })
-                .unwrap_or(true);
-            if allow {
-                let _ = parent_for_close.update(cx, |_, window, _| window.activate_window());
-            }
-            allow
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.should_close(window, cx))
+                .unwrap_or(true)
         });
         Self {
             host,
@@ -451,6 +479,9 @@ impl SettingsView {
             data_root,
             notices,
             parent_window,
+            self_window,
+            close_notice: None,
+            close_after_defaults_save: false,
             focus_handle,
             clear_search_pending: false,
             backend,
@@ -459,6 +490,7 @@ impl SettingsView {
                 snapshot: control_snapshot,
                 ..control::ControlPageState::default()
             },
+            mcp_details_open: false,
             control_poll: None,
             _control_window_closed: control_window_closed,
             client_config,
@@ -466,6 +498,7 @@ impl SettingsView {
             pair_code_input,
             clear_pair_code_pending: false,
             host_probe: host_environment::HostEnvironmentState::default(),
+            diagnostics: StorageDiagnosticsState::default(),
             runtime_setup: runtime_setup::RuntimeSetupState::default(),
             runtime_dir_input,
             firmware_input,
@@ -476,6 +509,8 @@ impl SettingsView {
             available_default_networks,
             defaults_sync_pending: None,
             _search_subscription: subscription,
+            _runtime_dir_subscription: runtime_dir_subscription,
+            _firmware_subscription: firmware_subscription,
             _pair_code_subscription: pair_code_subscription,
             _client_name_subscription: client_name_subscription,
             _defaults_cpu_subscription: defaults_cpu_subscription,
@@ -545,14 +580,17 @@ impl SettingsView {
 
     /// Start one read-only runtime inspection on the background executor.
     ///
-    /// The field value is the user's explicit directory; there is no scan. The
-    /// result is applied through a generation so a late run cannot overwrite a
-    /// newer import.
+    /// The directory result and its firmware binding travel with the generation
+    /// and are stored only when that exact request succeeds, so a late result
+    /// cannot approve edited inputs.
     pub(super) fn start_runtime_inspect(&mut self, cx: &mut Context<Self>) {
         if self.runtime_setup.task != runtime_setup::RuntimeTask::Idle {
             return;
         }
-        let source = self.runtime_dir_input.read(cx).value().trim().to_owned();
+        let source =
+            runtime_setup::normalize_source_path(self.runtime_dir_input.read(cx).value().as_ref());
+        let firmware =
+            runtime_setup::normalize_source_path(self.firmware_input.read(cx).value().as_ref());
         if source.is_empty() {
             self.runtime_setup.error = Some(UiError::new(
                 "TAOVM_UI_RUNTIME_PATH",
@@ -563,16 +601,20 @@ impl SettingsView {
             return;
         }
         let generation = self.runtime_setup.begin_inspect();
+        let inspected_source = source.clone();
+        let inspected_firmware = firmware.clone();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move { backend.inspect_runtime_source(&source) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                if this
-                    .runtime_setup
-                    .apply_inspection(generation, result.map_err(UiError::from))
-                {
+            let _ = this.update(cx, move |this, cx| {
+                if this.runtime_setup.apply_inspection(
+                    generation,
+                    inspected_source,
+                    inspected_firmware,
+                    result.map_err(UiError::from),
+                ) {
                     cx.notify();
                 }
             });
@@ -582,13 +624,22 @@ impl SettingsView {
     }
 
     /// Stage and register the inspected runtime. The UI only asks; verification,
-    /// copying and registry writes happen in the manager.
+    /// copying and registry writes happen in the manager. Approval is rechecked
+    /// against the current normalized paths here, never inferred from stale UI state.
     pub(super) fn start_runtime_import(&mut self, cx: &mut Context<Self>) {
-        if !self.runtime_setup.can_import() {
+        let source =
+            runtime_setup::normalize_source_path(self.runtime_dir_input.read(cx).value().as_ref());
+        let firmware =
+            runtime_setup::normalize_source_path(self.firmware_input.read(cx).value().as_ref());
+        if !self.runtime_setup.can_import(&source, &firmware) {
+            self.runtime_setup.error = Some(UiError::new(
+                "TAOVM_UI_RUNTIME_SOURCE_CHANGED",
+                "运行时来源已更改，请重新检查",
+                Some("只有当前目录和固件路径刚刚通过检查，才允许导入"),
+            ));
+            cx.notify();
             return;
         }
-        let source = self.runtime_dir_input.read(cx).value().trim().to_owned();
-        let firmware = self.firmware_input.read(cx).value().trim().to_owned();
         // The same explicit paths are the bind-time firmware source. Publishing
         // them here lets the machine page's AMD toggle work even when the user
         // did not run the host probe first; the workbench persists the value.
@@ -630,14 +681,255 @@ impl SettingsView {
         }
     }
 
-    /// Start the first probe when the active category needs it.
-    ///
-    /// Failure and cancellation are not retried here: the reason stays visible
-    /// and `start_probe` is only reachable from the user's "检测" action.
+    /// Query used by task ownership while a programmatic section change is waiting
+    /// for its next-frame search reset.
+    fn visible_query(&self, cx: &App) -> String {
+        if self.clear_search_pending {
+            String::new()
+        } else {
+            self.query(cx)
+        }
+    }
+
+    /// Start only the real workers owned by visible sections. Diagnostics has its
+    /// own storage read and never starts or renders the Runtime host probe.
+    fn sync_section_tasks(&mut self, cx: &mut Context<Self>) {
+        self.maybe_start_probe(cx);
+        let query = self.visible_query(cx);
+        let diagnostics_visible = if query.is_empty() {
+            self.section == SettingsSection::Diagnostics
+        } else {
+            SettingsSection::Diagnostics.matches(&query)
+        };
+        if diagnostics_visible && self.diagnostics.result.is_none() && !self.diagnostics.loading {
+            self.refresh_diagnostics(cx);
+        }
+    }
+
+    /// Start the first probe when Runtime is visible, including a matching search.
+    /// Failure and cancellation are never retried automatically.
     fn maybe_start_probe(&mut self, cx: &mut Context<Self>) {
-        if host_environment::should_auto_start(self.section, &self.host_probe) {
+        let query = self.visible_query(cx);
+        let runtime_visible = if query.is_empty() {
+            self.section == SettingsSection::Runtime
+        } else {
+            SettingsSection::Runtime.matches(&query)
+        };
+        if runtime_visible
+            && host_environment::should_auto_start(SettingsSection::Runtime, &self.host_probe)
+        {
             self.start_probe(cx);
         }
+    }
+
+    /// Read real SQLite/storage facts off the UI thread. The generation prevents
+    /// a slow older refresh from replacing a newer result; previous facts stay visible.
+    pub(super) fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.diagnostics.loading {
+            return;
+        }
+        self.diagnostics.generation = self.diagnostics.generation.wrapping_add(1);
+        let generation = self.diagnostics.generation;
+        self.diagnostics.loading = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.diagnostics() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.diagnostics.generation != generation {
+                    return;
+                }
+                this.diagnostics.loading = false;
+                this.diagnostics.result = Some(result.map_err(UiError::from));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Compute the same close decision for native close, Escape and confirmed discard.
+    fn defaults_close_decision(&self, cx: &App) -> SettingsCloseDecision {
+        let parsed = self.parsed_defaults(cx);
+        let dirty = parsed
+            .as_ref()
+            .is_ok_and(|draft| self.defaults.is_dirty(draft));
+        settings_close_decision(
+            self.runtime_setup.task == runtime_setup::RuntimeTask::Importing,
+            self.defaults.save_state == defaults::DefaultsSaveState::Saving,
+            dirty,
+            parsed.is_err(),
+        )
+    }
+
+    /// Guard every native close. A dialog already owns the next Escape/close decision;
+    /// active imports and saves block, while dirty or invalid defaults get a explicit choice.
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if window.has_active_dialog(cx) {
+            return false;
+        }
+        match self.defaults_close_decision(cx) {
+            SettingsCloseDecision::Allow => {
+                self.close_notice = None;
+                self.prepare_close(cx);
+                true
+            }
+            SettingsCloseDecision::BlockImport => {
+                self.close_notice = Some("正在导入运行环境，请等待完成后再关闭设置。".to_owned());
+                cx.notify();
+                false
+            }
+            SettingsCloseDecision::BlockSaving => {
+                self.close_notice = Some("正在保存默认配置，请稍候。".to_owned());
+                cx.notify();
+                false
+            }
+            SettingsCloseDecision::ConfirmDefaults => {
+                self.request_close(window, cx);
+                false
+            }
+        }
+    }
+
+    /// Cleanup shared by every approved close path. The native hook returns true
+    /// after this; Escape removes the window only after `should_close` returned true.
+    fn prepare_close(&mut self, cx: &mut Context<Self>) {
+        self.cancel_probe(cx);
+        let _ = self
+            .parent_window
+            .update(cx, |_, window, _| window.activate_window());
+    }
+
+    /// Ask how to resolve a dirty or invalid defaults draft. Save closes only after
+    /// durable success; Discard restores the baseline before re-entering the same guard.
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let can_save = self.parsed_defaults(cx).is_ok();
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let save_weak = weak.clone();
+            let discard_weak = weak.clone();
+            dialog.title("保存默认配置更改？").width(px(440.)).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_BODY))
+                            .line_height(px(20.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if can_save {
+                                "默认配置有尚未保存的更改。关闭前请选择保存、放弃或继续编辑。"
+                            } else {
+                                "默认配置中有无效输入。请继续编辑并修正，或放弃更改后关闭。"
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("settings-close-continue")
+                                    .secondary()
+                                    .label("继续编辑")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("settings-close-discard")
+                                    .danger()
+                                    .label("放弃更改")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let _ = discard_weak.update(cx, |this, cx| {
+                                            this.discard_defaults_and_close(window, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("settings-close-save")
+                                    .primary()
+                                    .label("保存更改")
+                                    .disabled(!can_save)
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let _ = save_weak.update(cx, |this, cx| {
+                                            this.close_after_defaults_save = true;
+                                            this.save_defaults(cx);
+                                            if this.defaults.save_state
+                                                != defaults::DefaultsSaveState::Saving
+                                            {
+                                                this.close_after_defaults_save = false;
+                                            }
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Complete a close requested through Save only after the durable result is
+    /// known. Failure or a newer dirty draft keeps the window open with a recovery path.
+    fn finish_defaults_close(&mut self, cx: &mut Context<Self>) {
+        if !self.close_after_defaults_save {
+            return;
+        }
+        self.close_after_defaults_save = false;
+        match self.defaults.save_state.clone() {
+            defaults::DefaultsSaveState::Saved => {
+                let clean = self
+                    .parsed_defaults(cx)
+                    .as_ref()
+                    .is_ok_and(|draft| !self.defaults.is_dirty(draft));
+                if clean {
+                    self.close_notice = None;
+                    self.prepare_close(cx);
+                    let _ = self
+                        .self_window
+                        .update(cx, |_, window, _| window.remove_window());
+                } else {
+                    self.close_notice = Some("提交的版本已保存，但之后的编辑尚未保存。".to_owned());
+                }
+            }
+            defaults::DefaultsSaveState::Failed(error) => {
+                self.close_notice = Some(format!("默认配置保存失败：{}", error.message));
+            }
+            _ => {
+                self.close_notice = Some("当前更改尚未保存，设置窗口保持打开。".to_owned());
+            }
+        }
+    }
+
+    /// Close after the user explicitly chose Discard in the guarded dialog. This
+    /// final action is allowed even when host fallback keeps the reset draft dirty;
+    /// re-entering `should_close` would otherwise prompt forever for that old value.
+    fn discard_defaults_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_defaults(window, cx);
+        self.close_notice = None;
+        self.prepare_close(cx);
+        window.remove_window();
+    }
+
+    /// Restore all visible defaults inputs to the durable baseline on explicit Discard.
+    pub(super) fn discard_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let baseline = self.defaults.baseline.clone();
+        let available = self.available_default_networks.clone();
+        self.defaults.discard_changes(&available);
+        self.defaults_cpu_input.update(cx, |state, cx| {
+            state.set_value(baseline.cpu_count.to_string(), window, cx);
+        });
+        self.defaults_memory_input.update(cx, |state, cx| {
+            state.set_value((baseline.memory_mib / 1024).to_string(), window, cx);
+        });
+        self.defaults_disk_input.update(cx, |state, cx| {
+            state.set_value(baseline.disk_gib.to_string(), window, cx);
+        });
+        self.close_after_defaults_save = false;
+        self.close_notice = None;
+        cx.notify();
     }
 
     /// Refresh on page entry, after a local action and on each visible poll.
@@ -652,11 +944,7 @@ impl SettingsView {
     /// Own one polling task while the MCP content is visible. Dropping the
     /// handle cancels it immediately when the category or search hides the page.
     fn sync_control_poll(&mut self, cx: &mut Context<Self>) {
-        let query = if self.clear_search_pending {
-            String::new()
-        } else {
-            self.query(cx)
-        };
+        let query = self.visible_query(cx);
         let visible = control::mcp_visible(self.section, &query);
         let started = control::sync_poll_task(&mut self.control_poll, visible, || {
             cx.spawn(async move |this, cx| {
@@ -779,6 +1067,28 @@ impl SettingsView {
         self.run_control_io(|control| control.revoke_all(), cx);
     }
 
+    /// Copy the named client's real generated snippet. An empty identity never
+    /// copies a template that another client could accidentally share.
+    pub(super) fn copy_mcp_config(&mut self, cx: &mut Context<Self>) {
+        if self.client_name_input.read(cx).value().trim().is_empty() {
+            self.control_page.apply_feedback(ControlFeedback::refused(
+                "先填写客户端名称，再复制 MCP 配置",
+            ));
+            cx.notify();
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.client_config.json.clone()));
+        self.control_page
+            .apply_feedback(ControlFeedback::ok("已复制 MCP 配置"));
+        cx.notify();
+    }
+
+    /// Toggle verbose JSON and policy details without crowding the default MCP page.
+    pub(super) fn toggle_mcp_details(&mut self, cx: &mut Context<Self>) {
+        self.mcp_details_open = !self.mcp_details_open;
+        cx.notify();
+    }
+
     /// Drop the armed revoke-all confirmation without changing any grant.
     pub(super) fn cancel_revoke_all(&mut self, cx: &mut Context<Self>) {
         if self.control_page.revoke_all_armed {
@@ -793,7 +1103,7 @@ impl SettingsView {
     pub(crate) fn set_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.section = section;
         self.clear_search_pending = true;
-        self.maybe_start_probe(cx);
+        self.sync_section_tasks(cx);
         self.sync_control_poll(cx);
     }
 
@@ -864,7 +1174,7 @@ impl SettingsView {
         self.section = section;
         self.search
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.maybe_start_probe(cx);
+        self.sync_section_tasks(cx);
         self.sync_control_poll(cx);
         cx.notify();
     }
@@ -877,7 +1187,12 @@ impl SettingsView {
             .items_center()
             .gap_2()
             .child(components::themed_brand_mark(px(20.), cx))
-            .child(div().text_size(px(13.)).font_semibold().child("设置"))
+            .child(
+                div()
+                    .text_size(px(components::TEXT_CONTROL))
+                    .font_semibold()
+                    .child("设置"),
+            )
             .into_any_element();
         titlebar::window_title_bar("settings-titlebar", left, None, window, cx)
     }
@@ -924,7 +1239,7 @@ impl SettingsView {
         if query.is_empty() {
             nav = nav.child(div().flex_1()).child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .line_height(px(17.))
                     .text_color(cx.theme().muted_foreground)
                     .child("设置窗口与工作台并存；关闭设置不会停止虚拟机。"),
@@ -972,7 +1287,7 @@ impl SettingsView {
                 content = content
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
                             .child(section.label()),
@@ -987,16 +1302,9 @@ impl SettingsView {
     fn render_section(&self, section: SettingsSection, cx: &mut Context<Self>) -> AnyElement {
         match section {
             SettingsSection::General => self.render_general(cx),
-            SettingsSection::Appearance => self.render_appearance(cx),
             SettingsSection::Defaults => self.render_defaults(cx),
-            SettingsSection::Storage => self.render_storage(cx),
             SettingsSection::Runtime => self.render_runtime(cx),
-            SettingsSection::Network => self.render_network(cx),
-            SettingsSection::Interop => self.render_interop(cx),
-            SettingsSection::Input => self.render_input(cx),
             SettingsSection::Mcp => self.render_mcp(cx),
-            SettingsSection::Privacy => self.render_privacy(cx),
-            SettingsSection::Updates => self.render_updates(cx),
             SettingsSection::Diagnostics => self.render_diagnostics(cx),
             SettingsSection::About => self.render_about(cx),
         }
@@ -1011,9 +1319,9 @@ impl Focusable for SettingsView {
 }
 
 impl Drop for SettingsView {
-    /// 所有销毁路径都要停止探测：Esc 的 `remove_window` 不会触发
-    /// `on_window_should_close`，父窗口退出也可能直接丢弃视图。取消令牌是共享的，
-    /// 后台 PowerShell/哈希在下一个阶段或分块边界看到后就会停止。
+    /// 所有销毁路径都要停止探测：父窗口退出也可能直接丢弃视图。取消令牌是共享的，
+    /// 后台 PowerShell/哈希在下一个阶段或分块边界看到后就会停止；正常 Esc 与原生
+    /// 关闭此前已经走过同一个 `should_close` 守卫。
     fn drop(&mut self) {
         self.host_probe.request_cancel();
     }
@@ -1050,18 +1358,31 @@ impl Render for SettingsView {
             .size_full()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                // Esc calls `remove_window` directly, which does not run the
-                // platform close hook; cancel here as well as in `Drop` so the
-                // probe stops on every close path.
-                this.cancel_probe(cx);
-                let _ = this
-                    .parent_window
-                    .update(cx, |_, window, _| window.activate_window());
-                window.remove_window();
+                // A dialog keeps ownership of Escape. Otherwise the first Escape
+                // clears search; only a clean, approved decision may remove the window.
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                if !this.query(cx).is_empty() {
+                    this.search
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    this.sync_section_tasks(cx);
+                    this.sync_control_poll(cx);
+                    cx.notify();
+                    return;
+                }
+                if this.should_close(window, cx) {
+                    window.remove_window();
+                }
             }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_title_bar(window, cx))
+            .children(
+                self.close_notice
+                    .clone()
+                    .map(|message| components::notice_panel(cx, "无法关闭设置", message)),
+            )
             .child(
                 h_flex()
                     .flex_1()
@@ -1085,5 +1406,67 @@ impl Render for SettingsView {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports avoid gpui_kit's exported `test` macro shadowing Rust's built-in.
+    use super::{SettingsCloseDecision, SettingsSection, settings_close_decision};
+    use std::collections::HashSet;
+
+    /// Native close and Escape share one pure decision: active writes block and
+    /// both dirty and invalid defaults require explicit resolution.
+    #[test]
+    fn shared_close_guard_blocks_import_and_prompts_for_defaults() {
+        assert_eq!(
+            settings_close_decision(true, false, true, false),
+            SettingsCloseDecision::BlockImport
+        );
+        assert_eq!(
+            settings_close_decision(false, true, true, false),
+            SettingsCloseDecision::BlockSaving
+        );
+        assert_eq!(
+            settings_close_decision(false, false, true, false),
+            SettingsCloseDecision::ConfirmDefaults
+        );
+        assert_eq!(
+            settings_close_decision(false, false, false, true),
+            SettingsCloseDecision::ConfirmDefaults
+        );
+        assert_eq!(
+            settings_close_decision(false, false, false, false),
+            SettingsCloseDecision::Allow
+        );
+    }
+
+    /// The navigation exposes only the six implemented sections and keeps General first.
+    #[test]
+    fn settings_has_six_real_sections_with_general_first() {
+        assert_eq!(SettingsSection::ALL.len(), 6);
+        assert_eq!(SettingsSection::ALL[0], SettingsSection::General);
+        assert_eq!(SettingsSection::General.label(), "通用与外观");
+        assert_eq!(SettingsSection::Diagnostics.label(), "诊断");
+    }
+
+    /// Diagnostic searches may match Runtime and Diagnostics together, but the
+    /// probe start/cancel ids still have one owner and can never be duplicated.
+    #[test]
+    fn diagnostic_searches_never_duplicate_probe_element_ids() {
+        assert!(SettingsSection::Runtime.matches("检测"));
+        assert!(SettingsSection::Diagnostics.matches("检测"));
+        assert!(SettingsSection::Diagnostics.matches("诊断"));
+        assert!(SettingsSection::Diagnostics.probe_element_ids().is_empty());
+
+        for query in ["诊断", "检测"] {
+            let ids: Vec<_> = SettingsSection::ALL
+                .into_iter()
+                .filter(|section| section.matches(query))
+                .flat_map(|section| section.probe_element_ids())
+                .collect();
+            let unique: HashSet<_> = ids.iter().collect();
+            assert_eq!(ids.len(), unique.len(), "duplicate probe id for {query}");
+        }
     }
 }
