@@ -369,6 +369,13 @@ impl DefaultsEditor {
         }
     }
 
+    /// Restore the durable baseline after an explicit Discard action. Rebuilding
+    /// through `new` reapplies host network availability instead of restoring an
+    /// unsupported saved mode into the editable draft.
+    pub(super) fn discard_changes(&mut self, available: &[NetworkMode]) {
+        *self = Self::new(self.baseline.clone(), available);
+    }
+
     /// Select a network mode in the draft, clearing the upgrade notice because
     /// the user has now seen and decided the value.
     pub(super) fn choose_network(&mut self, network: NetworkMode) {
@@ -580,6 +587,32 @@ mod tests {
 
         editor.on_edit();
         assert_eq!(editor.save_state, DefaultsSaveState::Idle);
+    }
+
+    /// Discard restores both text and network drafts to the durable baseline and
+    /// clears transient feedback without changing the persisted value.
+    #[test]
+    fn discard_restores_the_durable_baseline() {
+        let baseline = NewMachineDefaults {
+            cpu_count: 6,
+            network: NetworkMode::Disconnected,
+            ..NewMachineDefaults::default()
+        };
+        let mut editor = DefaultsEditor::new(
+            baseline.clone(),
+            &[NetworkMode::Nat, NetworkMode::Disconnected],
+        );
+        let edited = editor.parse("12", "16", "256").unwrap();
+        editor.begin_save(edited);
+        editor.choose_network(NetworkMode::Nat);
+        assert!(editor.is_dirty(&editor.parse("12", "16", "256").unwrap()));
+
+        editor.discard_changes(&[NetworkMode::Nat, NetworkMode::Disconnected]);
+
+        assert_eq!(editor.baseline, baseline);
+        assert_eq!(editor.network, NetworkMode::Disconnected);
+        assert_eq!(editor.save_state, DefaultsSaveState::Idle);
+        assert!(!editor.is_dirty(&editor.parse("6", "8", "64").unwrap()));
     }
 
     /// A success frame for D1 must not mark D2 as saved when the form was edited

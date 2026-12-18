@@ -30,11 +30,12 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use taovm_application::{
     CancelToken, DOWNLOAD_RATE_PRESETS, DownloadOnlyReason, DownloadReuseReason,
     IMAGE_DOWNLOAD_MAX_BYTES, ImageContainer, ImageDownloadOutcome, ImageDownloadRequest,
@@ -42,7 +43,9 @@ use taovm_application::{
     ImageScanResult, ImageUsage, OFFICIAL_IMAGE_SOURCES, PausedDownload, ServiceError,
     ServiceErrorCode, suggested_file_name, unix_now,
 };
-use taovm_domain::{ConfigChange, GuestFamily, GuestProfile, ImageBinding, Machine, MachineId};
+use taovm_domain::{
+    ConfigChange, GuestFamily, GuestProfile, ImageBinding, ImageTrust, Machine, MachineId,
+};
 pub(crate) use worker::{
     ImageWorkerJob, ImageWorkerResult, TaskPhase, TaskProgress, TaskProgressSnapshot,
     spawn_image_worker,
@@ -258,6 +261,8 @@ pub(super) struct ImageLibraryState {
     pub busy: bool,
     pub task: Option<ImageTask>,
     pub notice: Option<SharedString>,
+    /// Per-row technical evidence is opt-in so the default library stays scannable.
+    pub details_open: BTreeSet<i64>,
     pub request_generation: u64,
 }
 
@@ -289,6 +294,7 @@ impl Default for ImageLibraryState {
             busy: false,
             task: None,
             notice: None,
+            details_open: BTreeSet::new(),
             request_generation: 0,
         }
     }
@@ -980,7 +986,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .child(format!(
                                 "将从 {source} 下载到「{directory}」，文件名为「{file_name}」。"
@@ -988,7 +994,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
@@ -998,7 +1004,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
@@ -1058,7 +1064,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
@@ -1128,7 +1134,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
@@ -1385,7 +1391,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
@@ -1443,7 +1449,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
@@ -1668,7 +1674,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
@@ -1722,7 +1728,7 @@ impl Workbench {
         if self.images.loading && !self.images.loaded {
             rows = rows.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child("正在读取镜像库…"),
             );
@@ -1731,7 +1737,7 @@ impl Workbench {
         } else if applicable.is_empty() {
             rows = rows.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
                         "镜像库没有适用于 {} 的可用镜像。先在镜像库导入或重新定位后再更换。",
@@ -1767,14 +1773,14 @@ impl Workbench {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .font_medium()
                                         .truncate()
                                         .child(record.display_name.clone()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
                                             "{} · {} · {} · {}{}",
@@ -1826,13 +1832,13 @@ impl Workbench {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .text_size(px(components::TEXT_CONTROL))
                                         .font_semibold()
                                         .child("更换安装镜像"),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(
                                             "只在关机状态可换；更换后旧引用不再被这台虚拟机占用。",
@@ -2098,7 +2104,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
@@ -2276,7 +2282,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(body),
@@ -2304,7 +2310,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
@@ -2387,13 +2393,13 @@ impl Workbench {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(components::TEXT_CAPTION))
                                             .font_semibold()
                                             .child(source.label),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(components::TEXT_CAPTION))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(source.note),
                                     ),
@@ -2415,7 +2421,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
@@ -2461,21 +2467,21 @@ impl Workbench {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .font_medium()
                                     .truncate()
                                     .child(entry.file_name.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
                                     .child(entry.directory.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
                                         "已保存 {} · 下载地址未保存{}{}",
@@ -2525,7 +2531,7 @@ impl Workbench {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .font_semibold()
                             .child(format!(
                                 "未完成的下载（{}）",
@@ -2534,7 +2540,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child(
                                 "TaoVM 不保存下载地址；继续或取消都需要重新粘贴同一链接。\
@@ -2678,7 +2684,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child("正在读取镜像库…"),
                     ),
@@ -2687,11 +2693,7 @@ impl Workbench {
             let (title, body) = if self.images.records.is_empty() {
                 (
                     "镜像库为空",
-                    "导入本地 IPSW/ISO 作为只读引用，或粘贴 HTTPS 地址下载后自动入库。\
-                     TaoVM 读取镜像内部元数据（IPSW 清单 / ISO 卷与发布记录 / Windows WIM/ESD XML）识别版本与架构，\
-                     并流式计算 SHA-256；默认只引用原文件；\
-                     需要时可在导入面板勾选复制到托管目录，原文件不移动、不删除。\
-                     下载直接连到地址提供方，不经过 TaoVM 服务器。",
+                    "导入本地 IPSW/ISO，或通过 HTTPS 下载；默认引用原文件，不会移动或删除源文件。",
                 )
             } else {
                 (
@@ -2718,7 +2720,7 @@ impl Workbench {
                     .child(
                         h_flex().justify_between().child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("{} 个镜像引用", self.images.records.len())),
                         ),
@@ -2757,13 +2759,13 @@ impl Workbench {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().danger)
                                     .child(message.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .text_color(cx.theme().muted_foreground)
                                     .child("健康记录不受影响；修复前不要按文件名重建。"),
                             ),
@@ -2794,13 +2796,18 @@ impl Workbench {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .child(div().text_size(px(12.)).font_semibold().child(format!(
-                        "无法解码的镜像引用（{}）",
-                        self.images.issues.len()
-                    )))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
+                            .font_semibold()
+                            .child(format!(
+                                "无法解码的镜像引用（{}）",
+                                self.images.issues.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child("这些行不会被当作可用镜像；可逐条移除库记录，真实文件保留。"),
                     )
@@ -2819,22 +2826,17 @@ impl Workbench {
                 .gap_3()
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(components::TEXT_CONTROL))
                         .font_semibold()
                         .child("导入本地镜像"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(
-                            "按内容识别 Apple IPSW（ZIP + BuildManifest.plist）或 ISO 9660 安装镜像：\
-                             Ubuntu（/.disk/info + casper）或 Windows 11（sources/install.wim 或\
-                             install.esd 的 WIM 头/XML 与 EFI 启动证据）。版本、Build/版本戳与架构\
-                             只从镜像内容读取，不按文件名猜测；Windows 仅只读解析，不挂载、不解压、\
-                             不执行介质；默认文件留在原位置，只记录引用与 SHA-256；勾选托管复制时\
-                             另行写入数据根托管目录。",
+                            "按内容识别 IPSW/ISO 的系统、版本与架构，并计算 SHA-256；默认引用原文件。",
                         ),
                 )
                 .child(
@@ -2842,7 +2844,7 @@ impl Workbench {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .font_medium()
                                 .child("镜像文件或文件夹"),
                         )
@@ -2893,13 +2895,13 @@ impl Workbench {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .font_medium()
                                 .child("期望的 SHA-256（可选）"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
                                     "内置 Apple 参考记录会与实际摘要自动比对；填写期望摘要只核对\
@@ -2928,7 +2930,7 @@ impl Workbench {
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
                                     "仅在原路径文件内容已变化时生效，会重新计算 SHA-256；\
@@ -2955,7 +2957,7 @@ impl Workbench {
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
                                     "复制到数据根下的托管目录后再引用；原文件保留。\
@@ -2997,7 +2999,7 @@ impl Workbench {
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child("也可把 IPSW 或 ISO 文件直接拖到本页"),
                         ),
@@ -3015,7 +3017,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child("正在扫描文件夹（只读取这一层的文件名与大小）…"),
                     ),
@@ -3045,14 +3047,14 @@ impl Workbench {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .font_medium()
                                         .truncate()
                                         .child(candidate.display_name.clone()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format_image_bytes(candidate.size_bytes)),
                                 ),
@@ -3077,7 +3079,7 @@ impl Workbench {
             if scan.candidates.is_empty() {
                 rows = rows.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child("这个文件夹（这一层）没有 .ipsw 或 .iso 文件。"),
                 );
@@ -3085,7 +3087,7 @@ impl Workbench {
             if scan.truncated {
                 rows = rows.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().warning)
                         .child("文件过多，只列出前 64 个；请换一个更具体的文件夹。"),
                 );
@@ -3096,7 +3098,7 @@ impl Workbench {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .font_medium()
                             .child(format!("扫描结果 · {}", scan.directory)),
                     )
@@ -3127,10 +3129,15 @@ impl Workbench {
         let import_on = self.images.download_import;
         let managed_on = self.images.download_managed && import_on && ipsw;
         let delete_mode = self.images.download_delete_target.is_some();
-        let field_label = |text: &'static str| div().text_size(px(12.)).font_medium().child(text);
+        let field_label = |text: &'static str| {
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .font_medium()
+                .child(text)
+        };
         let hint = |text: String| {
             div()
-                .text_size(px(11.5))
+                .text_size(px(components::TEXT_CAPTION))
                 .line_height(px(17.))
                 .text_color(cx.theme().muted_foreground)
                 .child(text)
@@ -3141,7 +3148,7 @@ impl Workbench {
             .gap_3()
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(components::TEXT_CONTROL))
                     .font_semibold()
                     .child("从 HTTPS 地址下载"),
             )
@@ -3334,7 +3341,7 @@ impl Workbench {
                     .bg(cx.theme().warning.alpha(0.08))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .font_medium()
                             .text_color(cx.theme().warning)
                             .child("正在处理暂停的下载"),
@@ -3428,13 +3435,13 @@ impl Workbench {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .font_semibold()
                                         .child(task.job.label()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(task.phase_label()),
                                 ),
@@ -3551,14 +3558,14 @@ impl Workbench {
                 })
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(task.amount_label()),
                 )
                 .when_some(task.summary.clone(), |this, summary| {
                     this.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().foreground)
                             .child(summary),
                     )
@@ -3578,7 +3585,7 @@ impl Workbench {
                 div()
                     .px_4()
                     .pb_3()
-                    .text_size(px(11.5))
+                    .text_size(px(components::TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child(hint),
             );
@@ -3586,286 +3593,340 @@ impl Workbench {
         card.into_any_element()
     }
 
-    /// One image row. Actions are wrapped so a narrow window pushes them to the
-    /// next line instead of clipping the remove button.
+    /// Toggle one row's technical evidence without losing the user's place in the library.
+    fn toggle_image_details(&mut self, reference_id: i64, cx: &mut Context<Self>) {
+        if !self.images.details_open.remove(&reference_id) {
+            self.images.details_open.insert(reference_id);
+        }
+        cx.notify();
+    }
+
+    /// One calm image card. Primary content is limited to identity, architecture,
+    /// size, one verification state, usage and a single action menu; technical
+    /// parser evidence remains available through the opt-in details view.
     fn render_image_row(&self, record: &ImageRecord, cx: &mut Context<Self>) -> AnyElement {
         let used = usage_count(&self.images.usage, record.reference_id);
         let names = usage_names(&self.images.usage, record.reference_id);
         let task_running = image_task_running(&self.images.task);
-        let removable = used == 0 && !self.images.busy && !task_running;
+        let mutation_disabled = self.images.busy || task_running;
+        let removable = used == 0 && !mutation_disabled;
         let missing = record.presence != ImagePresence::Present;
         let relocatable = record.presence == ImagePresence::Missing;
-        let presence_color = match record.presence {
-            ImagePresence::Present => cx.theme().success,
+        let verify_disabled = missing || mutation_disabled;
+        let selectable = record.is_selectable();
+        let details_open = self.images.details_open.contains(&record.reference_id);
+        let title = if record.platform.trim().is_empty() {
+            record.display_name.clone()
+        } else {
+            format!("{} · {}", record.platform, record.version_label())
+        };
+        let verification_color = match record.presence {
             ImagePresence::Missing | ImagePresence::Unreadable => cx.theme().danger,
             ImagePresence::Changed => cx.theme().warning,
+            ImagePresence::Present => match record.trust {
+                ImageTrust::Unverified => cx.theme().muted_foreground,
+                ImageTrust::ReferenceVerified if record.container == ImageContainer::Iso => {
+                    cx.theme().muted_foreground
+                }
+                ImageTrust::VerifiedDigest | ImageTrust::ReferenceVerified => cx.theme().success,
+            },
         };
         let usage_text = if used == 0 {
-            "未被虚拟机使用".to_owned()
+            "未使用".to_owned()
         } else {
-            format!("{used} 台虚拟机使用：{names}")
+            format!("{used} 台虚拟机使用中")
         };
-        let selectable = record.is_selectable();
-        let source_prefix = if record.presence == ImagePresence::Present {
-            "来源"
-        } else {
-            "历史来源"
-        };
-        let boot_suffix = record
-            .boot_label()
-            .map(|boot| format!(" · {boot} 启动"))
-            .unwrap_or_default();
 
         let weak = cx.entity().downgrade();
+        let weak_details = weak.clone();
         let weak_verify = weak.clone();
         let weak_relocate = weak.clone();
         let weak_remove = weak.clone();
         let record_for_verify = record.clone();
         let record_for_relocate = record.clone();
         let record_for_remove = record.clone();
-        let row_id = format!("image-row-{}", record.reference_id);
+        let reference_id = record.reference_id;
+        let row_id = format!("image-row-{reference_id}");
+        let path_for_menu = record.display_path();
+        let verify_label = if missing {
+            "重新校验…（文件当前不可用）".to_owned()
+        } else if mutation_disabled {
+            "重新校验…（请等待当前任务完成）".to_owned()
+        } else {
+            "重新校验…".to_owned()
+        };
+        let remove_label = if used > 0 {
+            format!("移除引用…（正在被{names}使用）")
+        } else if mutation_disabled {
+            "移除引用…（请等待当前任务完成）".to_owned()
+        } else {
+            "移除引用…".to_owned()
+        };
 
-        components::card(cx)
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_3()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .items_start()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(px(200.))
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .font_semibold()
-                                            .truncate()
-                                            .child(record.display_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "{} · {} · {} · {} · {}{}",
-                                                record.format_label,
-                                                record.origin_label,
-                                                record.version_label(),
-                                                record.architecture_label(),
-                                                format_image_bytes(record.size_bytes),
-                                                boot_suffix
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(9999.))
-                                            .bg(presence_color.alpha(0.12))
-                                            .text_size(px(11.5))
-                                            .text_color(presence_color)
-                                            .child(record.presence.label()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(9999.))
-                                            .bg(cx.theme().muted)
-                                            .text_size(px(11.5))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(trust_label(record)),
-                                    )
-                                    .when(!selectable, |this| {
-                                        this.child(
-                                            div()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(px(9999.))
-                                                .bg(cx.theme().warning.alpha(0.12))
-                                                .text_size(px(11.5))
-                                                .text_color(cx.theme().warning)
-                                                .child("不可用于建机"),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(11.5))
-                            .font_family("Cascadia Mono")
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(record.display_path()),
-                    )
-                    .when_some(record.source_reference.clone(), |this, source| {
-                        this.child(
+        let actions = components::icon_button(
+            format!("{row_id}-actions"),
+            IconName::Ellipsis,
+            "镜像操作",
+            "镜像操作",
+        )
+        .dropdown_menu(move |menu, _, _| {
+            // Dropdown builders are Fn and may run for every opening; clone each
+            // captured action payload into this invocation before moving it into items.
+            let weak_details = weak_details.clone();
+            let weak_verify = weak_verify.clone();
+            let weak_relocate = weak_relocate.clone();
+            let weak_remove = weak_remove.clone();
+            let record_for_verify = record_for_verify.clone();
+            let record_for_relocate = record_for_relocate.clone();
+            let record_for_remove = record_for_remove.clone();
+            let mut menu = menu
+                .item(
+                    PopupMenuItem::new(if details_open {
+                        "收起详情"
+                    } else {
+                        "查看详情"
+                    })
+                    .on_click(move |_, _window, cx| {
+                        let _ = weak_details.update(cx, |this, cx| {
+                            this.toggle_image_details(reference_id, cx);
+                        });
+                    }),
+                )
+                .item(PopupMenuItem::new("复制路径").on_click({
+                    let path = path_for_menu.clone();
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                    }
+                }))
+                .item(
+                    PopupMenuItem::new(verify_label.clone())
+                        .disabled(verify_disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_verify.update(cx, |this, cx| {
+                                this.open_verify_image(record_for_verify.clone(), window, cx);
+                            });
+                        }),
+                );
+            if relocatable {
+                menu = menu.item(
+                    PopupMenuItem::new(if mutation_disabled {
+                        "重新定位…（请等待当前任务完成）"
+                    } else {
+                        "重新定位…"
+                    })
+                    .disabled(mutation_disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_relocate.update(cx, |this, cx| {
+                            this.relocate_image(record_for_relocate.clone(), window, cx);
+                        });
+                    }),
+                );
+            }
+            menu.item(
+                PopupMenuItem::new(remove_label.clone())
+                    .disabled(!removable)
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_remove.update(cx, |this, cx| {
+                            this.open_remove_image(record_for_remove.clone(), window, cx);
+                        });
+                    }),
+            )
+        });
+
+        let mut body = v_flex().w_full().gap_2().p_3().child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(200.))
+                        .gap_1()
+                        .child(
                             div()
-                                .w_full()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().success)
+                                .text_size(px(components::TEXT_CONTROL))
+                                .font_semibold()
                                 .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(components::TEXT_CAPTION))
+                                .text_color(cx.theme().muted_foreground)
                                 .child(format!(
-                                    "{source_prefix}：Apple 官方记录 · {} ({}) · {}",
-                                    source.product_version, source.product_build, source.source_url
+                                    "{} · {} · {}",
+                                    record.architecture_label(),
+                                    format_image_bytes(record.size_bytes),
+                                    record.format_label
                                 )),
-                        )
-                    })
-                    .when_some(record.rootfs_label(), |this, label| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .text_size(px(11.5))
-                                .text_color(if record.rootfs_verified {
-                                    cx.theme().muted_foreground
-                                } else {
-                                    cx.theme().warning
-                                })
-                                .child(label),
-                        )
-                    })
-                    .when_some(record.windows_label(), |this, label| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .text_size(px(11.5))
-                                .text_color(if record.is_selectable() {
-                                    cx.theme().muted_foreground
-                                } else {
-                                    cx.theme().warning
-                                })
-                                .child(label),
-                        )
-                    })
-                    .when_some(record.efi_evidence_label(), |this, label| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .text_size(px(11.5))
-                                .text_color(if record.efi_boot_file.is_some() {
-                                    cx.theme().muted_foreground
-                                } else {
-                                    cx.theme().warning
-                                })
-                                .child(label),
-                        )
-                    })
-                    .when_some(record.bind_note.clone(), |this, note| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().warning)
-                                .child(format!("不可用于建机：{note}")),
-                        )
-                    })
-                    .when(record.can_promote_to_reference(), |this| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().warning)
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(components::status_dot(verification_color))
                                 .child(
-                                    "记录的摘要与内置 Apple 参考记录相同；点“重新校验…”\
-                                         完成实际读取后会升级为已核对。",
+                                    div()
+                                        .text_size(px(components::TEXT_CAPTION))
+                                        .text_color(verification_color)
+                                        .child(image_verification_label(record)),
                                 ),
                         )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(usage_text),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new(format!("{row_id}-verify"))
-                                    .secondary()
-                                    .small()
-                                    .label("重新校验…")
-                                    .disabled(missing || self.images.busy || task_running)
-                                    .when(missing, |this| {
-                                        this.tooltip("文件当前不可用；先重新定位或重新导入")
-                                    })
-                                    .when(self.images.busy || task_running, |this| {
-                                        this.tooltip("另一个镜像任务正在进行，完成后再校验")
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        let _ = weak_verify.update(cx, |this, cx| {
-                                            this.open_verify_image(
-                                                record_for_verify.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            )
-                            .when(relocatable, |this| {
-                                this.child(
-                                    Button::new(format!("{row_id}-relocate"))
-                                        .secondary()
-                                        .small()
-                                        .label("重新定位…")
-                                        .disabled(self.images.busy || task_running)
-                                        .when(self.images.busy || task_running, |this| {
-                                            this.tooltip("另一个镜像任务正在进行，完成后再定位")
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            let _ = weak_relocate.update(cx, |this, cx| {
-                                                this.relocate_image(
-                                                    record_for_relocate.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
-                                )
-                            })
-                            .child(
-                                Button::new(format!("{row_id}-remove"))
-                                    .ghost()
-                                    .small()
-                                    .label("移除引用…")
-                                    .disabled(!removable)
-                                    .when(used > 0, |this| {
-                                        this.tooltip(format!("正在被{names}使用，不能移除"))
-                                    })
-                                    .when(used == 0 && task_running, |this| {
-                                        this.tooltip("镜像任务进行中；完成后再移除")
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        let _ = weak_remove.update(cx, |this, cx| {
-                                            this.open_remove_image(
-                                                record_for_remove.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            ),
-                    ),
-            )
-            .into_any_element()
+                        .child(actions),
+                ),
+        );
+        if !selectable {
+            let note = record
+                .bind_note
+                .clone()
+                .unwrap_or_else(|| "当前格式或系统无法匹配新建虚拟机。".to_owned());
+            body = body.child(
+                div()
+                    .w_full()
+                    .text_size(px(components::TEXT_CAPTION))
+                    .line_height(px(18.))
+                    .text_color(cx.theme().warning)
+                    .child(format!("不可用于建机：{note}")),
+            );
+        }
+        if details_open {
+            body = body.child(render_image_details(record, cx));
+        }
+        body = body.child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .text_color(cx.theme().muted_foreground)
+                .child(usage_text),
+        );
+        components::card(cx).child(body).into_any_element()
     }
+}
+
+/// One concise verification label for the primary card. Full evidence remains
+/// available in details instead of stacking presence and trust pills together.
+fn image_verification_label(record: &ImageRecord) -> &'static str {
+    if record.presence != ImagePresence::Present {
+        return record.presence.label();
+    }
+    match record.trust {
+        ImageTrust::Unverified => "未核对",
+        ImageTrust::VerifiedDigest => "摘要一致",
+        ImageTrust::ReferenceVerified if record.container == ImageContainer::Iso => "未核对",
+        ImageTrust::ReferenceVerified => "已核对",
+    }
+}
+
+/// Optional technical evidence for one image row. This is deliberately not a
+/// nested card: it is a separated region inside the row the user already opened.
+fn render_image_details(record: &ImageRecord, cx: &App) -> AnyElement {
+    let mut details = v_flex()
+        .w_full()
+        .gap_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .w_full()
+                .text_size(px(components::TEXT_CAPTION))
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(cx.theme().muted_foreground)
+                .child(record.display_path()),
+        )
+        .child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .line_height(px(18.))
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("校验：{}", trust_label(record))),
+        )
+        .child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("记录来源：{}", record.origin_label)),
+        );
+    if let Some(source) = record.source_reference.clone() {
+        let prefix = if record.presence == ImagePresence::Present {
+            "来源"
+        } else {
+            "历史来源"
+        };
+        details = details.child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .line_height(px(18.))
+                .text_color(cx.theme().success)
+                .child(format!(
+                    "{prefix}：Apple 官方记录 · {} ({}) · {}",
+                    source.product_version, source.product_build, source.source_url
+                )),
+        );
+    }
+    if let Some(label) = record.boot_label() {
+        details = details.child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("启动方式：{label}")),
+        );
+    }
+    if let Some(label) = record.rootfs_label() {
+        details = details.child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .line_height(px(18.))
+                .text_color(if record.rootfs_verified {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().warning
+                })
+                .child(label),
+        );
+    }
+    if let Some(label) = record.windows_label() {
+        details = details.child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .line_height(px(18.))
+                .text_color(if record.is_selectable() {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().warning
+                })
+                .child(label),
+        );
+    }
+    if let Some(label) = record.efi_evidence_label() {
+        details = details.child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .line_height(px(18.))
+                .text_color(if record.efi_boot_file.is_some() {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().warning
+                })
+                .child(label),
+        );
+    }
+    if record.can_promote_to_reference() {
+        details = details.child(
+            div()
+                .text_size(px(components::TEXT_CAPTION))
+                .line_height(px(18.))
+                .text_color(cx.theme().warning)
+                .child("重新校验并实际读取文件后，才会升级为已核对。"),
+        );
+    }
+    details.into_any_element()
 }
 
 /// Shared inline error block. `retry` decides whether the copy suggests a reload
@@ -3892,7 +3953,7 @@ fn render_image_error(cx: &App, error: &UiError, retry: bool) -> AnyElement {
                 .gap_0p5()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(components::TEXT_CAPTION))
                         .font_medium()
                         .text_color(cx.theme().danger)
                         .child(error.message.clone()),
@@ -3900,7 +3961,7 @@ fn render_image_error(cx: &App, error: &UiError, retry: bool) -> AnyElement {
                 .when_some(error.hint.clone(), |this, hint| {
                     this.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child(hint),
                     )
@@ -3908,18 +3969,11 @@ fn render_image_error(cx: &App, error: &UiError, retry: bool) -> AnyElement {
                 .when(retry, |this| {
                     this.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child("可点“刷新”重新读取镜像库；未写入的内容不会显示为成功。"),
                     )
-                })
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_family("Cascadia Mono")
-                        .text_color(cx.theme().muted_foreground)
-                        .child(error.code.clone()),
-                ),
+                }),
         )
         .into_any_element()
 }
@@ -3935,13 +3989,13 @@ mod tests {
     // `#[test]` in a glob-importing child module.
     use super::{
         ImageFamilyFilter, ImageRetryJob, ImageTask, TaskPhase, TaskProgress, applicable_images,
-        binding_still_selectable, filter_images, format_image_bytes, is_ipsw_file_name,
-        trust_label, usage_count, usage_names,
+        binding_still_selectable, filter_images, format_image_bytes, image_verification_label,
+        is_ipsw_file_name, trust_label, usage_count, usage_names,
     };
     use crate::error::UiError;
     use taovm_application::{
-        CancelToken, ImageDownloadRequest, ImageMachineUsage, ImagePresence, ImageRecord,
-        ImageUsage,
+        CancelToken, ImageContainer, ImageDownloadRequest, ImageMachineUsage, ImagePresence,
+        ImageRecord, ImageUsage,
     };
     use taovm_domain::{
         GuestArch, GuestFamily, GuestProfile, ImageArch, ImageBinding, ImageTrust, MachineId,
@@ -4219,6 +4273,18 @@ mod tests {
         assert!(!trust_label(&image).contains("实际摘要一致"));
         image.presence = ImagePresence::Missing;
         assert!(trust_label(&image).contains("当前文件不可用"));
+    }
+
+    /// Compact status never turns an Apple-only reference value into ISO verification.
+    #[test]
+    fn compact_verification_does_not_mislabel_iso_reference_trust() {
+        let mut image = record(GuestFamily::Macos, ImageArch::Arm64, ImagePresence::Present);
+        image.trust = ImageTrust::ReferenceVerified;
+        assert_eq!(image_verification_label(&image), "已核对");
+        image.container = ImageContainer::Iso;
+        assert_eq!(image_verification_label(&image), "未核对");
+        image.presence = ImagePresence::Missing;
+        assert_eq!(image_verification_label(&image), "文件缺失");
     }
 
     /// Build an import task with the requested terminal flags.

@@ -171,16 +171,12 @@ impl HostEnvironmentState {
     }
 }
 
-/// First render of the runtime or diagnostics category triggers one probe.
-///
-/// Failure, cancellation and "already ready" do not auto-run: each render would
-/// otherwise restart a PowerShell call, and a cancelled run must not silently
-/// start again. The user gets an explicit "重新检测" action.
+/// Only the Runtime category owns the host probe. Diagnostics links to this page
+/// instead of rendering a second set of controls with the same element ids.
+/// Failure, cancellation and "already ready" never auto-run, so a cancelled or
+/// failed PowerShell call cannot restart itself on every frame.
 pub(super) fn should_auto_start(section: SettingsSection, state: &HostEnvironmentState) -> bool {
-    matches!(
-        section,
-        SettingsSection::Runtime | SettingsSection::Diagnostics
-    ) && state.status() == ProbeStatus::Idle
+    section == SettingsSection::Runtime && state.status() == ProbeStatus::Idle
 }
 
 /// Build the explicit request from the two settings fields.
@@ -1553,18 +1549,19 @@ mod tests {
         );
     }
 
-    /// The probe is started only by the two relevant categories and only once;
-    /// failure needs an explicit retry instead of a render-triggered restart.
+    /// The probe is started only by Runtime and only once; Diagnostics never
+    /// owns a duplicate probe, and failure needs an explicit retry.
     #[test]
     fn auto_start_is_scoped_and_one_shot() {
         let mut state = HostEnvironmentState::default();
         assert!(!should_auto_start(SettingsSection::General, &state));
+        assert!(!should_auto_start(SettingsSection::Diagnostics, &state));
         assert!(should_auto_start(SettingsSection::Runtime, &state));
-        assert!(should_auto_start(SettingsSection::Diagnostics, &state));
         state.begin(CancelToken::new());
         assert!(!should_auto_start(SettingsSection::Runtime, &state));
         let generation = state.generation_for_test();
         state.apply(generation, Err(UiError::from(ServiceError::cancelled())));
+        assert!(!should_auto_start(SettingsSection::Runtime, &state));
         assert!(!should_auto_start(SettingsSection::Diagnostics, &state));
     }
 

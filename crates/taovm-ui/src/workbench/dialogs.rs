@@ -275,7 +275,7 @@ impl Workbench {
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(12.))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .line_height(px(18.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(ABOUT_SUMMARY),
@@ -287,7 +287,7 @@ impl Workbench {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .font_semibold()
                                         .text_color(cx.theme().muted_foreground)
                                         .child("快捷键"),
@@ -335,7 +335,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(body.clone()),
@@ -382,7 +382,7 @@ impl Workbench {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(body.clone()),
@@ -497,7 +497,7 @@ impl Workbench {
                             .bg(cx.theme().danger.alpha(0.08))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(components::TEXT_CAPTION))
                                     .font_semibold()
                                     .text_color(cx.theme().danger)
                                     .child(error.message.clone()),
@@ -505,7 +505,7 @@ impl Workbench {
                             .when_some(error.hint.clone(), |this, hint| {
                                 this.child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(components::TEXT_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(hint),
                                 )
@@ -516,7 +516,7 @@ impl Workbench {
             if !notices.is_empty() {
                 body = body.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .font_semibold()
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("诊断提示（{}）", notices.len())),
@@ -524,7 +524,7 @@ impl Workbench {
                 for notice in &notices {
                     body = body.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(components::TEXT_CAPTION))
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(notice.clone()),
@@ -534,7 +534,7 @@ impl Workbench {
             if let Some(error) = &pref_error {
                 body = body.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().warning)
                         .child(format!("工作台偏好保存失败：{}", error.message)),
                 );
@@ -553,7 +553,7 @@ impl Workbench {
                     .when(retry, |this| {
                         this.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(components::TEXT_CAPTION))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
                                     "关闭后从标题栏「外观」菜单的「存储诊断」再次打开即可重试。",
@@ -625,7 +625,7 @@ fn about_identity(cx: &App) -> impl IntoElement {
                 .child(div().text_size(px(16.)).font_semibold().child(PRODUCT_NAME))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(components::TEXT_CAPTION))
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("版本 {}", env!("CARGO_PKG_VERSION"))),
                 ),
