@@ -2077,7 +2077,7 @@ fn run_boot_plan_command(
 fn supervise(
     session: Arc<RunSession>,
     launch: RunLaunch,
-    preflight: RunPreflight,
+    mut preflight: RunPreflight,
     mut record: RunSessionRecord,
     cancel: InstallCancelToken,
     ready: SyncSender<std::result::Result<RunLaunchReport, RunStartFailure>>,
@@ -2208,6 +2208,15 @@ fn supervise(
                 reclaimed: true,
             }));
             session.end_console("启动方案未通过校验");
+            // 调用方收到 `may_have_started: false` 后有权立即重试 `start()`。
+            // 若恢复锁、Tools 介质与暂存尚未释放，重试会在低核 runner 上竞态撞上
+            // 仍被本线程持有的 `restore.lock`（os error 33）。必须在发送完成信号
+            // 之前显式 drop，确保调用方收到错误时资源已真正释放。
+            // 安全边界：`may_have_started: true` 分支绝不能提前释放——进程可能仍
+            // 持有这些文件，必须保留到显式对账确认回收。
+            drop(preflight._permission.take());
+            drop(tools_media.take());
+            drop(boot_stage.take());
             let _ = ready.send(Err(RunStartFailure {
                 error,
                 may_have_started: false,
