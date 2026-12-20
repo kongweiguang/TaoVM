@@ -1,0 +1,9 @@
+# @author kongweiguang
+blank_issues_enabled: false
+contact_links:
+  - name: "Security Vulnerability"
+    url: "https://github.com/kongweiguang/TaoVM/security/advisories/new"
+    about: "请通过私密安全咨询报告漏洞，不要公开 Issue；报告前请阅读 SECURITY.md：https://github.com/kongweiguang/TaoVM/blob/main/SECURITY.md / Report privately and read SECURITY.md first."
+  - name: "Documentation"
+    url: "https://github.com/kongweiguang/TaoVM/blob/main/README.md"
+    about: "查看项目简介、开发入口与现有文档 / Read the project overview and documentation."

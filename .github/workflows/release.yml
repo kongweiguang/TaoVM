@@ -1,0 +1,393 @@
+# @author kongweiguang
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: "仅构建并校验，不发布；手动触发始终不会创建或更新 Release / Manual runs always verify only"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate workspace version and tag
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+
+          try:
+              with open("Cargo.toml", "rb") as manifest:
+                  document = tomllib.load(manifest)
+              version = document["workspace"]["package"]["version"]
+          except (OSError, KeyError, tomllib.TOMLDecodeError) as error:
+              raise SystemExit(f"无法读取 [workspace.package].version: {error}")
+
+          if not isinstance(version, str):
+              raise SystemExit("[workspace.package].version 必须是字符串")
+
+          # SemVer 供发布命名；额外检查与 windows_package.rs 的长度、字符及
+          # `..` 约束保持一致，避免生成一个安装器会拒绝的版本。
+          semver_pattern = re.compile(
+              r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+              r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+          )
+          windows_pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,31}")
+          if semver_pattern.fullmatch(version) is None:
+              raise SystemExit(f"版本不是 X.Y.Z 或带预发布/构建标识的 SemVer: {version!r}")
+          if len(version) > 32 or ".." in version or windows_pattern.fullmatch(version) is None:
+              raise SystemExit(f"版本与 windows_package 兼容规则冲突: {version!r}")
+
+          tag = f"v{version}"
+          if os.environ["EVENT_NAME"] == "push" and os.environ["REF_NAME"] != tag:
+              raise SystemExit(
+                  f"tag 与 Cargo.toml 不一致: GITHUB_REF_NAME={os.environ['REF_NAME']!r}, expected={tag!r}"
+              )
+
+          output_path = os.environ.get("GITHUB_OUTPUT")
+          if not output_path:
+              raise SystemExit("GITHUB_OUTPUT 缺失")
+          with open(output_path, "a", encoding="utf-8", newline="\n") as output:
+              output.write(f"version={version}\n")
+              output.write(f"tag={tag}\n")
+          print(f"Prepared {tag}")
+          PY
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run the complete CI gate
+        run: cargo xtask ci
+
+      - name: Clean debug artifacts and build release binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # CI 已结束；pack/verify 只读取 release 二进制、包文件和仓库脚本。
+          # 后续统一使用 --release，避免 cargo run 重建已清理的 debug xtask。
+          Remove-Item -LiteralPath 'target/debug' -Recurse -Force -ErrorAction SilentlyContinue
+          cargo build --release --locked -p taovm-desktop -p taovm-cli -p taovm-mcp
+          if ($LASTEXITCODE -ne 0) { throw 'release build failed' }
+
+      - name: Verify release binary entry points
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./target/release/taovm-desktop.exe --check
+          if ($LASTEXITCODE -ne 0) { throw 'taovm-desktop --check failed' }
+          & ./target/release/taovm-cli.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'taovm-cli --version failed' }
+          & ./target/release/taovm-mcp.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'taovm-mcp --version failed' }
+
+          # 保留裸参数的非零退出门禁；它只覆盖 Clap，不能替代下面的 release 分支。
+          & ./target/release/taovm-cli.exe --apps-fixture
+          $bareFixtureExitCode = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          if ($bareFixtureExitCode -eq 0) { throw 'release CLI unexpectedly accepted bare --apps-fixture' }
+
+          # --apps-fixture 属于 host 子命令；显式 data-root 才能到达真正的
+          # release 拒绝分支，而不是仅触发 Clap 的参数错误。
+          $fixtureRoot = Join-Path $env:RUNNER_TEMP 'taovm-release-fixture'
+          Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+          & ./target/release/taovm-cli.exe host --apps-fixture --data-root $fixtureRoot
+          $fixtureExitCode = $LASTEXITCODE
+          # 这里的非零退出是预期结果；清除原生退出码，避免 pwsh 包装器误判步骤失败。
+          $global:LASTEXITCODE = 0
+          if ($fixtureExitCode -eq 0) { throw 'release build unexpectedly accepted --apps-fixture' }
+          if (Test-Path -LiteralPath $fixtureRoot) { throw 'rejected fixture created a data root' }
+
+      - name: Pack deterministic Windows offline distribution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo run --release --locked -p xtask -- windows-package pack --binaries target/release --version "$env:VERSION" --out dist --force
+          if ($LASTEXITCODE -ne 0) { throw 'windows-package pack failed' }
+
+      - name: Verify package with Rust and PowerShell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo run --release --locked -p xtask -- windows-package verify "dist/TaoVM-$env:VERSION-windows-x64.zip" --allow-unsigned
+          if ($LASTEXITCODE -ne 0) { throw 'Rust package verification failed' }
+          pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File packaging/windows/verify-package.ps1 -Package "dist/TaoVM-$env:VERSION-windows-x64.zip" -AllowUnsigned
+          if ($LASTEXITCODE -ne 0) { throw 'PowerShell package verification failed' }
+
+      - name: Smoke test isolated install, verify, and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installRoot = Join-Path $env:RUNNER_TEMP 'taovm-install-smoke'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'taovm-unpacked'
+          $archivePath = Join-Path (Get-Location).ProviderPath "dist/TaoVM-$env:VERSION-windows-x64.zip"
+          $toolsRoot = Join-Path $unpacked 'tools'
+
+          foreach ($path in @($installRoot, $unpacked)) {
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          try {
+              Expand-Archive -LiteralPath $archivePath -DestinationPath $unpacked -Force
+
+              pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $toolsRoot 'install-user.ps1') -Root $installRoot -AllowUnsigned
+              if ($LASTEXITCODE -ne 0) { throw 'isolated install failed' }
+
+              pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $toolsRoot 'verify-package.ps1') -Root $installRoot -Installed -AllowUnsigned
+              if ($LASTEXITCODE -ne 0) { throw 'installed package verification failed' }
+
+              & (Join-Path $installRoot 'TaoVM-cli.cmd') --version
+              if ($LASTEXITCODE -ne 0) { throw 'installed TaoVM-cli.cmd --version failed' }
+              & (Join-Path $installRoot 'TaoVM-mcp.cmd') --version
+              if ($LASTEXITCODE -ne 0) { throw 'installed TaoVM-mcp.cmd --version failed' }
+
+              pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $toolsRoot 'uninstall-user.ps1') -Root $installRoot
+              if ($LASTEXITCODE -ne 0) { throw 'isolated uninstall failed' }
+          }
+          finally {
+              foreach ($path in @($installRoot, $unpacked)) {
+                  Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+              }
+          }
+
+      - name: Write cross-platform SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archiveName = "TaoVM-$env:VERSION-windows-x64.zip"
+          $archivePath = Join-Path 'dist' $archiveName
+          $sidecarPath = "$archivePath.sha256"
+          $sidecarText = [System.IO.File]::ReadAllText($sidecarPath)
+          $sidecarMatch = [regex]::Match($sidecarText, '\A([0-9a-fA-F]{64})  ([^\r\n]+)\r?\n\z')
+          if (-not $sidecarMatch.Success) { throw 'invalid .zip.sha256 sidecar format' }
+          if ($sidecarMatch.Groups[2].Value -cne $archiveName) { throw 'sidecar archive name mismatch' }
+
+          $recorded = $sidecarMatch.Groups[1].Value.ToLowerInvariant()
+          $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($recorded -cne $actual) { throw 'sidecar SHA-256 does not match Get-FileHash' }
+
+          # .NET 写入显式使用无 BOM UTF-8；`n 是 LF，不经过 PowerShell 管道改写。
+          $sumsPath = Join-Path 'dist' 'SHA256SUMS.txt'
+          $expectedText = "$actual  $archiveName`n"
+          [System.IO.File]::WriteAllText($sumsPath, $expectedText, [System.Text.UTF8Encoding]::new($false))
+          $writtenBytes = [System.IO.File]::ReadAllBytes($sumsPath)
+          if ($writtenBytes.Length -ge 3 -and $writtenBytes[0] -eq 0xEF -and $writtenBytes[1] -eq 0xBB -and $writtenBytes[2] -eq 0xBF) {
+              throw 'SHA256SUMS.txt must not contain a UTF-8 BOM'
+          }
+          if ([System.IO.File]::ReadAllText($sumsPath) -cne $expectedText) {
+              throw 'SHA256SUMS.txt must contain exactly one lowercase SHA-256 line with LF'
+          }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: taovm-windows-${{ needs.prepare.outputs.version }}
+          path: |
+            dist/TaoVM-${{ needs.prepare.outputs.version }}-windows-x64.zip
+            dist/TaoVM-${{ needs.prepare.outputs.version }}-windows-x64.zip.sha256
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-release:
+    needs: [prepare, build-windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: taovm-windows-${{ needs.prepare.outputs.version }}
+          path: release-assets
+
+      - name: Verify downloaded archives and digest files
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          archive_name = f"TaoVM-{version}-windows-x64.zip"
+          sums_bytes = Path("SHA256SUMS.txt").read_bytes()
+          if sums_bytes.startswith(b"\xef\xbb\xbf") or b"\r" in sums_bytes:
+              raise SystemExit("SHA256SUMS.txt 必须是无 BOM、LF 换行的 UTF-8 文件")
+          sums_text = sums_bytes.decode("utf-8")
+          digest_pattern = rf"([0-9a-f]{{64}})  {re.escape(archive_name)}\n"
+          sums_match = re.fullmatch(digest_pattern, sums_text)
+          if sums_match is None:
+              raise SystemExit("SHA256SUMS.txt 格式必须是 <64 位小写 hex>  <归档名>\\n")
+
+          sidecar_text = Path(archive_name + ".sha256").read_text(encoding="utf-8")
+          sidecar_match = re.fullmatch(digest_pattern, sidecar_text)
+          if sidecar_match is None:
+              raise SystemExit(".zip.sha256 与 SHA256SUMS.txt 的格式或归档名不一致")
+          if sidecar_match.group(1) != sums_match.group(1):
+              raise SystemExit(".zip.sha256 与 SHA256SUMS.txt 的摘要不一致")
+          print(f"Digest files agree for {archive_name}")
+          PY
+
+      - name: Generate release notes from CHANGELOG
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import textwrap
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          try:
+              changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          except OSError as error:
+              raise SystemExit(f"发布说明需要可读取的 CHANGELOG.md: {error}")
+
+          lines = changelog.splitlines()
+          heading_pattern = re.compile(
+              r"^## \[" + re.escape(version) + r"\](?:[ \t]+.*)?$"
+          )
+          matches = [index for index, line in enumerate(lines) if heading_pattern.fullmatch(line)]
+          if len(matches) != 1:
+              raise SystemExit(
+                  f"CHANGELOG.md 中必须恰好存在一个 ## [{version}] 章节，实际找到 {len(matches)} 个"
+              )
+
+          start = matches[0]
+          end = next(
+              (index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")),
+              len(lines),
+          )
+          body = "\n".join(lines[start + 1:end]).strip()
+          if not body:
+              raise SystemExit(f"CHANGELOG.md 的 [{version}] 章节不能为空")
+
+          appendix = textwrap.dedent(f"""
+          ---
+          ## 未签名声明 / Unsigned build
+
+          > 此 Windows x64 包**未进行 Authenticode 签名**。SHA-256 只用于核对内容完整性，
+          > 不能证明发布者身份。请仅在理解并接受风险时显式使用 `-AllowUnsigned`。
+          > This Windows x64 package is **not Authenticode signed**. SHA-256 verifies
+          > integrity, not publisher identity.
+
+          ## SHA-256 校验 / SHA-256 verification
+
+          在包含全部发布附件的目录执行 / Run in the directory containing all assets:
+
+          ```bash
+          sha256sum -c SHA256SUMS.txt
+          ```
+
+          Windows 也可运行以下命令，并确认结果与 `SHA256SUMS.txt` 和 `.zip.sha256` 一致：
+
+          ```powershell
+          Get-FileHash -Algorithm SHA256 ".\\TaoVM-{version}-windows-x64.zip"
+          ```
+
+          ## 安装 / Install
+
+          将 ZIP 解压到独立目录，在包含 `tools` 的包根目录执行：
+
+          ```powershell
+          powershell -NoProfile -ExecutionPolicy Bypass -File ".\\tools\\install-user.ps1" -AllowUnsigned
+          ```
+
+          ## 回退 / Rollback
+
+          仅当存在可回退的旧构建时执行 / Only when a previous build is available:
+
+          ```powershell
+          powershell -NoProfile -ExecutionPolicy Bypass -File ".\\tools\\rollback-user.ps1" -AllowUnsigned
+          ```
+
+          ## 卸载 / Uninstall
+
+          以下命令仅卸载程序文件并保留用户数据 / This removes program files and preserves user data:
+
+          ```powershell
+          powershell -NoProfile -ExecutionPolicy Bypass -File ".\\tools\\uninstall-user.ps1"
+          ```
+          """).strip()
+          notes = body + "\n\n" + appendix.strip() + "\n"
+          with open("release-notes.md", "w", encoding="utf-8", newline="\n") as output:
+              output.write(notes)
+          PY
+
+      - name: Create or update GitHub release idempotently
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "TaoVM $TAG" --notes-file release-notes.md "${prerelease[@]}"
+          else
+            gh release create "$TAG" release-assets/* --title "TaoVM $TAG" --notes-file release-notes.md --verify-tag "${prerelease[@]}"
+          fi

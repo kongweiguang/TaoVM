@@ -1,0 +1,102 @@
+# @author kongweiguang
+name: "Bug Report / 缺陷报告"
+description: "报告可复现的缺陷 / Report a reproducible problem"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢帮助改进 TaoVM！请尽量填写以下信息；不确定的项目可写“未知”。
+        Thanks for helping improve TaoVM. Fill in what you can; write "unknown" when unsure.
+
+  - type: input
+    id: version
+    attributes:
+      label: "TaoVM 版本 / Version"
+      description: "发布版本、提交 hash 或本地构建方式 / Release, commit hash, or local build"
+      placeholder: "例如 / e.g. 0.1.0、v0.1.0 或 commit 9f1bd91"
+    validations:
+      required: true
+
+  - type: input
+    id: host_os
+    attributes:
+      label: "宿主操作系统 / Host OS"
+      description: "包含版本与内部版本号 / Include version and build number"
+      placeholder: "例如 / e.g. Windows 11 23H2 x64"
+    validations:
+      required: true
+
+  - type: input
+    id: host_cpu
+    attributes:
+      label: "宿主 CPU / Host CPU"
+      placeholder: "例如 / e.g. Intel Core Ultra 7 / AMD Ryzen 7 / Apple M4"
+    validations:
+      required: false
+
+  - type: input
+    id: host_gpu
+    attributes:
+      label: "宿主 GPU 与驱动 / Host GPU and driver"
+      placeholder: "型号、驱动版本；若无关可写未知 / Model and driver version, or unknown"
+    validations:
+      required: false
+
+  - type: input
+    id: virtualization_backend
+    attributes:
+      label: "虚拟化后端 / Virtualization backend"
+      description: "使用的后端及版本；不要粘贴凭据 / Backend and version; do not paste credentials"
+      placeholder: "例如 / e.g. Hyper-V、WSM 或未知 / unknown"
+    validations:
+      required: false
+
+  - type: input
+    id: guest_os
+    attributes:
+      label: "来宾系统与镜像版本 / Guest OS and image version"
+      placeholder: "例如 / e.g. macOS ARM64、IPSW 版本与机型"
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: "复现步骤 / Steps to reproduce"
+      description: "从启动 TaoVM 开始，按编号写出最小步骤 / Start from launch and list the minimal steps"
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed_behavior
+    attributes:
+      label: "实际结果与预期结果 / Actual and expected behavior"
+      description: "包括完整错误信息、发生频率，以及是否有可行的临时绕过方法"
+      placeholder: "实际发生了……；预期应…… / What happened, and what did you expect?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "日志与诊断信息 / Logs and diagnostics"
+      description: "粘贴前务必移除密码、token、配对码、密钥、用户名和个人绝对路径；不要上传镜像或虚拟磁盘。Redact credentials and personal paths before posting."
+      placeholder: "脱敏后的日志、诊断输出或屏幕截图说明 / Redacted logs, diagnostics, or screenshot details"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: "提交前确认 / Before submitting"
+      options:
+        - label: "我已搜索现有 Issue，并尽可能使用最新版本复现 / I searched existing issues and reproduced with the latest version where possible"
+          required: true
+        - label: "我已检查附件和文本，没有凭据、密钥或个人路径 / I checked that no credentials, secrets, or personal paths are included"
+          required: true

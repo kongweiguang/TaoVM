@@ -1,0 +1,68 @@
+# @author kongweiguang
+name: "Feature Request / 功能建议"
+description: "提出真实使用场景与预期改进 / Suggest an improvement with a concrete use case"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先描述你要完成的任务，而不是只提出实现方案；这有助于比较更简单、可靠的替代方案。
+        Describe the task you want to accomplish first so alternative solutions can be compared.
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: "使用场景与当前痛点 / Use case and current pain"
+      description: "你正在做什么、目前如何处理、为什么现有方式不够？/ What are you trying to do, and what is blocking you?"
+      placeholder: "作为……用户，我希望……，因为…… / As a…, I want…, because…"
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: "预期行为与验收示例 / Expected behavior and acceptance example"
+      description: "描述可观察的结果、异常处理，以及一个可用于验收的具体例子"
+      placeholder: "当……时，系统应……；如果失败，应…… / Given…, when…, then…"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: "涉及范围 / Scope"
+      description: "可多选；不确定时选择“其他 / Other”并说明 / Select all that apply"
+      multiple: true
+      options:
+        - "工作台 / Workbench"
+        - "安装、回退与卸载 / Install, rollback & uninstall"
+        - "Tools"
+        - "CLI / MCP"
+        - "其他 / Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "已考虑的替代方案 / Alternatives considered"
+      description: "可选；包括临时绕过方法，以及你认为不应采用的方案及原因"
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: "附加上下文 / Additional context"
+      description: "可选；请勿粘贴凭据、密钥、个人绝对路径或用户数据 / Optional; redact secrets and personal paths"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: "提交前确认 / Before submitting"
+      options:
+        - label: "我已搜索现有 Issue，确认这是新的需求或重要的新场景 / I searched existing issues for this request or use case"
+          required: true

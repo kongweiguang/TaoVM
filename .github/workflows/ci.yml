@@ -1,0 +1,52 @@
+# @author kongweiguang
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-ci:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      # 串行执行 fmt、clippy -D warnings、workspace test、architecture、
+      # desktop build 和 headless --check；任一步失败都会停止后续检查。
+      - name: Run the complete CI gate
+        run: cargo xtask ci
+
+      - name: Build CLI and MCP
+        run: cargo build --locked -p taovm-cli -p taovm-mcp
+
+      - name: Verify CLI and MCP entry points
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./target/debug/taovm-cli.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'taovm-cli --version failed' }
+          & ./target/debug/taovm-mcp.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'taovm-mcp --version failed' }
