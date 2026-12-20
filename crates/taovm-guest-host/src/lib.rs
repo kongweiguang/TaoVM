@@ -3999,14 +3999,14 @@ mod tests {
     }
 
     /// 测试通道设置：同一个值可被两个服务实例共享（模拟重启/第二个实例）。
+    ///
+    /// 普通集成用例没有独立的心跳泵，必须使用产品默认的 5s/15s 心跳；把超时压成
+    /// 400ms 会让 CI 调度抖动在数据面初始化期间误关会话，进而把正常的超时清理
+    /// 误报成绑定竞态。需要短 deadline 的用例应在各自 settings 中显式覆盖。
     fn settings(label: &str) -> GuestChannelSettings {
         GuestChannelSettings {
             channel_root: channel_root(label),
-            policy: ChannelPolicy {
-                // 测试用更短的心跳，避免 join 等待拖慢用例；仍在协议允许范围内。
-                heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
-                ..ChannelPolicy::DEFAULT
-            },
+            policy: ChannelPolicy::DEFAULT,
             text_sync: None,
             shares: None,
             exec: None,
@@ -4048,12 +4048,21 @@ mod tests {
         client
     }
 
-    /// 来宾侧测试策略：短心跳，仍在协议允许范围内。
+    /// 来宾侧测试策略：与宿主使用同一份产品默认心跳，避免两端协商出不同的
+    /// 活性假设；短超时只属于显式构造 policy 的 deadline 回归用例。
     fn test_policy() -> ChannelPolicy {
-        ChannelPolicy {
-            heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
-            ..ChannelPolicy::DEFAULT
-        }
+        ChannelPolicy::DEFAULT
+    }
+
+    /// 无心跳泵的通用夹具不得重新引入初始化期间的短超时；显式 deadline
+    /// 用例仍通过各自的 `ChannelPolicy` 覆盖，而不是修改这份公共默认值。
+    #[test]
+    fn unpumped_integration_fixtures_keep_product_heartbeat_policy() {
+        assert_eq!(
+            settings("heartbeat-policy").policy.heartbeat,
+            HeartbeatPolicy::DEFAULT
+        );
+        assert_eq!(test_policy().heartbeat, HeartbeatPolicy::DEFAULT);
     }
 
     /// 来宾的持久存储；多个客户端共享它才能模拟“重启后同一身份”。
