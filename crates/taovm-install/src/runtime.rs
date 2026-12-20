@@ -2323,18 +2323,28 @@ fn supervise(
     }
 
     // 主循环：控制台取帧/输入、串行控制、进程退出。
-    loop {
+    //
+    // 终态释放顺序约束：循环内各退出分支只记录 (final_state, console_end_reason)
+    // 后 break，绝不在循环内调用 session.finish()。旧实现在循环内先 finish()
+    // 唤醒 stop() 的 wait_terminal()、函数返回时才 drop restore.lock，调用方止停
+    // 后立即 start() 会在低核 runner 上竞态撞上仍被持有的锁（os error 33）。
+    // 统一的收尾顺序见循环之后的注释。
+    let (final_state, console_end_reason): (RunState, &'static str) = loop {
         if let Some(channel) = driver.console_channel() {
             session.console.serve(channel, Instant::now());
         }
         if let Some(request) = session.take_request() {
             let outcome = apply_control(&mut *driver, &session, request.kind);
-            let terminal = matches!(session.current_state(), RunState::Exited(_));
             if let Some(reply) = request.reply {
                 let _ = reply.send(outcome);
             }
-            if terminal {
-                break;
+            // 防御性分支：apply_control 只设置 Running/Paused，正常路径不会产生
+            // 终态；若状态已被置为 Exited，按当前状态收尾，释放顺序与其他分支
+            // 完全一致。reply 先于 break 发送：控制命令不终止进程，唤醒控制调用方
+            // 时锁仍由本线程持有且会话仍在运行，持锁语义正确。
+            let state = session.current_state();
+            if matches!(state, RunState::Exited(_)) {
+                break (state, "控制命令后会话已进入终态");
             }
         }
         // 转发取证：向运行中的 QEMU 问它自己建立了哪些 slirp 转发。
@@ -2348,13 +2358,9 @@ fn supervise(
             // 进程身份挡住，不能开第二个 QEMU。
             let reclaimed = persist_exit(&layout, &mut record, &exit, "用户请求停止");
             if reclaimed {
-                session.finish(RunState::Exited(exit));
-                session.end_console("已停止");
-            } else {
-                session.finish(RunState::Unverified);
-                session.end_console("停止未确认回收");
+                break (RunState::Exited(exit), "已停止");
             }
-            break;
+            break (RunState::Unverified, "停止未确认回收");
         }
         match driver.try_wait() {
             Ok(Some(exit_info)) => {
@@ -2366,14 +2372,12 @@ fn supervise(
                 record.note = Some("进程自行退出".to_owned());
                 record.updated_at = Timestamp::now();
                 let _ = write_session_record(&layout, &record);
-                let success = exit.success;
-                session.finish(RunState::Exited(exit));
-                session.end_console(if success {
+                let reason = if exit.success {
                     "来宾已关机"
                 } else {
                     "引擎进程异常退出"
-                });
-                break;
+                };
+                break (RunState::Exited(exit), reason);
             }
             Ok(None) => {}
             Err(error) => {
@@ -2397,29 +2401,34 @@ fn supervise(
                     &format!("等待进程退出失败：{error}"),
                 );
                 if reclaimed {
-                    session.finish(RunState::Exited(exit));
-                    session.end_console("无法读取进程退出状态");
-                } else {
-                    session.finish(RunState::Unverified);
-                    session.end_console("退出状态不可读且未确认回收");
+                    break (RunState::Exited(exit), "无法读取进程退出状态");
                 }
-                break;
+                break (RunState::Unverified, "退出状态不可读且未确认回收");
             }
         }
         session.wait_for_work(IDLE_WAIT);
+    };
+    // 收尾顺序是安全边界，与“循环内不再 finish()”的约束配对，严格按以下顺序：
+    // 1. 仅当终态为 Exited 且 exit.reclaimed 时才标记并立即释放暂存与 Tools 介质；
+    //    Unverified 或 !exit.reclaimed 绝不标记 reclaimed——进程可能仍占用这些
+    //    文件，它们随函数返回按未标记语义原样保留（Drop 内会检查标记位）。
+    // 2. 结束控制台会话（幂等），不留下“仍连接”的假状态。
+    // 3. 释放 restore.lock：原有实现在函数返回时才 drop，这里前移到唤醒调用方之前。
+    // 4. 最后才 session.finish() 唤醒 wait_terminal()/stop()：调用方被唤醒时锁与
+    //    可回收资源都已真正释放，止停后立即重试 start() 不再竞态撞锁。
+    if matches!(final_state, RunState::Exited(ref exit) if exit.reclaimed) {
+        if let Some(stage) = &mut boot_stage {
+            stage.reclaimed();
+        }
+        drop(boot_stage.take());
+        if let Some(media) = &mut tools_media {
+            media.confirm_reclaimed();
+        }
+        drop(tools_media.take());
     }
-    if matches!(session.current_state(), RunState::Exited(ref exit) if exit.reclaimed)
-        && let Some(stage) = &mut boot_stage
-    {
-        stage.reclaimed();
-    }
-    if matches!(session.current_state(), RunState::Exited(ref exit) if exit.reclaimed)
-        && let Some(media) = &mut tools_media
-    {
-        media.confirm_reclaimed();
-    }
-    // 线程结束时确保控制台不留下“仍连接”的假状态。
-    session.end_console("运行会话结束");
+    session.end_console(console_end_reason);
+    drop(preflight._permission.take());
+    session.finish(final_state);
 }
 
 /// 组装驱动需要的启动描述。`phase` 只决定 boot-plan 形状，是已安装系统的
