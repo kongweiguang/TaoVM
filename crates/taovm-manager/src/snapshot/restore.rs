@@ -2700,6 +2700,7 @@ fn sync_durable_dirs(machine_dir: &Path, dirs: &[PathBuf]) -> Result<(), Service
 ///
 /// 先移完全部旧工件并同步备份/目标父目录，再放入全部新工件并同步目标父目录，
 /// 建立“旧盘可找回”与“新盘到位”之间的持久屏障，避免断电重排把半提交当完成。
+/// 最终回执路径先检查原始链、再按 canonical 恒等比较，兼容 Windows 8.3 短路径。
 fn commit_artifacts(
     machine_dir: &Path,
     manifest: &SnapshotManifest,
@@ -2865,14 +2866,39 @@ fn commit_artifacts(
         )
         .with_hint("保留现场；恢复事务将回退到旧盘")
     })?;
-    if receipt.system_path != layout.install_dir().join(SYSTEM_DISK)
-        || receipt.boot_volume_path != layout.install_dir().join(BOOT_VOLUME)
-    {
-        return Err(ServiceError::new(
+    let path_mismatch = || {
+        ServiceError::new(
             ServiceErrorCode::SnapshotBlocked,
             "恢复后安装回执路径与目标位置不一致",
         )
-        .with_hint("保留现场；恢复事务将回退到旧盘"));
+        .with_hint("保留现场；恢复事务将回退到旧盘")
+    };
+    let expected_system = layout.install_dir().join(SYSTEM_DISK);
+    let expected_boot = layout.install_dir().join(BOOT_VOLUME);
+    // canonical 恒等比较会解析链接，因此必须先分别证明原始路径链没有重解析点；
+    // 短路径和长路径指向同一文件才通过，缺失、越界或不同位置仍按原错误回退。
+    for (path, label) in [
+        (&receipt.system_path, "恢复后回执系统盘路径"),
+        (&receipt.boot_volume_path, "恢复后回执引导卷路径"),
+        (&expected_system, "恢复后预期系统盘路径"),
+        (&expected_boot, "恢复后预期引导卷路径"),
+    ] {
+        ensure_path_chain_no_links(machine_dir, path, label).map_err(|_| path_mismatch())?;
+    }
+    let system_matches = taovm_restore::fsx::same_canonical_path(
+        &receipt.system_path,
+        &expected_system,
+        "restored system disk",
+    )
+    .map_err(|_| path_mismatch())?;
+    let boot_matches = taovm_restore::fsx::same_canonical_path(
+        &receipt.boot_volume_path,
+        &expected_boot,
+        "restored boot volume",
+    )
+    .map_err(|_| path_mismatch())?;
+    if !system_matches || !boot_matches {
+        return Err(path_mismatch());
     }
     receipt.verify_installed_identity().map_err(|error| {
         ServiceError::new(

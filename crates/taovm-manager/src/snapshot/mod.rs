@@ -2002,7 +2002,9 @@ fn ensure_real_dir(path: &Path) -> Result<(), ServiceError> {
 /// （例如 `snapshots/` 或 `recovery/install`）时，叶子的 `symlink_metadata` 已经穿过了
 /// 重解析点；只查叶子会把对外部目录的读写/删除误当成机器内操作。缺失的后续路径
 /// 不会跟随链接，因此遇到 NotFound 停止；存在但非目录的中间段一律拒绝。
-/// 返回的错误只含动作与类别标签，不含宿主绝对路径。
+/// 原始 `base` 必须先通过 `symlink_metadata` 检查，再用统一规范化基准处理
+/// Windows 8.3 短路径与长路径混用；逐段检查仍沿原始子路径进行，避免 canonicalize
+/// 把指向机器内部的链接也一并掩盖。返回的错误只含动作与类别标签，不含宿主绝对路径。
 pub(super) fn ensure_path_chain_no_links(
     base: &Path,
     target: &Path,
@@ -2022,13 +2024,10 @@ pub(super) fn ensure_path_chain_no_links(
         )
         .with_hint("保留现场并检查数据根目录；TaoVM 不会穿过链接操作"));
     }
-    let relative = target.strip_prefix(base).map_err(|_| {
-        ServiceError::new(
-            ServiceErrorCode::SnapshotBlocked,
-            format!("{label}不在机器目录内，拒绝操作"),
-        )
-        .with_hint("保留现场并检查路径来源；不要手工编辑事务日志")
-    })?;
+    let relative = match target.strip_prefix(base) {
+        Ok(relative) => relative,
+        Err(_) => mixed_form_relative(base, target, label)?,
+    };
     let parts: Vec<_> = relative.components().collect();
     if parts.is_empty() {
         return Err(ServiceError::new(
@@ -2084,6 +2083,70 @@ pub(super) fn ensure_path_chain_no_links(
         }
     }
     Ok(())
+}
+
+/// 处理原始基目录与目标使用不同短/长路径形式的情况；调用方必须已检查原始 `base`。
+///
+/// 规范化只用于归属比较和定位目标所用的基目录别名，返回给调用方的仍是目标
+/// 原始相对路径，因此后续 `symlink_metadata` 不会因 canonicalize 而漏掉内部链接。
+/// 选择最外层同目录祖先，并逐段检查该别名及其祖先，防止任何链接把自己隐藏。
+fn mixed_form_relative<'a>(
+    base: &Path,
+    target: &'a Path,
+    label: &str,
+) -> Result<&'a Path, ServiceError> {
+    let normalize_error = || {
+        ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            format!("无法规范化{label}路径以核对机器目录归属"),
+        )
+        .with_hint("检查数据目录权限与路径形式；无法证明归属时不会继续")
+    };
+    let outside_error = || {
+        ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            format!("{label}不在机器目录内，拒绝操作"),
+        )
+        .with_hint("保留现场并检查路径来源；不要手工编辑事务日志")
+    };
+    let canonical_base =
+        taovm_restore::fsx::canonicalize_for_compare(base, label).map_err(|_| normalize_error())?;
+    let canonical_target = taovm_restore::fsx::canonicalize_for_compare(target, label)
+        .map_err(|_| normalize_error())?;
+    if !taovm_restore::fsx::is_within(&canonical_base, &canonical_target) {
+        return Err(outside_error());
+    }
+
+    let ancestors: Vec<_> = target.ancestors().collect();
+    let mut chain_base = None;
+    for ancestor in ancestors.into_iter().rev() {
+        // 只 canonicalize 末级会漏掉「父级 junction + 真实末级目录」别名；
+        // 回退路径因此从根开始同时检查原始祖先，发现链接立即失败关闭。
+        let metadata = std::fs::symlink_metadata(ancestor).map_err(|error| {
+            ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("无法读取{label}的祖先目录信息：{error}"),
+            )
+            .with_hint("检查数据目录权限；无法证明归属时不会继续")
+        })?;
+        if taovm_restore::fsx::is_link_like(&metadata) || !metadata.is_dir() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("{label}的祖先路径包含链接/重解析点或非目录，拒绝操作"),
+            )
+            .with_hint("保留现场并移除链接/重解析点后重试；TaoVM 不会跟随链接操作"));
+        }
+        let canonical = taovm_restore::fsx::canonicalize_for_compare(ancestor, label)
+            .map_err(|_| normalize_error())?;
+        if taovm_restore::fsx::is_within(&canonical_base, &canonical)
+            && taovm_restore::fsx::is_within(&canonical, &canonical_base)
+        {
+            chain_base = Some(ancestor);
+            break;
+        }
+    }
+    let chain_base = chain_base.ok_or_else(&outside_error)?;
+    target.strip_prefix(chain_base).map_err(|_| outside_error())
 }
 
 /// 把目录项变化落盘，建立日志/改名/移位的持久顺序。

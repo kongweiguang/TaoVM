@@ -4708,6 +4708,72 @@ fn make_directory_link(target: &Path, link: &Path) {
     }
 }
 
+/// 短路径基目录与长路径目标必须在同一规范化基准上比较；两个方向都保留原始
+/// 子路径逐段检查，尚不存在的叶子也不能因此被误报为越界。
+#[test]
+fn path_chain_accepts_mixed_short_and_long_forms() {
+    let root = TempRoot::new("path-chain-short-long");
+    let base = root.path().join("machine");
+    std::fs::create_dir_all(base.join("recovery")).unwrap();
+    let canonical_base = std::fs::canonicalize(&base).unwrap();
+    let canonical_target = canonical_base.join("recovery").join("missing-state.json");
+    super::ensure_path_chain_no_links(&base, &canonical_target, "混合路径")
+        .expect("raw base and canonical target must be accepted");
+
+    let raw_target = base.join("recovery").join("missing-state.json");
+    super::ensure_path_chain_no_links(&canonical_base, &raw_target, "混合路径")
+        .expect("canonical base and raw target must be accepted");
+}
+
+/// 规范化不能掩盖基目录自身或机器内部的链接；即使链接目标仍在机器内也必须拒绝。
+#[test]
+fn path_chain_rejects_base_and_internal_links() {
+    let root = TempRoot::new("path-chain-links");
+    let real_base = root.path().join("real-machine");
+    std::fs::create_dir_all(real_base.join("recovery")).unwrap();
+    let linked_base = root.path().join("linked-machine");
+    make_directory_link(&real_base, &linked_base);
+    let canonical_target = std::fs::canonicalize(&linked_base)
+        .unwrap()
+        .join("recovery");
+    let error = super::ensure_path_chain_no_links(&linked_base, &canonical_target, "链接基目录")
+        .expect_err("the raw base link must be rejected before canonicalize");
+    assert!(error.message().contains("真实目录"), "{error}");
+    let _ = std::fs::remove_dir(&linked_base);
+
+    let base = root.path().join("machine");
+    let actual = base.join("actual");
+    std::fs::create_dir_all(&actual).unwrap();
+    let canonical_base = std::fs::canonicalize(&base).unwrap();
+    let alias = canonical_base.join("alias");
+    make_directory_link(&std::fs::canonicalize(&actual).unwrap(), &alias);
+    let error =
+        super::ensure_path_chain_no_links(&base, &alias.join("missing-state.json"), "内部链接")
+            .expect_err("an internal link must not be hidden by canonical containment");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir(&alias);
+
+    let real_parent = root.path().join("real-parent");
+    let aliased_base = real_parent.join("machine");
+    std::fs::create_dir_all(aliased_base.join("recovery")).unwrap();
+    let alias_parent = root.path().join("alias-parent");
+    make_directory_link(&real_parent, &alias_parent);
+    let error = super::ensure_path_chain_no_links(
+        &aliased_base,
+        &alias_parent.join("machine").join("recovery"),
+        "父级链接",
+    )
+    .expect_err("a junction above an otherwise real base alias must be rejected");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir(&alias_parent);
+}
+
 /// 就地恢复替换系统盘/引导卷/NVRAM，旧盘与旧启动链留在可找回的备份目录。
 #[test]
 fn restore_replaces_artifacts_and_keeps_old_disk_and_boot_chain() {

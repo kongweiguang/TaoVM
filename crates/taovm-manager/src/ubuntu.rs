@@ -827,13 +827,19 @@ impl ManagerBackend {
             .unwrap_or_else(|poison| poison.into_inner())
             .retain(|id, _| engine.has_active_session(id.as_uuid()));
     }
-    /// 修改 Tools 只读介质前的前置门禁：启动中、活动或未确认会话均拒绝，
-    /// 不影响正在运行的进程，也不删除/改写任何 ISO 或磁盘。
+    /// 修改 Tools 只读介质前的前置门禁：先验证机器目录并返回它，再检查启动中、
+    /// 活动或未确认会话。目录身份必须先于 engine observe，否则 junction 会被映射成
+    /// EngineFailed 而掩盖真正的 Storage 错误；任何分支都不删除/改写 ISO 或磁盘。
     fn ensure_ubuntu_tools_media_mutable(
         &self,
         id: MachineId,
         machine: &Machine,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<std::path::PathBuf, ServiceError> {
+        let machine_dir = self
+            .store
+            .data_root()
+            .verify_machine_dir(id)
+            .map_err(ServiceError::from)?;
         if self.is_ubuntu_starting(id) {
             return Err(ServiceError::new(
                 ServiceErrorCode::InvalidState,
@@ -859,16 +865,17 @@ impl ManagerBackend {
                         | RunState::Unverified
                 ) =>
             {
-                Err(ServiceError::new(
+                return Err(ServiceError::new(
                     ServiceErrorCode::InvalidState,
                     "Ubuntu 会话仍活动或状态未确认，暂不能修改 Tools 只读介质",
                 )
-                .with_hint("先停止会话或按 Ubuntu 卡片确认/结算后再选择或移除；不会终止其它进程"))
+                .with_hint("先停止会话或按 Ubuntu 卡片确认/结算后再选择或移除；不会终止其它进程"));
             }
-            Ok(_) => Ok(()),
-            Err(error) if error.code() == taovm_restore::ErrorCode::StateMissing => Ok(()),
-            Err(error) => Err(map_engine_error(error)),
+            Ok(_) => {}
+            Err(error) if error.code() == taovm_restore::ErrorCode::StateMissing => {}
+            Err(error) => return Err(map_engine_error(error)),
         }
+        Ok(machine_dir)
     }
 
     /// 显式选择/更换本机 Tools 只读 ISO：完整校验后原子写入本机记录，失败/取消
@@ -891,14 +898,7 @@ impl ManagerBackend {
         let _guard = media_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        self.ensure_ubuntu_tools_media_mutable(id, &machine)?;
-        // 目录身份必须在读/写前按 DataRoot 的 marker 规则复核；不能只用拼接路径，
-        // 否则替换成 junction/外来目录会顺着链接读到或写到数据根之外。
-        let machine_dir = self
-            .store
-            .data_root()
-            .verify_machine_dir(id)
-            .map_err(ServiceError::from)?;
+        let machine_dir = self.ensure_ubuntu_tools_media_mutable(id, &machine)?;
         let install_cancel =
             taovm_install::InstallCancelToken::from_shared_flag(cancel.shared_flag());
         let selection = prepare_tools_media_selection(
@@ -924,12 +924,7 @@ impl ManagerBackend {
     ) -> Result<(), ServiceError> {
         cancel.check()?;
         let current = self.service.get_machine(id)?;
-        self.ensure_ubuntu_tools_media_mutable(id, &current)?;
-        let verified_dir = self
-            .store
-            .data_root()
-            .verify_machine_dir(id)
-            .map_err(ServiceError::from)?;
+        let verified_dir = self.ensure_ubuntu_tools_media_mutable(id, &current)?;
         if verified_dir != machine_dir {
             return Err(ServiceError::new(
                 ServiceErrorCode::Storage,
@@ -958,20 +953,10 @@ impl ManagerBackend {
         let _guard = media_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        self.ensure_ubuntu_tools_media_mutable(id, &machine)?;
-        let machine_dir = self
-            .store
-            .data_root()
-            .verify_machine_dir(id)
-            .map_err(ServiceError::from)?;
+        let machine_dir = self.ensure_ubuntu_tools_media_mutable(id, &machine)?;
         // 删除前再次核对活动权限与目录归属，避免检查后启动/目录替换。
         let current = self.service.get_machine(id)?;
-        self.ensure_ubuntu_tools_media_mutable(id, &current)?;
-        let verified_dir = self
-            .store
-            .data_root()
-            .verify_machine_dir(id)
-            .map_err(ServiceError::from)?;
+        let verified_dir = self.ensure_ubuntu_tools_media_mutable(id, &current)?;
         if verified_dir != machine_dir {
             return Err(ServiceError::new(
                 ServiceErrorCode::Storage,

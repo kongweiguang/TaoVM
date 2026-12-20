@@ -262,7 +262,11 @@ fn source_from_record(
     let receipt: &MediaReceipt = record.media.as_ref().ok_or(SourceProblem::Corrupt)?;
     let machine_dir = layout.machine_dir();
     let disk_path = receipt.system_path.clone();
-    if !taovm_restore::fsx::is_within(machine_dir, &disk_path) {
+    // 回执可能来自旧记录或合成读取器，路径形式与 canonical 的机器目录不同；
+    // 归属比较双侧规范化，下面的原始路径链检查仍负责拒绝链接/重解析点。
+    if !taovm_restore::fsx::is_within_canonical(machine_dir, &disk_path, "snapshot source disk")
+        .map_err(|_| SourceProblem::Corrupt)?
+    {
         return Err(SourceProblem::Corrupt);
     }
     // 回执里的系统盘、引导卷、固件模板与 NVRAM 路径都可能是经 junction/symlink
@@ -458,9 +462,15 @@ fn configuration_facts(machine: &Machine) -> ConfigurationFacts {
 
 /// 机器目录内的相对路径（`/` 分隔），用于清单；绝对路径不落盘。
 ///
+/// 调用方必须已用 `ensure_path_chain_no_links` 检查原始路径链；这里才双侧规范化
+/// 消除 8.3 短/长路径差异，避免把 canonicalization 当作链接检查的替代。
 /// 失败只返回 `()`：调用方将其归入 `SourceProblem::Corrupt`，不把路径带进界面。
 fn relative_to(root: &Path, path: &Path) -> Result<String, ()> {
-    let relative = path.strip_prefix(root).map_err(|_| ())?;
+    let root = taovm_restore::fsx::canonicalize_for_compare(root, "snapshot source root")
+        .map_err(|_| ())?;
+    let path = taovm_restore::fsx::canonicalize_for_compare(path, "snapshot source path")
+        .map_err(|_| ())?;
+    let relative = path.strip_prefix(&root).map_err(|_| ())?;
     let mut text = String::new();
     for component in relative.components() {
         if !text.is_empty() {

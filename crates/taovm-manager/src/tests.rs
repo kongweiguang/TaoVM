@@ -8911,14 +8911,36 @@ fn create_file_link_for_test(
     }
 }
 
-/// 构造目录链接夹具；环境不允许创建链接时返回 Err，测试不得伪装通过。
+/// 构造目录链接夹具；Windows 在符号链接不可用时回退到标准用户即可创建的
+/// junction，确保重解析点拒绝分支不会因权限而静默跳过，两种创建失败都返回 Err。
 fn create_dir_link_for_test(
     target: &std::path::Path,
     link: &std::path::Path,
 ) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        std::os::windows::fs::symlink_dir(target, link)
+        use std::os::windows::process::CommandExt as _;
+
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => Ok(()),
+            Err(symlink_error) => {
+                // raw_arg 避免 Rust 对含空格的完整命令行再次转义，破坏 mklink 参数位置。
+                let command = format!("mklink /J \"{}\" \"{}\"", link.display(), target.display());
+                let output = std::process::Command::new("cmd")
+                    .arg("/C")
+                    .raw_arg(command)
+                    .output()?;
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(format!(
+                        "symlink_dir failed: {symlink_error}; mklink /J failed: {}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )))
+                }
+            }
+        }
     }
     #[cfg(not(windows))]
     {
