@@ -8,6 +8,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 # Domain types are plain Rust; serialization lives in the protocol crate so the

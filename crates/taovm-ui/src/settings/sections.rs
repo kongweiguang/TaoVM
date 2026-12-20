@@ -1398,7 +1398,7 @@ impl SettingsView {
     }
 
     /// Compact product identity with truthful architecture and license status;
-    /// no data-root duplication or placeholder update controls.
+    /// legal texts stay in the repository instead of being duplicated in the UI.
     pub(super) fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .w_full()
@@ -1444,8 +1444,8 @@ impl SettingsView {
                         .child(fact_row_inner(
                             cx,
                             "许可",
-                            "私有源码，尚未指定发布许可",
-                            "当前 workspace 设置 publish = false。",
+                            "Apache-2.0",
+                            "开源项目（github.com/kongweiguang/TaoVM），详见仓库 LICENSE 与 THIRD_PARTY_NOTICES.md。",
                         )),
                 ),
             )

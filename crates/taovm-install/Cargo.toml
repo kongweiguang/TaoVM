@@ -15,6 +15,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 # tests/ 只放 QMP 替身源码；它作为 example 构建到稳定路径，不能被自动发现成
 # 第二个 integration-test 目标（同一文件会触发 Cargo 重复目标警告）。
 autotests = false

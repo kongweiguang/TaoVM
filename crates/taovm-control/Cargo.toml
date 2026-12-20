@@ -7,6 +7,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "TaoVM 本地受限控制通道：IPC、配对、授权、操作目录与桌面控制宿主"
 
 # One implementation shared by the desktop (host), the CLI and the MCP server.

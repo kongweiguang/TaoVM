@@ -7,6 +7,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "TaoVM 本地 MCP 服务（stdio），经受限控制通道操作管理器"
 
 [[bin]]

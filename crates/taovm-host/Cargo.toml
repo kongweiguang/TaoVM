@@ -7,6 +7,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "TaoVM 宿主只读探测适配器：系统、CPU、内存、磁盘、WHPX、GPU/Vulkan、网络与运行时/固件完整性"
 
 [lib]

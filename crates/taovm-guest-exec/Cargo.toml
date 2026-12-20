@@ -13,6 +13,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [features]
 # 只在测试与离线验收里启用：脚本化执行器对已知固定测试命令返回固定输出，

@@ -11,6 +11,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 # 平台安全存储（DPAPI）由独立适配器提供，宿主与来宾工具共用同一份实现。

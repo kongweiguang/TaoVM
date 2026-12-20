@@ -49,6 +49,11 @@ edition = "2024"
 rust-version = "1.95"
 authors = ["kongweiguang"]
 publish = false
+license = "Apache-2.0"
+repository = "https://github.com/kongweiguang/TaoVM"
+homepage = "https://github.com/kongweiguang/TaoVM"
+description = "Local-first native desktop workbench for virtual machines with CLI & MCP control."
+readme = "README.md"
 
 [workspace.dependencies]
 # GPUI is consumed through both its real package name and the Kit facade. The
