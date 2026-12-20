@@ -550,6 +550,12 @@ fn ensure_directory(path: &Path, root: &Path, context: &str) -> Result<PathBuf> 
 
 /// 校验日志路径位于 workspace 根内，并确保父目录真实存在。日志只追加，不覆盖
 /// 既有现场；路径本身不允许是链接。
+///
+/// 包含校验使用 `is_within_canonical`：调用方传入的 `root` 已 canonicalize（长路径），
+/// 而 `path` 可能仍是 `temp_dir()` 给出的 8.3 短路径；词法比较会把同一目录误判为
+/// 越界。双侧统一规范化后短/长形式正确判定为内部，真正的链接逃逸经 canonicalize
+/// 解析后仍落在根外照常拒绝；父目录与日志文件的 reparse point 检查保留在比较之后，
+/// 不放宽符号链接/junction 拒绝逻辑。
 fn ensure_log_path(path: &Path, root: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(blocked(
@@ -558,7 +564,7 @@ fn ensure_log_path(path: &Path, root: &Path) -> Result<PathBuf> {
             "fix the command description",
         ));
     }
-    if !taovm_restore::fsx::is_within(root, path) {
+    if !taovm_restore::fsx::is_within_canonical(root, path, "log path")? {
         return Err(blocked(
             ErrorCode::PathEscape,
             format!("log path {} is outside {}", path.display(), root.display()),
@@ -634,7 +640,9 @@ fn merge_command_env(
                 | "HOME"
         ) {
             let path = PathBuf::from(value);
-            if !path.is_absolute() || !taovm_restore::fsx::is_within(workspace_root, &path) {
+            if !path.is_absolute()
+                || !taovm_restore::fsx::is_within_canonical(workspace_root, &path, key)?
+            {
                 return Err(blocked(
                     ErrorCode::PathEscape,
                     format!("{key} points outside the machine recovery: {value}"),

@@ -625,8 +625,13 @@ impl MachineDriver for RealMachineDriver {
 
 /// 把 QMP 端点路径限制在 recovery 内，防止状态里的路径被替换成用户目录。
 /// 该检查只用于证据路径，不建立连接。
+///
+/// 使用 `is_within_canonical` 消除 8.3 短路径/长路径混用误报：`layout.recovery_dir()`
+/// 经 P04 绑定时已 canonicalize 为长路径，而状态里读出的 `path` 可能仍是短路径。
 pub fn validate_qmp_socket(layout: &RecoveryLayout, path: &Path) -> Result<()> {
-    if !path.is_absolute() || !taovm_restore::fsx::is_within(layout.recovery_dir(), path) {
+    if !path.is_absolute()
+        || !taovm_restore::fsx::is_within_canonical(layout.recovery_dir(), path, "QMP socket path")?
+    {
         return Err(blocked(
             ErrorCode::PathEscape,
             format!(

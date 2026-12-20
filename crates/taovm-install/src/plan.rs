@@ -136,7 +136,12 @@ impl RealBootPlanner {
             ));
         }
         for prepend in &command.path_prepend {
-            if !prepend.is_absolute() || !taovm_restore::fsx::is_within(&self.runtime_root, prepend)
+            if !prepend.is_absolute()
+                || !taovm_restore::fsx::is_within_canonical(
+                    &self.runtime_root,
+                    prepend,
+                    "boot-plan PATH prepend",
+                )?
             {
                 return Err(blocked(
                     ErrorCode::PathEscape,
@@ -150,7 +155,11 @@ impl RealBootPlanner {
         }
         match &command.stderr_path {
             Some(path) => {
-                if !taovm_restore::fsx::is_within(&expected_work_dir, path) {
+                if !taovm_restore::fsx::is_within_canonical(
+                    &expected_work_dir,
+                    path,
+                    "boot-plan stderr",
+                )? {
                     return Err(blocked(
                         ErrorCode::PathEscape,
                         format!("boot-plan stderr {} escapes recovery", path.display()),
@@ -326,9 +335,14 @@ fn validate_boot_plan_command_args(
                     "--firmware-vars" => {
                         // 引擎可能把 vars 规范化到 recovery/uefi-vars.fd；这里只要求
                         // 输入路径在 recovery 内，最终 argv 会严格校验实际槽位。
+                        // 使用 is_within_canonical 消除 8.3 短路径/长路径混用误报。
                         let path = Path::new(value);
                         if !path.is_absolute()
-                            || !taovm_restore::fsx::is_within(expected_work_dir, path)
+                            || !taovm_restore::fsx::is_within_canonical(
+                                expected_work_dir,
+                                path,
+                                "boot-plan --firmware-vars",
+                            )?
                         {
                             return Err(blocked(
                                 ErrorCode::PathEscape,
@@ -351,7 +365,11 @@ fn validate_boot_plan_command_args(
                         media_count += 1;
                         let path = Path::new(value);
                         if !path.is_absolute()
-                            || !taovm_restore::fsx::is_within(expected_work_dir, path)
+                            || !taovm_restore::fsx::is_within_canonical(
+                                expected_work_dir,
+                                path,
+                                "boot-plan --usb-image",
+                            )?
                         {
                             return Err(blocked(
                                 ErrorCode::PathEscape,
@@ -364,7 +382,11 @@ fn validate_boot_plan_command_args(
                         media_count += 1;
                         let path = Path::new(value);
                         if !path.is_absolute()
-                            || !taovm_restore::fsx::is_within(expected_work_dir, path)
+                            || !taovm_restore::fsx::is_within_canonical(
+                                expected_work_dir,
+                                path,
+                                "boot-plan --boot-volume",
+                            )?
                         {
                             return Err(blocked(
                                 ErrorCode::PathEscape,
@@ -376,7 +398,11 @@ fn validate_boot_plan_command_args(
                     "--disk" => {
                         let path = Path::new(value);
                         if !path.is_absolute()
-                            || !taovm_restore::fsx::is_within(expected_work_dir, path)
+                            || !taovm_restore::fsx::is_within_canonical(
+                                expected_work_dir,
+                                path,
+                                "boot-plan --disk",
+                            )?
                         {
                             return Err(blocked(
                                 ErrorCode::PathEscape,
@@ -1958,8 +1984,11 @@ fn require_absent(opts: &BTreeMap<String, String>, absent: &[&str], context: &st
     Ok(())
 }
 
-/// 解析 path 值并要求绝对、无 `..`、位于允许根内、真实存在。先做词法根检查，
-/// 让越界路径稳定返回 `PathEscape`，而不是被 canonicalize 的 IO 错误掩盖。
+/// 解析 path 值并要求绝对、无 `..`、位于允许根内、真实存在。先做词法 `..` 检查
+/// 快速拒绝目录穿越；根包含校验使用 `is_within_canonical` 对根与目标双侧统一
+/// canonicalize，消除 Windows 8.3 短路径（如 `RUNNER~1`）与长路径混用导致的误报。
+/// canonicalize 会解析符号链接/junction，真正的链接逃逸解析后仍落在根外照常拒绝；
+/// 最后的 `canonicalize_existing` 要求目标真实存在，返回规范化路径供槽位比对。
 fn absolute_within(value: &str, roots: &[&Path], context: &str) -> Result<PathBuf> {
     let path = Path::new(value);
     if !path.is_absolute() {
@@ -1976,10 +2005,14 @@ fn absolute_within(value: &str, roots: &[&Path], context: &str) -> Result<PathBu
             "do not traverse out of the machine recovery/runtime",
         ));
     }
-    if !roots
-        .iter()
-        .any(|root| taovm_restore::fsx::is_within(root, path))
-    {
+    let mut within = false;
+    for root in roots {
+        if taovm_restore::fsx::is_within_canonical(root, path, context)? {
+            within = true;
+            break;
+        }
+    }
+    if !within {
         return Err(blocked(
             ErrorCode::PathEscape,
             format!("{context} is outside the allowed roots: {value}"),

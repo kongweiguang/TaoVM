@@ -368,7 +368,11 @@ fn ensure_media_command(prepared: &PreparedInstall, command: &ProcessCommand) ->
     }
     for prepend in &command.path_prepend {
         if !prepend.is_absolute()
-            || !taovm_restore::fsx::is_within(&prepared.trusted_runtime().root, prepend)
+            || !taovm_restore::fsx::is_within_canonical(
+                &prepared.trusted_runtime().root,
+                prepend,
+                "media PATH prepend",
+            )?
         {
             return Err(blocked(
                 ErrorCode::PathEscape,
@@ -399,12 +403,13 @@ fn ensure_media_command(prepared: &PreparedInstall, command: &ProcessCommand) ->
             "rebuild the command from P09",
         )
     })?;
-    // The output does not exist yet, so canonicalize would fail; compare the
-    // platform-normalized text in both directions instead.
+    // 输出目录尚不存在；canonicalize_for_compare 会向上找最近已存在祖先
+    // （recovery 目录）规范化后拼回 `install`，因此双侧统一基准后仍可比较。
+    // 双向包含等价于路径相等，防止 --output 被指到 recovery/install 之外。
     let output_path = Path::new(output);
     let install_dir = prepared.layout().install_dir();
-    if !(taovm_restore::fsx::is_within(&install_dir, output_path)
-        && taovm_restore::fsx::is_within(output_path, &install_dir))
+    if !(taovm_restore::fsx::is_within_canonical(&install_dir, output_path, "media output")?
+        && taovm_restore::fsx::is_within_canonical(output_path, &install_dir, "media output")?)
     {
         return Err(blocked(
             ErrorCode::PathEscape,

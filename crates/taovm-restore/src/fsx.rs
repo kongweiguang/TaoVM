@@ -442,6 +442,50 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
+/// 把路径规范化到可比较基准：已存在路径直接 `fs::canonicalize`；不存在的叶子
+/// （如尚未创建的日志文件）逐级向上找最近已存在祖先并 canonicalize，再拼回剩余段。
+///
+/// 为什么必须双侧统一：Windows 的 `GetTempPath` 可能返回 8.3 短路径
+/// （如 `C:\Users\RUNNER~1\...`），而 `fs::canonicalize` 解析后返回长路径
+/// （如 `C:\Users\runneradmin\...`）。两者指向同一真实目录，但词法字符串比较
+/// 会把内部路径误判为越界（`PathEscape`）。调用方必须对比较的**根与目标两侧**
+/// 都使用本函数，消除短路径/长路径混用；真正的 `..` 越界与符号链接/junction
+/// 逃逸经 canonicalize 解析后仍落在根外，照常拒绝，安全边界不放宽。
+pub fn canonicalize_for_compare(path: &Path, context: &str) -> Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(canonical) => Ok(strip_verbatim_prefix(canonical)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // 叶子尚不存在：逐级向上找最近已存在祖先，canonicalize 后拼回剩余段。
+            let mut ancestor = path;
+            let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+            loop {
+                let Some(name) = ancestor.file_name() else {
+                    return Err(Error::io(format!("{context}: {}", path.display()), &error));
+                };
+                suffix.push(name.to_os_string());
+                let Some(parent) = ancestor.parent() else {
+                    return Err(Error::io(format!("{context}: {}", path.display()), &error));
+                };
+                ancestor = parent;
+                match fs::canonicalize(ancestor) {
+                    Ok(canonical) => {
+                        let mut resolved = strip_verbatim_prefix(canonical);
+                        for part in suffix.iter().rev() {
+                            resolved.push(part);
+                        }
+                        return Ok(resolved);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(Error::io(format!("{context}: {}", path.display()), &e));
+                    }
+                }
+            }
+        }
+        Err(error) => Err(Error::io(format!("{context}: {}", path.display()), &error)),
+    }
+}
+
 /// 向上找到最近的已存在祖先，用于数据根尚未创建时的卷空间查询。
 pub fn nearest_existing_ancestor(path: &Path) -> Result<PathBuf> {
     let mut current = absolutize(path)?;
@@ -528,11 +572,30 @@ pub fn safe_relative_path(relative: &str, context: &str) -> Result<PathBuf> {
 
 /// 判断 `candidate` 是否位于 `root` 内（含 root 本身）。Windows 路径大小写不敏感，
 /// 这里用统一分隔符和小写比较；只用于本组件生成的受控路径。
+///
+/// 注意：这是**词法**比较，不访问文件系统。若比较的两侧可能来自不同的路径形式
+/// （如一侧经 `fs::canonicalize` 解析为长路径、另一侧仍是 8.3 短路径），必须改用
+/// [`is_within_canonical`]，否则同一目录会被误判为越界。
 pub fn is_within(root: &Path, candidate: &Path) -> bool {
     let root_key = path_key(root);
     let candidate_key = path_key(candidate);
     candidate_key == root_key
         || candidate_key.starts_with(&(root_key + std::path::MAIN_SEPARATOR_STR))
+}
+
+/// 在统一规范化基准上判断 `candidate` 是否位于 `root` 内（含 root 本身）。
+///
+/// 两侧都经 [`canonicalize_for_compare`] 处理：已存在路径直接 canonicalize，
+/// 不存在的叶子找最近已存在祖先 canonicalize 后拼回。这样无论调用方传入的是
+/// Windows 8.3 短路径还是长路径，指向同一真实目录时都正确判定为内部路径。
+///
+/// 安全边界不放宽：canonicalize 会解析符号链接/junction/reparse point，真正的
+/// 链接逃逸解析后落在根外仍返回 `false`；`..` 越界应在调用前做词法拒绝（与
+/// [`safe_relative_path`] 同策略），canonicalize 不会把越界路径变回根内。
+pub fn is_within_canonical(root: &Path, candidate: &Path, context: &str) -> Result<bool> {
+    let root = canonicalize_for_compare(root, context)?;
+    let candidate = canonicalize_for_compare(candidate, context)?;
+    Ok(is_within(&root, &candidate))
 }
 
 /// 生成比较用的路径键：绝对化、折叠分隔符、Windows 下转小写。
@@ -701,6 +764,107 @@ mod tests {
         let dir = unique_temp_dir();
         let canonical = canonicalize_existing(&dir, "test dir").expect("canonical");
         assert!(!canonical.to_string_lossy().starts_with(r"\\?\"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `canonicalize_for_compare` 必须处理尚不存在的叶子：向上找最近已存在祖先
+    /// canonicalize 后拼回剩余段。日志文件在校验时通常还未创建，这是高频路径。
+    #[test]
+    fn canonicalize_for_compare_handles_missing_leaf() {
+        let dir = unique_temp_dir();
+        let existing = dir.join("sub");
+        fs::create_dir(&existing).expect("create sub");
+        let missing_leaf = existing.join("deep").join("qemu.stderr");
+        let resolved = canonicalize_for_compare(&missing_leaf, "test").expect("resolve");
+        // 结果必须与「先 canonicalize 已存在祖先再拼接」一致，且不带 \\?\ 前缀。
+        let expected = canonicalize_existing(&existing, "test")
+            .expect("canonical parent")
+            .join("deep")
+            .join("qemu.stderr");
+        assert_eq!(resolved, expected);
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `is_within_canonical` 在统一规范化基准上比较：合法子路径通过，
+    /// 不存在的叶子日志也通过（祖先存在即可）。
+    #[test]
+    fn is_within_canonical_accepts_inside_paths() {
+        let dir = unique_temp_dir();
+        let sub = dir.join("recovery");
+        fs::create_dir(&sub).expect("create sub");
+        // 已存在的子目录
+        assert!(
+            is_within_canonical(&dir, &sub, "test").expect("compare"),
+            "existing subdirectory must be within root"
+        );
+        // 尚不存在的叶子日志文件（父目录存在）
+        let log = sub.join("qemu.stderr");
+        assert!(
+            is_within_canonical(&dir, &log, "test").expect("compare"),
+            "missing leaf log inside root must be within"
+        );
+        // root 自身
+        assert!(
+            is_within_canonical(&dir, &dir, "test").expect("compare"),
+            "root must be within itself"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `is_within_canonical` 必须拒绝真实越界：兄弟目录前缀欺骗（foo vs foobar）、
+    /// 其他目录、以及 `..` 解析后落在根外的路径。
+    #[test]
+    fn is_within_canonical_rejects_escapes() {
+        let dir = unique_temp_dir();
+        let foo = dir.join("foo");
+        let foobar = dir.join("foobar");
+        fs::create_dir(&foo).expect("create foo");
+        fs::create_dir(&foobar).expect("create foobar");
+        // 兄弟目录前缀欺骗：foobar 不是 foo 的子目录
+        assert!(
+            !is_within_canonical(&foo, &foobar, "test").expect("compare"),
+            "sibling foobar must not be within foo"
+        );
+        // 完全无关的目录
+        let outside = unique_temp_dir();
+        assert!(
+            !is_within_canonical(&dir, &outside, "test").expect("compare"),
+            "unrelated directory must not be within root"
+        );
+        let _ = fs::remove_dir_all(&outside);
+        // .. 越界：root/../outside 解析后在 root 外
+        let escape = dir.join("..").join("outside-escape");
+        assert!(
+            !is_within_canonical(&dir, &escape, "test").expect("compare"),
+            ".. escape must not be within root"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Windows 8.3 短路径回归：同一目录的短路径形式与长路径形式必须判定为内部。
+    /// 本机用户名较短时短路径等于长路径，测试退化为普通包含校验；CI 的
+    /// `RUNNER~1` 环境会真正覆盖短/长混用分支。
+    #[cfg(windows)]
+    #[test]
+    fn is_within_canonical_accepts_short_and_long_forms() {
+        let dir = unique_temp_dir();
+        let canonical = canonicalize_existing(&dir, "test").expect("canonical");
+        // 用 canonicalize 得到的规范形式作为一侧，原始形式作为另一侧；
+        // 两者指向同一目录，必须判定为内部。
+        assert!(
+            is_within_canonical(&dir, &canonical, "test").expect("compare"),
+            "raw and canonical forms of the same directory must match"
+        );
+        assert!(
+            is_within_canonical(&canonical, &dir, "test").expect("compare"),
+            "canonical and raw forms of the same directory must match"
+        );
+        let child = dir.join("child-leaf.log");
+        assert!(
+            is_within_canonical(&canonical, &child, "test").expect("compare"),
+            "missing leaf under canonical root must be within"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

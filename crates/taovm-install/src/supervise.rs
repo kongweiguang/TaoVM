@@ -814,6 +814,11 @@ fn console_options(prepared: &PreparedInstall, phase: LaunchPhase) -> Result<Con
 
 /// 校验控制台目录位于 recovery 内，且不是重解析点。目录由产品创建，但用户
 /// 可以在机器目录里放 junction；不校验就会把 `screendump` 变成任意写入口。
+///
+/// 包含校验使用 `is_within_canonical`：`path` 已 canonicalize 为长路径，而调用方
+/// 传入的 `recovery` 可能仍是 8.3 短路径；词法比较会把同一目录误判为越界。
+/// 双侧统一规范化后短/长形式正确判定为内部；canonicalize 会解析 junction，
+/// 真正的链接逃逸解析后仍落在根外照常拒绝，reparse point 检查保留在比较之后。
 fn ensure_console_dir(path: &Path, recovery: &Path) -> Result<()> {
     std::fs::create_dir_all(path).map_err(|error| {
         blocked(
@@ -823,7 +828,7 @@ fn ensure_console_dir(path: &Path, recovery: &Path) -> Result<()> {
         )
     })?;
     let canonical = taovm_restore::fsx::canonicalize_existing(path, "console directory")?;
-    if !taovm_restore::fsx::is_within(recovery, &canonical) {
+    if !taovm_restore::fsx::is_within_canonical(recovery, &canonical, "console directory")? {
         return Err(blocked(
             ErrorCode::PathEscape,
             format!(
